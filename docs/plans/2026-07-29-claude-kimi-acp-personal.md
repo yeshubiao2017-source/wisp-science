@@ -60,7 +60,8 @@ roundtable 或 Agent 主动互相调用。
 - [x] 本机 CLI、已保存 profile 与既有 participant 分支审计
 - [x] 官方 ACP 接法和参考实现核对
 - [x] 同步当前上游 `main`
-- [ ] Claude/Kimi ACP 连接与鉴权（Claude 的 Rosetta/AVX 路径已修正；Kimi OAuth 已到达服务端，但会员权益校验失败）
-- [ ] 同一父会话真实 A → B → C 验收
+- [x] Claude/Kimi ACP 连接与鉴权（分别真实返回 `WISP_CLAUDE_OK` 与 `WISP_KIMI_OK`）
+- [x] 同一父会话真实 A → B → C 验收（Kimi 同时读到 `[A_CODEX]` 与 `[B_CLAUDE]`）
 - [x] 必要兼容性修复与自动化测试（Rust、WASM 与 Playwright 全量验证通过）
-- [ ] macOS 构建与个人 fork 推送（个人 `.app` 已构建并启动，等待真实验收后推送）
+- [x] macOS 构建与重启恢复验收（三个 participant 标签和消息均恢复）
+- [ ] 推送个人 fork（不创建上游 PR）

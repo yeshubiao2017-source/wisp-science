@@ -14,8 +14,9 @@ use std::{
 use agent_client_protocol::{
     schema::{
         v1::{
-            AuthMethod, AuthenticateRequest, CancelNotification, CloseSessionRequest, ContentBlock,
-            Implementation, InitializeRequest, LoadSessionRequest, McpServer, NewSessionRequest,
+            AuthCapabilities, AuthMethod, AuthenticateRequest, CancelNotification,
+            ClientCapabilities, CloseSessionRequest, ContentBlock, Implementation,
+            InitializeRequest, LoadSessionRequest, McpServer, NewSessionRequest,
             PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
             RequestPermissionResponse, ResumeSessionRequest, SelectedPermissionOutcome,
             SessionConfigOption, SessionConfigOptionValue, SessionId, SessionModeState,
@@ -89,6 +90,17 @@ pub struct AcpAuthMethod {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
+    pub kind: AcpAuthMethodKind,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcpAuthMethodKind {
+    Agent,
+    Terminal,
+    Environment,
+    Unknown,
 }
 
 /// Information negotiated during ACP initialization.
@@ -568,9 +580,16 @@ async fn run_actor(
         )
         .connect_with(process, async move |connection| {
             let initialized = connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(
-                    Implementation::new("wisp-science", env!("CARGO_PKG_VERSION")),
-                ))
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_capabilities(
+                            ClientCapabilities::new().auth(AuthCapabilities::new().terminal(true)),
+                        )
+                        .client_info(Implementation::new(
+                            "wisp-science",
+                            env!("CARGO_PKG_VERSION"),
+                        )),
+                )
                 .block_task()
                 .await?;
             if initialized.protocol_version != ProtocolVersion::V1 {
@@ -773,10 +792,23 @@ fn agent_info(response: agent_client_protocol::schema::v1::InitializeResponse) -
 }
 
 fn auth_method(method: AuthMethod) -> AcpAuthMethod {
+    let (kind, args, env) = match &method {
+        AuthMethod::Agent(_) => (AcpAuthMethodKind::Agent, Vec::new(), BTreeMap::new()),
+        AuthMethod::Terminal(method) => (
+            AcpAuthMethodKind::Terminal,
+            method.args.clone(),
+            method.env.clone().into_iter().collect(),
+        ),
+        AuthMethod::EnvVar(_) => (AcpAuthMethodKind::Environment, Vec::new(), BTreeMap::new()),
+        _ => (AcpAuthMethodKind::Unknown, Vec::new(), BTreeMap::new()),
+    };
     AcpAuthMethod {
         id: method.id().to_string(),
         name: method.name().to_string(),
         description: method.description().map(str::to_string),
+        kind,
+        args,
+        env,
     }
 }
 

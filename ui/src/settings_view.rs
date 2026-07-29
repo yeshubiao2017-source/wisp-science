@@ -435,6 +435,7 @@ pub(super) fn SettingsView(
     save_model_form: Callback<web_sys::MouseEvent>,
     save_specialist_form: Callback<web_sys::MouseEvent>,
     test_reviewer_form: Callback<web_sys::MouseEvent>,
+    authenticate_acp_agent: Callback<(String, String)>,
     validate_model_form: Callback<web_sys::MouseEvent>,
     start_specialist_chat: Callback<web_sys::MouseEvent>,
     refresh_conns: Callback<()>,
@@ -1815,13 +1816,7 @@ pub(super) fn SettingsView(
                                                                                             ev.stop_propagation();
                                                                                             let id = id.clone();
                                                                                             let method_id = method_id.clone();
-                                                                                            spawn_local(async move {
-                                                                                                let args = to_value(&serde_json::json!({ "id": id, "methodId": method_id })).unwrap();
-                                                                                                match invoke_checked("authenticate_acp_agent", args).await {
-                                                                                                    Ok(_) => acp_form_msg.set(Some((true, t(Locale::detect_browser(), "models.acp_auth_ok").into()))),
-                                                                                                    Err(error) => acp_form_msg.set(Some((false, js_error_text(error)))),
-                                                                                                }
-                                                                                            });
+                                                                                            authenticate_acp_agent.call((id, method_id));
                                                                                         }>{method.name.clone()}</button>
                                                                                 }
                                                                             }).collect_view()}

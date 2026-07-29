@@ -1,4 +1,8 @@
-use crate::{acp_bridge_launch, ActiveProject, AgentEvent, AppState};
+use crate::{
+    acp_bridge_launch,
+    terminal_sessions::{TerminalManager, TerminalSessionSummary},
+    ActiveProject, AgentEvent, AppState,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -17,13 +21,14 @@ use wisp_acp::{
     acp::schema::v1::{
         ContentBlock, McpServer, McpServerStdio, ResourceLink, SessionId, TextContent,
     },
-    AcpAgentProfile as LaunchProfile, AcpPermissionKind, AcpPermissionRequest, AcpSessionEvent,
-    AcpSessionHandle, AcpStopReason, AcpUpdateKind,
+    AcpAgentProfile as LaunchProfile, AcpAuthMethodKind, AcpPermissionKind, AcpPermissionRequest,
+    AcpSessionEvent, AcpSessionHandle, AcpStopReason, AcpUpdateKind,
 };
 use wisp_llm::Message;
 
 const PROFILES_KEY: &str = "acp_agent_profiles";
 const ACP_READ_ONLY_TIMEOUT: Duration = Duration::from_secs(90);
+const ACP_SESSION_START_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ACP_SHARED_CONTEXT_MAX_CHARS: usize = 24_000;
 
@@ -138,10 +143,17 @@ fn info_dto(handle: &AcpSessionHandle) -> AcpAgentInfoDto {
             .auth_methods
             .iter()
             .map(|method| {
+                let method_type = match method.kind {
+                    AcpAuthMethodKind::Agent => "agent",
+                    AcpAuthMethodKind::Terminal => "terminal",
+                    AcpAuthMethodKind::Environment => "env_var",
+                    AcpAuthMethodKind::Unknown => "unknown",
+                };
                 serde_json::json!({
                     "id": method.id,
                     "name": method.name,
                     "description": method.description,
+                    "type": method_type,
                 })
             })
             .collect(),
@@ -310,9 +322,11 @@ pub(crate) async fn test_acp_agent(
 #[tauri::command]
 pub(crate) async fn authenticate_acp_agent(
     state: State<'_, AppState>,
+    terminals: State<'_, TerminalManager>,
+    window: tauri::WebviewWindow,
     id: String,
     method_id: String,
-) -> Result<(), String> {
+) -> Result<Option<TerminalSessionSummary>, String> {
     let profile = profiles(&state.store)
         .await
         .into_iter()
@@ -321,12 +335,48 @@ pub(crate) async fn authenticate_acp_agent(
     let handle = AcpSessionHandle::launch(launch_profile(&profile))
         .await
         .map_err(|error| error.to_string())?;
-    let result = handle
-        .authenticate(method_id)
-        .await
-        .map_err(|error| error.to_string());
-    handle.shutdown(Duration::from_secs(2)).await;
-    result
+    let method = handle
+        .info()
+        .auth_methods
+        .iter()
+        .find(|method| method.id == method_id)
+        .cloned()
+        .ok_or_else(|| "The ACP authentication method is no longer available.".to_string())?;
+    match method.kind {
+        AcpAuthMethodKind::Agent => {
+            let result = handle
+                .authenticate(method_id)
+                .await
+                .map_err(|error| error.to_string());
+            handle.shutdown(Duration::from_secs(2)).await;
+            result.map(|()| None)
+        }
+        AcpAuthMethodKind::Terminal => {
+            handle.shutdown(Duration::from_secs(2)).await;
+            let project = state.active(window.label());
+            let mut args = profile.args.clone();
+            args.extend(method.args);
+            terminals
+                .open_auth(
+                    &project.id,
+                    &project.root,
+                    &profile.id,
+                    &profile.label,
+                    profile.command,
+                    args,
+                    method.env.into_iter().collect(),
+                )
+                .map(Some)
+        }
+        AcpAuthMethodKind::Environment => {
+            handle.shutdown(Duration::from_secs(2)).await;
+            Err("Environment-variable ACP authentication is not supported in this build.".into())
+        }
+        AcpAuthMethodKind::Unknown => {
+            handle.shutdown(Duration::from_secs(2)).await;
+            Err("This ACP authentication method type is not supported.".into())
+        }
+    }
 }
 
 /// One-shot, read-only ACP answer: launch a throwaway session without MCP
@@ -566,30 +616,48 @@ async fn runtime_for(
             .map_err(|error| error.to_string())?,
     );
     let bridge = vec![mcp_server(state, project, frame_id, None)?];
-    let (session_id, session_state) = if let Some(binding) = &binding {
-        let id = SessionId::new(binding.agent_session_id.clone());
-        match handle
-            .resume_session(id.clone(), &cwd, bridge.clone())
-            .await
-        {
-            Ok(state) => (id, state),
-            Err(wisp_acp::AcpError::Unsupported(_)) => {
-                match handle.load_session(id.clone(), &cwd, bridge).await {
-                    Ok(state) => (id, state),
-                    Err(wisp_acp::AcpError::Unsupported(_)) => {
-                        return Err("This ACP Agent cannot resume or load the saved session.".into())
+    let cancel = setup_cancel_for_frame(state, frame_id).await;
+    let setup_result: Result<_, String> = async {
+        if let Some(binding) = &binding {
+            let id = SessionId::new(binding.agent_session_id.clone());
+            match await_acp_session_setup(
+                handle.resume_session(id.clone(), &cwd, bridge.clone()),
+                cancel.as_deref(),
+            )
+            .await?
+            {
+                Ok(state) => Ok((id, state)),
+                Err(wisp_acp::AcpError::Unsupported(_)) => {
+                    match await_acp_session_setup(
+                        handle.load_session(id.clone(), &cwd, bridge),
+                        cancel.as_deref(),
+                    )
+                    .await?
+                    {
+                        Ok(state) => Ok((id, state)),
+                        Err(wisp_acp::AcpError::Unsupported(_)) => {
+                            Err("This ACP Agent cannot resume or load the saved session.".into())
+                        }
+                        Err(error) => Err(error.to_string()),
                     }
-                    Err(error) => return Err(error.to_string()),
                 }
+                Err(error) => Err(error.to_string()),
             }
-            Err(error) => return Err(error.to_string()),
+        } else {
+            let start =
+                await_acp_session_setup(handle.new_session(&cwd, bridge), cancel.as_deref())
+                    .await?
+                    .map_err(|error| error.to_string())?;
+            Ok((start.session_id, start.state))
         }
-    } else {
-        let start = handle
-            .new_session(&cwd, bridge)
-            .await
-            .map_err(|error| error.to_string())?;
-        (start.session_id, start.state)
+    }
+    .await;
+    let (session_id, session_state) = match setup_result {
+        Ok(value) => value,
+        Err(error) => {
+            handle.shutdown(Duration::from_secs(1)).await;
+            return Err(error);
+        }
     };
     // `availableModes` decides whether the plan toggle and the plan card actions
     // render at all, and it is a property of the profile rather than of this
@@ -643,6 +711,49 @@ async fn runtime_for(
         .await
         .insert(frame_id.to_string(), runtime.clone());
     Ok(runtime)
+}
+
+async fn setup_cancel_for_frame(state: &AppState, frame_id: &str) -> Option<Arc<AtomicBool>> {
+    let visible_frame_id = visible_frame_id(state, frame_id).await;
+    state
+        .sessions
+        .lock()
+        .await
+        .get(&visible_frame_id)
+        .map(|runtime| runtime.cancel.clone())
+}
+
+async fn await_acp_session_setup<F, T>(
+    future: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<Result<T, wisp_acp::AcpError>, String>
+where
+    F: Future<Output = Result<T, wisp_acp::AcpError>>,
+{
+    await_acp_session_setup_with_timeout(future, cancel, ACP_SESSION_START_TIMEOUT).await
+}
+
+async fn await_acp_session_setup_with_timeout<F, T>(
+    future: F,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<Result<T, wisp_acp::AcpError>, String>
+where
+    F: Future<Output = Result<T, wisp_acp::AcpError>>,
+{
+    tokio::pin!(future);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let cancellation = wait_for_cancel(cancel);
+    tokio::pin!(cancellation);
+    tokio::select! {
+        result = &mut future => Ok(result),
+        _ = &mut deadline => Err(format!(
+            "ACP session setup timed out after {} seconds. Test the Agent connection and complete its sign-in before retrying.",
+            timeout.as_secs()
+        )),
+        _ = &mut cancellation => Err("ACP session setup was cancelled.".into()),
+    }
 }
 
 fn text_from_payload(payload: &serde_json::Value) -> Option<&str> {
@@ -1996,6 +2107,39 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(completed, "review complete");
+    }
+
+    #[tokio::test]
+    async fn session_setup_wait_is_bounded_and_cancellable() {
+        let timed_out = await_acp_session_setup_with_timeout(
+            std::future::pending::<Result<(), wisp_acp::AcpError>>(),
+            None,
+            Duration::from_millis(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(timed_out.contains("timed out"));
+        assert!(timed_out.contains("complete its sign-in"));
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = await_acp_session_setup_with_timeout(
+            std::future::pending::<Result<(), wisp_acp::AcpError>>(),
+            Some(&cancel),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(cancelled.contains("cancelled"));
+
+        let completed = await_acp_session_setup_with_timeout(
+            async { Ok::<_, wisp_acp::AcpError>("ready") },
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(completed, "ready");
     }
 
     #[tokio::test]

@@ -1424,6 +1424,19 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
             mockAcpAgents = mockAcpAgents.filter((agent) => agent.id !== arg("id"));
             return mockAcpAgents;
           case "test_acp_agent":
+            if (mockAcpAgents.find((agent) => agent.id === arg("id"))?.label === "Claude ACP") {
+              return {
+                protocolVersion: 1,
+                implementation: { name: "claude-agent-acp", title: "Claude Agent", version: "0.63.0" },
+                capabilities: {},
+                authMethods: [{
+                  id: "claude-ai-login",
+                  name: "Claude Subscription",
+                  description: "Use Claude subscription",
+                  type: "terminal",
+                }],
+              };
+            }
             return {
               protocolVersion: 1,
               implementation: { name: "fake-acp", title: "Fake ACP", version: "1.0" },
@@ -1431,6 +1444,18 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
               authMethods: [{ id: "browser", name: "Sign in", description: "Authenticate in browser" }],
             };
           case "authenticate_acp_agent":
+            if (arg("methodId") === "claude-ai-login") {
+              return {
+                id: "terminal-claude-auth",
+                projectId: "project-default",
+                contextId: "acp-auth:claude",
+                title: "Claude ACP — Login",
+                kind: "local",
+                displayCwd: "/tmp/mock-project",
+                processId: 321,
+                running: true,
+              };
+            }
             return null;
           case "set_acp_session_config": {
             const configId = String(arg("configId") ?? "");

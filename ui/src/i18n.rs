@@ -254,6 +254,9 @@ fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
         (Locale::En, "models.acp_command") => Some("Command"),
         (Locale::En, "models.acp_args") => Some("Arguments (one per line)"),
         (Locale::En, "models.acp_auth_ok") => Some("Authentication completed"),
+        (Locale::En, "models.acp_auth_terminal") => {
+            Some("Login terminal opened. Finish signing in there, then test the connection again.")
+        }
         (Locale::En, "composer.add") => Some("Add to message"),
         (Locale::En, "composer.compose") => Some("Compose"),
         (Locale::En, "composer.group_add") => Some("Add to message"),
@@ -1697,6 +1700,9 @@ Do not leave generated files in the project root.",
         (Locale::Zh, "models.acp_command") => Some("Command"),
         (Locale::Zh, "models.acp_args") => Some("Arguments（每行一个）"),
         (Locale::Zh, "models.acp_auth_ok") => Some("认证完成"),
+        (Locale::Zh, "models.acp_auth_terminal") => {
+            Some("登录终端已打开。请在终端完成登录，然后重新测试连接。")
+        }
         (Locale::Zh, "composer.add") => Some("添加到消息"),
         (Locale::Zh, "composer.compose") => Some("撰写"),
         (Locale::Zh, "composer.group_add") => Some("添加到消息"),

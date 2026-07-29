@@ -488,6 +488,29 @@ test("ACP Agent settings create, test, and authenticate an installed agent", asy
   await expect.poll(() => lastInvokeArgs(page, "authenticate_acp_agent")).toMatchObject({ methodId: "browser" });
 });
 
+test("terminal ACP authentication opens the in-app login terminal", async ({ page }) => {
+  await enterApp(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Models", exact: true }).click();
+  await page.getByTestId("open-acp-agents-from-settings").click();
+  await page.getByTestId("add-acp-agent-settings").click();
+  const settings = page.getByTestId("acp-agents-settings");
+  await settings.getByTestId("acp-agent-label").fill("Claude ACP");
+  await settings.getByTestId("acp-agent-command").fill("/opt/claude-agent-acp");
+  await settings.getByTestId("save-acp-agent").click();
+
+  const row = page.getByTestId("acp-agent-row").filter({ hasText: "Claude ACP" });
+  await row.getByTestId("test-acp-agent").click();
+  await expect(row.getByTestId("acp-agent-info")).toContainText("Claude Agent 0.63.0");
+  await row.getByTestId("authenticate-acp-agent").click();
+
+  await expect.poll(() => lastInvokeArgs(page, "authenticate_acp_agent")).toMatchObject({
+    methodId: "claude-ai-login",
+  });
+  await expect(page.getByText(/Login terminal opened|登录终端已打开/)).toBeVisible();
+  await expect(page.getByTestId("terminal-dock")).toContainText("Claude ACP — Login");
+});
+
 test("selecting an ACP Agent from a populated HTTP session starts a fresh session", async ({ page }) => {
   await enterApp(page);
   await composer(page).fill("existing HTTP turn");

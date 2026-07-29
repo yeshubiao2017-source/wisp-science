@@ -42,7 +42,11 @@ Click a row to edit. HTTP and ACP both use Cancel / Save on the subpage.
 
 4. Click **Save Agent**.
 5. Click **Test Connection**. A success message means Wisp could launch the process and complete ACP `initialize`.
-6. If auth methods appear after the test, click the advertised button (for example browser login). Credentials stay with the agent; Wisp does not store them in SQLite.
+6. If auth methods appear after the test, click the advertised button. Agent-managed
+   auth continues in the Agent; terminal auth opens a dedicated Wisp terminal
+   tab with the Agent's exact argv. Finish login there, then run **Test
+   Connection** again. Credentials stay with the Agent CLI; Wisp does not store
+   them in SQLite.
 7. Close the dialog, open the model picker again, and select the ACP Agent under **ACP Agents**.
 8. Send a prompt. The first prompt locks that session to the selected agent.
 
@@ -109,6 +113,38 @@ npm install -g @agentclientprotocol/claude-agent-acp
 | Command | `claude-agent-acp` |
 | Arguments | _(empty)_ |
 
+Claude subscription login is exposed by the adapter as ACP terminal
+authentication. After **Test Connection**, click **Claude Subscription**. Wisp
+opens an in-app terminal running the adapter's advertised `--cli auth login
+--claudeai` argv. Complete the browser/terminal flow there; Wisp never reads or
+copies the resulting Claude credential.
+
+On macOS, prefer the absolute path returned by `which claude-agent-acp` when
+Wisp is opened from Finder, because Finder does not inherit every interactive
+shell PATH entry.
+
+### Kimi Code native ACP
+
+Kimi Code 0.30 or newer includes an ACP server, so no npm adapter is needed:
+
+```bash
+kimi --version
+kimi acp
+```
+
+In Wisp:
+
+| Field | Value |
+| --- | --- |
+| Label | `Kimi ACP` |
+| Command | `kimi` (on macOS prefer the absolute path returned by `which kimi`) |
+| Arguments | `acp` |
+
+After **Test Connection**, click the login method advertised by Kimi. This uses
+Kimi's own account/device flow and its own credential store. A message that
+says `Authentication required` means ACP connectivity succeeded but Kimi login
+has not been completed yet.
+
 ## Using an ACP session
 
 - Select the agent on an empty session. Wisp initializes the ACP session without
@@ -120,6 +156,9 @@ npm install -g @agentclientprotocol/claude-agent-acp
 - Permission cards show the exact options the agent returns; choose one to continue.
 - If the agent advertises session config options (model, mode, …), open the compact ACP model menu beside Send to adjust them.
 - Stop cancels the active ACP turn for the bound session.
+- Session creation/resume is bounded to 30 seconds and also observes Stop. If an
+  Agent waits for login during `session/new`, Wisp terminates that launch and
+  asks you to finish sign-in instead of leaving the composer stuck indefinitely.
 - After restart, Wisp reconnects only when the same profile fingerprint and project path still match and the agent supports resume/load. Editing Command/Arguments creates a new fingerprint; start a fresh session.
 
 ## Using ACP Agents as shared-conversation participants
@@ -242,7 +281,10 @@ can be imported into the current project without copy/paste (#464).
 | Symptom | Likely fix |
 | --- | --- |
 | Test Connection fails immediately | Command not on PATH, wrong Windows wrapper (`npx` vs `npx.cmd`), or Arguments still glued into Command |
-| Auth button fails | Finish login/API key setup for the underlying agent outside Wisp, then retest |
+| Claude has no login button | Upgrade to this build and retest; Wisp must advertise ACP terminal authentication |
+| Login opens a terminal | Expected for Claude. Finish the official CLI flow in that tab, then click Test Connection again |
+| `Authentication required` | ACP is reachable but the underlying Claude/Kimi CLI is not logged in |
+| Session setup times out | Complete the Agent's advertised login, retest, and retry the message |
 | “selection is locked after the first prompt” | Expected; create a new empty session to change backend |
 | “profile or project path changed” | Profile Command/Arguments or project cwd changed; start a new ACP session |
 | Agent runs but has no science tools | Confirm the session started through Wisp (MCP bridge is injected automatically) |
@@ -257,7 +299,9 @@ can be imported into the current project without copy/paste (#464).
 
 - Local stdio only — no remote / WSL / SSH ACP transport yet
 - No in-app ACP registry installer — configure an already-installed agent command
-- No ACP rewind/fork, image/audio prompt blocks, or client-provided terminal/filesystem in this release
+- No ACP rewind/fork, image/audio prompt blocks, or general client-provided
+  terminal/filesystem methods in this release. The in-app terminal is used only
+  for an Agent's explicitly advertised ACP terminal-auth argv.
 - Shared-conversation participant bindings are local to the current project
   database and are not yet reconstructed by project export/import
 - Participant turns do not yet run automatic review; request review explicitly

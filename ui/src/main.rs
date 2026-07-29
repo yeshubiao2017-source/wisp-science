@@ -5555,6 +5555,50 @@ fn App() -> impl IntoView {
         });
     });
 
+    let authenticate_acp_agent = Callback::new(move |(id, method_id): (String, String)| {
+        spawn_local(async move {
+            settings_busy.set(true);
+            let args =
+                to_value(&serde_json::json!({ "id": id, "methodId": method_id })).unwrap();
+            match invoke_checked("authenticate_acp_agent", args).await {
+                Ok(value) => {
+                    match serde_wasm_bindgen::from_value::<Option<TerminalSessionSummary>>(value) {
+                        Ok(Some(session)) => {
+                            let session_id = session.id.clone();
+                            terminal_sessions.update(|sessions| {
+                                if let Some(existing) =
+                                    sessions.iter_mut().find(|item| item.id == session_id)
+                                {
+                                    *existing = session;
+                                } else {
+                                    sessions.push(session);
+                                }
+                            });
+                            active_terminal_id.set(Some(session_id));
+                            terminal_panel_open.set(true);
+                            terminal_add_menu_open.set(false);
+                            let message =
+                                t(locale.get_untracked(), "models.acp_auth_terminal").to_string();
+                            acp_form_msg.set(Some((true, message.clone())));
+                            show_toast(&message);
+                            // The settings overlay sits above the terminal dock.
+                            // Close it so the interactive OAuth/TUI prompt is
+                            // immediately reachable.
+                            show_settings.set(false);
+                        }
+                        Ok(None) => acp_form_msg.set(Some((
+                            true,
+                            t(locale.get_untracked(), "models.acp_auth_ok").into(),
+                        ))),
+                        Err(error) => acp_form_msg.set(Some((false, error.to_string()))),
+                    }
+                }
+                Err(error) => acp_form_msg.set(Some((false, js_error_text(error)))),
+            }
+            settings_busy.set(false);
+        });
+    });
+
     let close_terminal_session = Callback::new(move |session_id: String| {
         spawn_local(async move {
             let arg =
@@ -12174,6 +12218,7 @@ fn App() -> impl IntoView {
             save_model_form=Callback::new(save_model_form)
             save_specialist_form=Callback::new(save_specialist_form)
             test_reviewer_form=Callback::new(test_reviewer_form)
+            authenticate_acp_agent=authenticate_acp_agent
             validate_model_form=Callback::new(validate_model_form)
             start_specialist_chat=start_specialist_chat
             refresh_conns=Callback::new(move |_: ()| refresh_conns())

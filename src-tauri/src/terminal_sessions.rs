@@ -217,6 +217,38 @@ impl TerminalManager {
         Ok(summary)
     }
 
+    pub(crate) fn open_auth(
+        &self,
+        project_id: &str,
+        project_root: &Path,
+        profile_id: &str,
+        profile_label: &str,
+        program: String,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+    ) -> Result<TerminalSessionSummary, String> {
+        let label = if profile_label.trim().is_empty() {
+            "ACP Agent"
+        } else {
+            profile_label.trim()
+        };
+        let spec = build_auth_terminal_launch_spec(project_root, program, args, envs)?;
+        let (session, reader, child) = spawn_command_session(
+            project_id,
+            &format!("acp-auth:{profile_id}"),
+            &format!("{label} — Login"),
+            "local",
+            spec,
+            false,
+        )?;
+        let summary = session.summary();
+        lock(&self.state)
+            .sessions
+            .insert(session.id.clone(), Arc::clone(&session));
+        start_terminal_workers(Arc::clone(&session), reader, child);
+        Ok(summary)
+    }
+
     fn get(&self, id: &str) -> Result<Arc<TerminalSession>, String> {
         lock(&self.state)
             .sessions
@@ -244,10 +276,58 @@ impl TerminalManager {
     }
 }
 
+pub(crate) fn build_auth_terminal_launch_spec(
+    project_root: &Path,
+    program: String,
+    args: Vec<String>,
+    envs: Vec<(String, String)>,
+) -> Result<TerminalLaunchSpec, String> {
+    if program.trim().is_empty() {
+        return Err("ACP authentication command is empty.".into());
+    }
+    Ok(TerminalLaunchSpec {
+        program,
+        args,
+        cwd: Some(project_root.to_path_buf()),
+        display_cwd: project_root.to_string_lossy().into_owned(),
+        envs,
+    })
+}
+
 fn spawn_session(
     project_id: &str,
     context: &wisp_store::ExecutionContext,
     spec: TerminalLaunchSpec,
+) -> Result<
+    (
+        Arc<TerminalSession>,
+        Box<dyn Read + Send>,
+        Box<dyn Child + Send + Sync>,
+    ),
+    String,
+> {
+    let label = if context.label.trim().is_empty() {
+        context.id.as_str()
+    } else {
+        context.label.as_str()
+    };
+    spawn_command_session(
+        project_id,
+        &context.id,
+        &format!("{label} — Terminal"),
+        context.kind.as_str(),
+        spec,
+        context.kind == wisp_store::ExecutionContextKind::Ssh,
+    )
+}
+
+fn spawn_command_session(
+    project_id: &str,
+    context_id: &str,
+    title: &str,
+    kind: &str,
+    spec: TerminalLaunchSpec,
+    cleanup_ssh_auth_env: bool,
 ) -> Result<
     (
         Arc<TerminalSession>,
@@ -277,11 +357,15 @@ fn spawn_session(
     }
 
     let child = pair.slave.spawn_command(command).map_err(|error| {
-        crate::ssh_hosts::cleanup_password_auth_env(&spec.envs);
-        format!("failed to start {} terminal: {error}", context.id)
+        if cleanup_ssh_auth_env {
+            crate::ssh_hosts::cleanup_password_auth_env(&spec.envs);
+        }
+        format!("failed to start {context_id} terminal: {error}")
     })?;
     // Password askpass is only needed while OpenSSH authenticates.
-    crate::ssh_hosts::cleanup_password_auth_env(&spec.envs);
+    if cleanup_ssh_auth_env {
+        crate::ssh_hosts::cleanup_password_auth_env(&spec.envs);
+    }
     drop(pair.slave);
 
     let reader = pair
@@ -294,17 +378,12 @@ fn spawn_session(
         .map_err(|error| format!("failed to write terminal PTY: {error}"))?;
     let process_id = child.process_id();
     let killer = child.clone_killer();
-    let label = if context.label.trim().is_empty() {
-        context.id.clone()
-    } else {
-        context.label.clone()
-    };
     let session = Arc::new(TerminalSession {
         id: uuid::Uuid::new_v4().to_string(),
         project_id: project_id.into(),
-        context_id: context.id.clone(),
-        title: format!("{label} — Terminal"),
-        kind: context.kind.as_str().into(),
+        context_id: context_id.into(),
+        title: title.into(),
+        kind: kind.into(),
         display_cwd: spec.display_cwd,
         process_id,
         master: Mutex::new(pair.master),
@@ -506,6 +585,32 @@ mod tests {
             ["-d", "Ubuntu-24.04", "--cd", r"C:\Users\scientist\project"]
         );
         assert_eq!(spec.cwd, None);
+    }
+
+    #[test]
+    fn builds_acp_auth_terminal_without_shell_joining() {
+        let root = Path::new("/tmp/project with spaces");
+        let spec = build_auth_terminal_launch_spec(
+            root,
+            "/opt/Claude Agent/claude-agent-acp".into(),
+            vec![
+                "--cli".into(),
+                "auth".into(),
+                "login".into(),
+                "--claudeai".into(),
+            ],
+            vec![("ACP_TEST".into(), "value with spaces".into())],
+        )
+        .unwrap();
+
+        assert_eq!(spec.program, "/opt/Claude Agent/claude-agent-acp");
+        assert_eq!(
+            spec.args,
+            ["--cli", "auth", "login", "--claudeai"],
+            "each ACP argument remains one argv entry"
+        );
+        assert_eq!(spec.cwd.as_deref(), Some(root));
+        assert_eq!(spec.envs, [("ACP_TEST".into(), "value with spaces".into())]);
     }
 
     #[test]

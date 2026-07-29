@@ -64,4 +64,4 @@ roundtable 或 Agent 主动互相调用。
 - [x] 同一父会话真实 A → B → C 验收（Kimi 同时读到 `[A_CODEX]` 与 `[B_CLAUDE]`）
 - [x] 必要兼容性修复与自动化测试（Rust、WASM 与 Playwright 全量验证通过）
 - [x] macOS 构建与重启恢复验收（三个 participant 标签和消息均恢复）
-- [ ] 推送个人 fork（不创建上游 PR）
+- [x] 推送个人 fork（不创建上游 PR）

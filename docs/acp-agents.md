@@ -123,6 +123,23 @@ On macOS, prefer the absolute path returned by `which claude-agent-acp` when
 Wisp is opened from Finder, because Finder does not inherit every interactive
 shell PATH entry.
 
+On Apple Silicon, a terminal warning that the CPU lacks AVX usually means the
+adapter was installed by an x86_64 Node under Rosetta and therefore selected
+the x86_64 Claude SDK binary. Do not install the warning's x64 Bun fallback.
+Either reinstall the adapter with an arm64 Node, or point the adapter at an
+already-installed native Claude Code binary. The latter can be expressed
+without a shell wrapper:
+
+| Field | Value |
+| --- | --- |
+| Command | `/usr/bin/env` |
+| Arguments, line 1 | `CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude` |
+| Arguments, line 2 | `/absolute/path/to/arm64/node` |
+| Arguments, line 3 | `/absolute/path/to/claude-agent-acp/dist/index.js` |
+
+Run `file` on the Node and Claude executables first: both should report `arm64`
+or a universal binary on an Apple Silicon Mac.
+
 ### Kimi Code native ACP
 
 Kimi Code 0.30 or newer includes an ACP server, so no npm adapter is needed:

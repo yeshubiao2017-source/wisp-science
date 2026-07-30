@@ -991,6 +991,41 @@ body:has(.settings-page) .projects-screen { display: none; }
 .settings-list-use:focus-visible { opacity: 1; }
 .settings-list-use:hover { border-color: var(--clay); color: var(--clay); }
 .model-form { margin-top: 0; }
+.acp-defaults-editor {
+  display: grid;
+  gap: 10px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sunken);
+}
+.acp-defaults-editor > .row {
+  justify-content: space-between;
+  align-items: flex-start;
+  margin: 0;
+}
+.acp-defaults-editor > .row > div {
+  display: grid;
+  gap: 3px;
+}
+.acp-defaults-editor > .row .hint,
+.acp-defaults-editor > .hint {
+  padding: 0;
+  background: transparent;
+}
+.acp-default-config-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(180px, 260px);
+  align-items: center;
+  gap: 14px;
+}
+.acp-default-config-row > span {
+  font-size: 13px;
+  color: var(--text-muted);
+}
+.acp-default-config-row select {
+  min-width: 0;
+}
 
 .model-empty-hint {
   margin: 0;

@@ -6240,6 +6240,7 @@ pub fn run() {
             acp::save_acp_agent,
             acp::remove_acp_agent,
             acp::test_acp_agent,
+            acp::inspect_acp_agent_config_options,
             acp::authenticate_acp_agent,
             acp::respond_acp_permission,
             acp::respond_ask_user,

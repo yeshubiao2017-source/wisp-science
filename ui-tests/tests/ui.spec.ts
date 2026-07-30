@@ -511,6 +511,57 @@ test("terminal ACP authentication opens the in-app login terminal", async ({ pag
   await expect(page.getByTestId("terminal-dock")).toContainText("Claude ACP — Login");
 });
 
+test("ACP Agent defaults are editable and appear on @ participant labels", async ({ page }) => {
+  await enterApp(page, "/?mockAcpDefaults=1");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Models", exact: true }).click();
+  await page.getByTestId("open-acp-agents-from-settings").click();
+
+  const row = page.getByTestId("acp-agent-row").filter({ hasText: "Test ACP Agent" });
+  await expect(row.getByTestId("acp-agent-default-summary")).toHaveText("Smart · High");
+  await row.click();
+  await expect.poll(() => lastInvokeArgs(page, "inspect_acp_agent_config_options")).toMatchObject({
+    id: "acp-test",
+  });
+
+  const defaults = page.getByTestId("acp-default-config");
+  await expect(defaults).toHaveCount(2);
+  await expect(defaults.filter({ has: page.locator('option[value="smart"]') })).toHaveValue("smart");
+  await page.getByLabel("model").selectOption("fast");
+  await page.getByLabel("reasoning_effort").selectOption("xhigh");
+  await page.getByTestId("save-acp-agent").click();
+
+  await expect.poll(() => lastInvokeArgs(page, "save_acp_agent")).toMatchObject({
+    profile: {
+      id: "acp-test",
+      config_defaults: [
+        {
+          config_id: "model",
+          value: { value: "fast" },
+          value_label: "Fast",
+        },
+        {
+          config_id: "reasoning_effort",
+          value: { value: "xhigh" },
+          value_label: "Extra high",
+        },
+      ],
+    },
+  });
+  await expect(row.getByTestId("acp-agent-default-summary")).toHaveText("Fast · Extra high");
+
+  await page.locator(".settings-head-close").click();
+  const composerInput = composer(page);
+  await composerInput.pressSequentially("@Test");
+  await expect(page.locator(".mention-menu")).toContainText(
+    "@Test ACP Agent · Fast · Extra high",
+  );
+  await page.locator(".mention-menu .mention-item", { hasText: "@Test ACP Agent" }).click();
+  await expect(page.locator('[data-reference-kind="acp-participant"]')).toContainText(
+    "@Test ACP Agent · Fast · Extra high",
+  );
+});
+
 test("selecting an ACP Agent from a populated HTTP session starts a fresh session", async ({ page }) => {
   await enterApp(page);
   await composer(page).fill("existing HTTP turn");

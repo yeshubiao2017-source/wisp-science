@@ -178,6 +178,29 @@ has not been completed yet.
   asks you to finish sign-in instead of leaving the composer stuck indefinitely.
 - After restart, Wisp reconnects only when the same profile fingerprint and project path still match and the agent supports resume/load. Editing Command/Arguments creates a new fingerprint; start a fresh session.
 
+### Defaults for new ACP sessions
+
+Open **Settings → Models → ACP Agents**, select a saved Agent, then use
+**Refresh options** under **Defaults for new sessions**. Wisp starts a
+throwaway session and lists only the model, reasoning-effort, and Thinking
+options that this Agent currently advertises through ACP.
+
+- Each field can be changed later or reset to **Agent default**.
+- Saving a preset affects only ACP sessions created afterwards. Existing direct
+  sessions and hidden `@` participant sessions keep their current settings.
+- The compact model menu remains a current-session override.
+- The `@` participant chip shows the saved preset, for example
+  `@Claude ACP · Opus · High`.
+- Assistant messages save the session's actual advertised configuration
+  snapshot, so later preset edits do not rewrite transcript history.
+- If an Agent upgrade removes a saved option or value, Wisp skips that stale
+  item, keeps the Agent default, and shows a warning. Other valid preset fields
+  still apply.
+
+Wisp does not hard-code Codex, Claude, or Kimi model names. The Agent's ACP
+`configOptions` remain authoritative, so the exact choices can differ by CLI
+version, account, and subscription.
+
 ## Using ACP Agents as shared-conversation participants
 
 Keep the conversation on Wisp's normal model, type `@` in the composer, and

@@ -19,7 +19,9 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use wisp_acp::{
     acp::schema::v1::{
-        ContentBlock, McpServer, McpServerStdio, ResourceLink, SessionId, TextContent,
+        ContentBlock, McpServer, McpServerStdio, ResourceLink, SessionConfigKind,
+        SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+        SessionConfigSelectOptions, SessionId, TextContent,
     },
     AcpAgentProfile as LaunchProfile, AcpAuthMethodKind, AcpPermissionKind, AcpPermissionRequest,
     AcpSessionEvent, AcpSessionHandle, AcpStopReason, AcpUpdateKind,
@@ -33,6 +35,16 @@ const ACP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ACP_SHARED_CONTEXT_MAX_CHARS: usize = 24_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AcpAgentConfigDefault {
+    pub config_id: String,
+    pub config_name: String,
+    pub value: serde_json::Value,
+    pub value_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AcpAgentProfile {
     #[serde(default)]
     pub id: String,
@@ -40,6 +52,12 @@ pub(crate) struct AcpAgentProfile {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Per-Agent defaults captured from that Agent's own ACP config options.
+    ///
+    /// These are intentionally excluded from `fingerprint`: changing a default
+    /// affects future sessions and must not invalidate an already-bound one.
+    #[serde(default)]
+    pub config_defaults: Vec<AcpAgentConfigDefault>,
 }
 
 // The webview DTOs (ui/src/dto.rs) deserialize with rename_all = "camelCase";
@@ -66,10 +84,13 @@ struct PermissionEvent {
 
 pub(crate) struct AcpRuntime {
     pub profile_id: String,
+    pub profile_label: String,
     pub fingerprint: String,
     pub cwd: PathBuf,
     pub session_id: SessionId,
     pub session_state: Mutex<Option<wisp_acp::AcpSessionState>>,
+    pub config_summary: Mutex<String>,
+    pub preset_warnings: Vec<String>,
     pub handle: Arc<AcpSessionHandle>,
 }
 
@@ -81,6 +102,19 @@ fn validate(profile: &AcpAgentProfile) -> Result<(), String> {
     }
     if profile.command.trim().is_empty() {
         return Err("ACP Agent command is required.".into());
+    }
+    for default in &profile.config_defaults {
+        if default.config_id.trim().is_empty() {
+            return Err("ACP Agent default config id is required.".into());
+        }
+        serde_json::from_value::<SessionConfigOptionValue>(default.value.clone()).map_err(
+            |_| {
+                format!(
+                    "ACP Agent default '{}' has an invalid value.",
+                    default.config_id
+                )
+            },
+        )?;
     }
     Ok(())
 }
@@ -95,6 +129,174 @@ pub(crate) fn fingerprint(profile: &AcpAgentProfile) -> String {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
     }
     format!("fnv1a64:{hash:016x}")
+}
+
+fn config_role(category: Option<&str>, id: &str, name: &str) -> Option<u8> {
+    match category {
+        Some("model") => return Some(0),
+        Some("thought_level") => return Some(1),
+        _ => {}
+    }
+    let haystack = format!("{id} {name}").to_lowercase();
+    if haystack == "model model"
+        || haystack
+            .split(|character: char| !character.is_alphanumeric())
+            .any(|word| word == "model")
+    {
+        Some(0)
+    } else if ["reason", "thinking", "thought", "effort"]
+        .iter()
+        .any(|needle| haystack.contains(needle))
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn option_category(option: &SessionConfigOption) -> Option<&'static str> {
+    match option.category.as_ref() {
+        Some(SessionConfigOptionCategory::Model) => Some("model"),
+        Some(SessionConfigOptionCategory::ModelConfig) => Some("model_config"),
+        Some(SessionConfigOptionCategory::ThoughtLevel) => Some("thought_level"),
+        Some(SessionConfigOptionCategory::Mode) => Some("mode"),
+        _ => None,
+    }
+}
+
+fn select_value_label(option: &SessionConfigOption, selected: &str) -> Option<String> {
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(options) => options
+            .iter()
+            .find(|option| option.value.to_string() == selected)
+            .map(|option| option.name.clone()),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .find(|option| option.value.to_string() == selected)
+            .map(|option| option.name.clone()),
+        _ => None,
+    }
+}
+
+fn option_accepts_value(option: &SessionConfigOption, value: &SessionConfigOptionValue) -> bool {
+    match (&option.kind, value) {
+        (SessionConfigKind::Boolean(_), SessionConfigOptionValue::Boolean { .. }) => true,
+        (SessionConfigKind::Select(_), SessionConfigOptionValue::ValueId { value }) => {
+            select_value_label(option, &value.to_string()).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn option_has_value(option: &SessionConfigOption, value: &SessionConfigOptionValue) -> bool {
+    match (&option.kind, value) {
+        (SessionConfigKind::Boolean(current), SessionConfigOptionValue::Boolean { value }) => {
+            current.current_value == *value
+        }
+        (SessionConfigKind::Select(current), SessionConfigOptionValue::ValueId { value }) => {
+            current.current_value.to_string() == value.to_string()
+        }
+        _ => false,
+    }
+}
+
+fn option_current_label(option: &SessionConfigOption) -> Option<String> {
+    match &option.kind {
+        SessionConfigKind::Select(select) => {
+            let current = select.current_value.to_string();
+            select_value_label(option, &current).or(Some(current))
+        }
+        SessionConfigKind::Boolean(boolean) => Some(format!(
+            "{} {}",
+            option.name,
+            if boolean.current_value { "On" } else { "Off" }
+        )),
+        _ => None,
+    }
+}
+
+fn configuration_summary(profile_label: &str, options: Option<&[SessionConfigOption]>) -> String {
+    let mut parts = options
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|option| {
+            let role = config_role(
+                option_category(option),
+                &option.id.to_string(),
+                &option.name,
+            )?;
+            Some((role, option_current_label(option)?))
+        })
+        .collect::<Vec<_>>();
+    parts.sort_by_key(|(role, _)| *role);
+    parts.dedup_by(|left, right| left.1 == right.1);
+    std::iter::once(profile_label.to_string())
+        .chain(parts.into_iter().map(|(_, label)| label))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+async fn apply_config_defaults(
+    handle: &AcpSessionHandle,
+    session_id: &SessionId,
+    mut options: Vec<SessionConfigOption>,
+    defaults: &[AcpAgentConfigDefault],
+) -> (Vec<SessionConfigOption>, Vec<String>) {
+    let mut ordered = defaults.to_vec();
+    ordered.sort_by_key(|default| {
+        config_role(
+            default.category.as_deref(),
+            &default.config_id,
+            &default.config_name,
+        )
+        .unwrap_or(2)
+    });
+    let mut warnings = Vec::new();
+    for default in ordered {
+        let Some(option) = options
+            .iter()
+            .find(|option| option.id.to_string() == default.config_id)
+        else {
+            warnings.push(format!(
+                "Saved ACP default '{}' is no longer available; using the Agent default.",
+                default.config_name
+            ));
+            continue;
+        };
+        let Ok(value) = serde_json::from_value::<SessionConfigOptionValue>(default.value.clone())
+        else {
+            warnings.push(format!(
+                "Saved ACP default '{}' is invalid; using the Agent default.",
+                default.config_name
+            ));
+            continue;
+        };
+        if !option_accepts_value(option, &value) {
+            warnings.push(format!(
+                "Saved ACP default '{}: {}' is no longer available; using the Agent default.",
+                default.config_name, default.value_label
+            ));
+            continue;
+        }
+        if option_has_value(option, &value) {
+            continue;
+        }
+        match handle
+            .set_config(session_id.clone(), default.config_id.clone(), value)
+            .await
+        {
+            Ok(updated) => options = updated,
+            Err(error) => warnings.push(format!(
+                "Could not apply ACP default '{}: {}'; using the Agent default ({error}).",
+                default.config_name, default.value_label
+            )),
+        }
+    }
+    (options, warnings)
 }
 
 pub(crate) async fn profiles(store: &wisp_store::Store) -> Vec<AcpAgentProfile> {
@@ -235,11 +437,13 @@ pub(crate) async fn get_acp_session_state(
 fn acp_session_state_payload(
     frame_id: &str,
     state: Option<&wisp_acp::AcpSessionState>,
+    preset_warnings: &[String],
 ) -> serde_json::Value {
     serde_json::json!({
         "frameId": frame_id,
         "modes": state.and_then(|state| state.modes.clone()),
         "configOptions": state.and_then(|state| state.config_options.clone()),
+        "presetWarnings": preset_warnings,
     })
 }
 
@@ -268,7 +472,11 @@ pub(crate) async fn prepare_acp_session(
     }
     let runtime = runtime_for(&state, &project, &frame_id, Some(agent_profile_id.as_str())).await?;
     let session_state = runtime.session_state.lock().await;
-    Ok(acp_session_state_payload(&frame_id, session_state.as_ref()))
+    Ok(acp_session_state_payload(
+        &frame_id,
+        session_state.as_ref(),
+        &runtime.preset_warnings,
+    ))
 }
 
 #[tauri::command]
@@ -317,6 +525,40 @@ pub(crate) async fn test_acp_agent(
     let info = info_dto(&handle);
     handle.shutdown(Duration::from_secs(2)).await;
     Ok(info)
+}
+
+/// Open a throwaway ACP session and return the configuration options currently
+/// advertised by the Agent. Settings uses this instead of maintaining a
+/// vendor-specific model catalog.
+#[tauri::command]
+pub(crate) async fn inspect_acp_agent_config_options(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    let profile = profiles(&state.store)
+        .await
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .ok_or_else(|| "Unknown ACP Agent.".to_string())?;
+    let project = state.active(window.label());
+    let handle = AcpSessionHandle::launch(launch_profile(&profile))
+        .await
+        .map_err(|error| error.to_string())?;
+    let setup = await_acp_session_setup(handle.new_session(&project.root, vec![]), None).await;
+    let result = match setup {
+        Ok(Ok(start)) => {
+            let options = start.state.config_options.unwrap_or_default();
+            options
+                .into_iter()
+                .map(|option| serde_json::to_value(option).map_err(|error| error.to_string()))
+                .collect()
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error),
+    };
+    handle.shutdown(Duration::from_secs(2)).await;
+    result
 }
 
 #[tauri::command]
@@ -399,7 +641,7 @@ pub(crate) async fn acp_read_only_once(
         .await
         .map_err(|error| error.to_string())?;
     let result = await_read_only_result(
-        acp_read_only_turn(&handle, cwd, prompt_text),
+        acp_read_only_turn(&handle, cwd, prompt_text, &profile.config_defaults),
         ACP_READ_ONLY_TIMEOUT,
         cancel,
     )
@@ -448,11 +690,21 @@ async fn acp_read_only_turn(
     handle: &AcpSessionHandle,
     cwd: &Path,
     prompt_text: &str,
+    defaults: &[AcpAgentConfigDefault],
 ) -> Result<String, String> {
     let start = handle
         .new_session(cwd, vec![])
         .await
         .map_err(|error| error.to_string())?;
+    if !defaults.is_empty() {
+        let _ = apply_config_defaults(
+            handle,
+            &start.session_id,
+            start.state.config_options.unwrap_or_default(),
+            defaults,
+        )
+        .await;
+    }
     let content = vec![ContentBlock::Text(TextContent::new(
         prompt_text.to_string(),
     ))];
@@ -652,13 +904,27 @@ async fn runtime_for(
         }
     }
     .await;
-    let (session_id, session_state) = match setup_result {
+    let (session_id, mut session_state) = match setup_result {
         Ok(value) => value,
         Err(error) => {
             handle.shutdown(Duration::from_secs(1)).await;
             return Err(error);
         }
     };
+    let mut preset_warnings = Vec::new();
+    if binding.is_none() && !profile.config_defaults.is_empty() {
+        let (options, warnings) = apply_config_defaults(
+            &handle,
+            &session_id,
+            session_state.config_options.take().unwrap_or_default(),
+            &profile.config_defaults,
+        )
+        .await;
+        session_state.config_options = Some(options);
+        preset_warnings = warnings;
+    }
+    let config_summary =
+        configuration_summary(&profile.label, session_state.config_options.as_deref());
     // `availableModes` decides whether the plan toggle and the plan card actions
     // render at all, and it is a property of the profile rather than of this
     // session — cache it so those controls survive an app restart, which leaves
@@ -679,10 +945,13 @@ async fn runtime_for(
     }
     let runtime = Arc::new(AcpRuntime {
         profile_id: profile.id.clone(),
+        profile_label: profile.label.clone(),
         fingerprint: profile_fingerprint.clone(),
         cwd: cwd.clone(),
         session_id: session_id.clone(),
         session_state: Mutex::new(Some(session_state)),
+        config_summary: Mutex::new(config_summary),
+        preset_warnings,
         handle,
     });
     if binding.is_none() {
@@ -762,6 +1031,17 @@ fn text_from_payload(payload: &serde_json::Value) -> Option<&str> {
         .and_then(|content| content.get("text"))
         .and_then(serde_json::Value::as_str)
         .or_else(|| payload.get("text").and_then(serde_json::Value::as_str))
+}
+
+async fn update_runtime_config_summary(runtime: &AcpRuntime, payload: &serde_json::Value) {
+    let Some(options) = payload.get("configOptions").cloned() else {
+        return;
+    };
+    let Ok(options) = serde_json::from_value::<Vec<SessionConfigOption>>(options) else {
+        return;
+    };
+    *runtime.config_summary.lock().await =
+        configuration_summary(&runtime.profile_label, Some(&options));
 }
 
 /// Durable ACP tool snapshot stored as a `Message::tool` body so reloads can
@@ -1389,6 +1669,7 @@ async fn run_acp_turn_inner(
                 "frameId": event_frame_id,
                 "modes": session_state.modes,
                 "configOptions": session_state.config_options,
+                "presetWarnings": runtime.preset_warnings.clone(),
             }),
         );
     }
@@ -1453,6 +1734,9 @@ async fn run_acp_turn_inner(
             }
             event = runtime.handle.next_event() => match event {
                 Some(AcpSessionEvent::Update { kind, payload, .. }) => {
+                    if kind == AcpUpdateKind::ConfigOptions {
+                        update_runtime_config_summary(&runtime, &payload).await;
+                    }
                     if matches!(kind, AcpUpdateKind::AgentMessage | AcpUpdateKind::AgentThought) {
                         if let Some(text) = text_from_payload(&payload) {
                             let target = if kind == AcpUpdateKind::AgentMessage { &mut assistant } else { &mut reasoning };
@@ -1504,6 +1788,9 @@ async fn run_acp_turn_inner(
         };
         match event {
             AcpSessionEvent::Update { kind, payload, .. } => {
+                if kind == AcpUpdateKind::ConfigOptions {
+                    update_runtime_config_summary(&runtime, &payload).await;
+                }
                 if let Some(text) = text_from_payload(&payload) {
                     if kind == AcpUpdateKind::AgentMessage {
                         assistant.push_str(text);
@@ -1576,11 +1863,7 @@ async fn run_acp_turn_inner(
     }
     let mut persisted = Message::assistant(assistant);
     persisted.reasoning = (!reasoning.is_empty()).then_some(reasoning);
-    persisted.model_name = profiles(&state.store)
-        .await
-        .into_iter()
-        .find(|profile| profile.id == runtime.profile_id)
-        .map(|profile| profile.label);
+    persisted.model_name = Some(runtime.config_summary.lock().await.clone());
     state
         .store
         .append_message(frame_id, next_seq, &persisted)
@@ -1817,6 +2100,11 @@ pub(crate) async fn set_acp_session_config(
         .set_config(runtime.session_id.clone(), config_id, value)
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(state) = runtime.session_state.lock().await.as_mut() {
+        state.config_options = Some(options.clone());
+    }
+    *runtime.config_summary.lock().await =
+        configuration_summary(&runtime.profile_label, Some(&options));
     let value = serde_json::to_value(&options).map_err(|error| error.to_string())?;
     let _ = app.emit(
         "acp-session-state",
@@ -1956,6 +2244,7 @@ mod tests {
             label: "Agent".into(),
             command: "agent binary".into(),
             args: vec!["--flag=value with spaces".into()],
+            config_defaults: vec![],
         };
         validate(&profile).unwrap();
         assert_eq!(launch_profile(&profile).args, profile.args);
@@ -1968,6 +2257,7 @@ mod tests {
             label: "Agent".into(),
             command: "agent".into(),
             args: vec!["one argument".into(), "two".into()],
+            config_defaults: vec![],
         };
         let mut changed = base.clone();
         changed.args = vec!["one".into(), "argument".into(), "two".into()];
@@ -1975,6 +2265,70 @@ mod tests {
         changed = base.clone();
         changed.command = "other-agent".into();
         assert_ne!(fingerprint(&base), fingerprint(&changed));
+        changed = base.clone();
+        changed.config_defaults = vec![AcpAgentConfigDefault {
+            config_id: "model".into(),
+            config_name: "Model".into(),
+            value: serde_json::json!({ "value": "smart" }),
+            value_label: "Smart".into(),
+            category: Some("model".into()),
+        }];
+        assert_eq!(
+            fingerprint(&base),
+            fingerprint(&changed),
+            "future-session defaults must not invalidate an existing binding"
+        );
+    }
+
+    #[test]
+    fn old_profiles_deserialize_without_defaults() {
+        let profile: AcpAgentProfile = serde_json::from_value(serde_json::json!({
+            "id": "agent",
+            "label": "Agent",
+            "command": "agent",
+            "args": []
+        }))
+        .unwrap();
+        assert!(profile.config_defaults.is_empty());
+    }
+
+    #[test]
+    fn configuration_summary_uses_agent_advertised_labels() {
+        let options: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "reasoning_effort",
+                "name": "Reasoning effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "high", "name": "High"}]
+            },
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "opus",
+                "options": [{"value": "opus", "name": "Opus"}]
+            },
+            {
+                "id": "thinking",
+                "name": "Thinking",
+                "type": "boolean",
+                "currentValue": true
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            configuration_summary("Claude ACP", Some(&options)),
+            "Claude ACP · Opus · High · Thinking On"
+        );
+        let smart: SessionConfigOptionValue =
+            serde_json::from_value(serde_json::json!({ "value": "opus" })).unwrap();
+        let stale: SessionConfigOptionValue =
+            serde_json::from_value(serde_json::json!({ "value": "removed-model" })).unwrap();
+        assert!(option_accepts_value(&options[1], &smart));
+        assert!(!option_accepts_value(&options[1], &stale));
     }
 
     #[test]
@@ -2012,13 +2366,21 @@ mod tests {
             })),
             config_options: Some(vec![]),
         };
-        let payload = acp_session_state_payload("frame-1", Some(&state));
+        let payload = acp_session_state_payload(
+            "frame-1",
+            Some(&state),
+            &["Saved model is unavailable.".into()],
+        );
         assert_eq!(payload["frameId"], serde_json::json!("frame-1"));
         assert_eq!(
             payload["modes"]["currentModeId"],
             serde_json::json!("agent")
         );
         assert_eq!(payload["configOptions"], serde_json::json!([]));
+        assert_eq!(
+            payload["presetWarnings"],
+            serde_json::json!(["Saved model is unavailable."])
+        );
     }
 
     #[test]

@@ -4479,12 +4479,14 @@ mod tests {
                 label: "Generic ACP".into(),
                 command,
                 args: vec!["--fake".into()],
+                config_defaults: vec![],
             },
             acp::AcpAgentProfile {
                 id: "missing-acp".into(),
                 label: "Missing ACP".into(),
                 command: format!("wisp-missing-acp-{}", uuid::Uuid::new_v4()),
                 args: vec![],
+                config_defaults: vec![],
             },
         ];
         store
@@ -5912,6 +5914,7 @@ mod tests {
                 .to_string_lossy()
                 .into_owned(),
             args: vec!["--generic-acp".into()],
+            config_defaults: vec![],
         };
         let request = AgentDelegationRequest {
             request_id: "request".into(),

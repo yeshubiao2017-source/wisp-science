@@ -227,7 +227,7 @@ impl Store {
         let mut mirrored = Vec::with_capacity(responses.len());
         for response in responses {
             let mut response = response.clone();
-            if response.role == wisp_llm::Role::Assistant {
+            if response.role == wisp_llm::Role::Assistant && response.model_name.is_none() {
                 response.model_name = Some(agent_label.to_string());
             }
             insert_message(&mut tx, parent_frame_id, next_seq, &response).await?;
@@ -365,10 +365,9 @@ mod tests {
             .append_message("parent", 1, &Message::user("Design the homepage"))
             .await
             .unwrap();
-        let responses = vec![
-            Message::tool("call-1", "acp:read", "{}"),
-            Message::assistant("Start with the information hierarchy."),
-        ];
+        let mut assistant = Message::assistant("Start with the information hierarchy.");
+        assistant.model_name = Some("Codex · GPT-5.6 Sol · High".into());
+        let responses = vec![Message::tool("call-1", "acp:read", "{}"), assistant];
         let mirrored = store
             .record_acp_conversation_turn(
                 "parent",
@@ -412,7 +411,10 @@ mod tests {
         );
         let messages = store.load_messages("parent").await.unwrap();
         assert_eq!(messages.len(), 3);
-        assert_eq!(messages[2].model_name.as_deref(), Some("Codex"));
+        assert_eq!(
+            messages[2].model_name.as_deref(),
+            Some("Codex · GPT-5.6 Sol · High")
+        );
         store.truncate_messages("parent", 1).await.unwrap();
         assert!(store
             .acp_conversation_turns("parent")

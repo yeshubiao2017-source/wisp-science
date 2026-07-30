@@ -260,7 +260,18 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
     ? { "s-model-a": "default", "s-model-b": "default" }
     : {};
   let mockAcpAgents = [
-    { id: "acp-test", label: "Test ACP Agent", command: "fake-acp", args: ["--stdio"] },
+    {
+      id: "acp-test",
+      label: "Test ACP Agent",
+      command: "fake-acp",
+      args: ["--stdio"],
+      config_defaults: query.get("mockAcpDefaults") === "1"
+        ? [
+            { config_id: "model", config_name: "Model", value: { value: "smart" }, value_label: "Smart", category: "model" },
+            { config_id: "reasoning_effort", config_name: "Reasoning effort", value: { value: "high" }, value_label: "High", category: "thought_level" },
+          ]
+        : [],
+    },
   ];
   let mockAgentWorkflowCounter = 0;
   let mockAgentWorkflows: any[] = [];
@@ -1443,6 +1454,39 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
               capabilities: { loadSession: true, sessionCapabilities: { configOptions: true } },
               authMethods: [{ id: "browser", name: "Sign in", description: "Authenticate in browser" }],
             };
+          case "inspect_acp_agent_config_options":
+            return [
+              {
+                id: "model",
+                name: "Model",
+                category: "model",
+                type: "select",
+                currentValue: "smart",
+                options: [
+                  { value: "fast", name: "Fast" },
+                  { value: "smart", name: "Smart" },
+                ],
+              },
+              {
+                id: "reasoning_effort",
+                name: "Reasoning effort",
+                category: "thought_level",
+                type: "select",
+                currentValue: "high",
+                options: [
+                  { value: "medium", name: "Medium" },
+                  { value: "high", name: "High" },
+                  { value: "xhigh", name: "Extra high" },
+                ],
+              },
+              {
+                id: "fast_mode",
+                name: "Fast Mode",
+                category: "model_config",
+                type: "boolean",
+                currentValue: false,
+              },
+            ];
           case "authenticate_acp_agent":
             if (arg("methodId") === "claude-ai-login") {
               return {

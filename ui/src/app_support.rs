@@ -1250,12 +1250,198 @@ pub(super) fn mention_acp_agent_entries(
             query.is_empty()
                 || agent.label.to_lowercase().contains(&query)
                 || agent.id.to_lowercase().contains(&query)
+                || acp_profile_default_summary(agent)
+                    .is_some_and(|summary| summary.to_lowercase().contains(&query))
         })
         .map(|agent| ComposerPickerItem::AcpAgent {
             id: agent.id.clone(),
-            label: agent.label.clone(),
+            label: acp_profile_display_label(agent),
         })
         .collect()
+}
+
+fn acp_config_role(category: Option<&str>, id: &str, name: &str) -> Option<u8> {
+    match category {
+        Some("model") => return Some(0),
+        Some("thought_level") => return Some(1),
+        _ => {}
+    }
+    let haystack = format!("{id} {name}").to_lowercase();
+    if haystack
+        .split(|character: char| !character.is_alphanumeric())
+        .any(|word| word == "model")
+    {
+        Some(0)
+    } else if ["reason", "thinking", "thought", "effort"]
+        .iter()
+        .any(|needle| haystack.contains(needle))
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+pub(super) fn acp_select_options(option: &serde_json::Value) -> Vec<(String, String)> {
+    let mut result = Vec::new();
+    for row in option
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(value) = row.get("value").and_then(serde_json::Value::as_str) {
+            result.push((
+                value.into(),
+                row.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(value)
+                    .into(),
+            ));
+        } else if let Some(options) = row.get("options").and_then(serde_json::Value::as_array) {
+            for choice in options {
+                if let Some(value) = choice.get("value").and_then(serde_json::Value::as_str) {
+                    result.push((
+                        value.into(),
+                        choice
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(value)
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+    result
+}
+
+pub(super) fn acp_default_config_options(options: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let mut relevant = options
+        .iter()
+        .filter_map(|option| {
+            let id = option.get("id")?.as_str()?;
+            let name = option
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(id);
+            let role = acp_config_role(
+                option.get("category").and_then(serde_json::Value::as_str),
+                id,
+                name,
+            )?;
+            Some((role, option.clone()))
+        })
+        .collect::<Vec<_>>();
+    relevant.sort_by_key(|(role, _)| *role);
+    relevant.into_iter().map(|(_, option)| option).collect()
+}
+
+pub(super) fn acp_profile_config_selection(profile: &AcpAgentProfile, config_id: &str) -> String {
+    let Some(default) = profile
+        .config_defaults
+        .iter()
+        .find(|default| default.config_id == config_id)
+    else {
+        return String::new();
+    };
+    default
+        .value
+        .get("value")
+        .map(|value| match value {
+            serde_json::Value::Bool(value) => value.to_string(),
+            serde_json::Value::String(value) => value.clone(),
+            value => value.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn update_acp_profile_config_default(
+    profile: &mut AcpAgentProfile,
+    option: &serde_json::Value,
+    selection: &str,
+) {
+    let config_id = option
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    profile
+        .config_defaults
+        .retain(|default| default.config_id != config_id);
+    if config_id.is_empty() || selection.is_empty() {
+        return;
+    }
+    let config_name = option
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&config_id)
+        .to_string();
+    let category = option
+        .get("category")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let (value, value_label) =
+        if option.get("type").and_then(serde_json::Value::as_str) == Some("boolean") {
+            let enabled = selection == "true";
+            (
+                serde_json::json!({ "type": "boolean", "value": enabled }),
+                if enabled { "On" } else { "Off" }.to_string(),
+            )
+        } else {
+            let label = acp_select_options(option)
+                .into_iter()
+                .find(|(value, _)| value == selection)
+                .map(|(_, label)| label)
+                .unwrap_or_else(|| selection.to_string());
+            (serde_json::json!({ "value": selection }), label)
+        };
+    profile.config_defaults.push(AcpAgentConfigDefault {
+        config_id,
+        config_name,
+        value,
+        value_label,
+        category,
+    });
+}
+
+pub(super) fn acp_profile_default_summary(profile: &AcpAgentProfile) -> Option<String> {
+    let mut parts = profile
+        .config_defaults
+        .iter()
+        .filter_map(|default| {
+            let role = acp_config_role(
+                default.category.as_deref(),
+                &default.config_id,
+                &default.config_name,
+            )?;
+            let label = if default
+                .value
+                .get("type")
+                .and_then(serde_json::Value::as_str)
+                == Some("boolean")
+            {
+                format!("{} {}", default.config_name, default.value_label)
+            } else {
+                default.value_label.clone()
+            };
+            Some((role, label))
+        })
+        .collect::<Vec<_>>();
+    parts.sort_by_key(|(role, _)| *role);
+    (!parts.is_empty()).then(|| {
+        parts
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>()
+            .join(" · ")
+    })
+}
+
+pub(super) fn acp_profile_display_label(profile: &AcpAgentProfile) -> String {
+    acp_profile_default_summary(profile)
+        .map(|summary| format!("{} · {summary}", profile.label))
+        .unwrap_or_else(|| profile.label.clone())
 }
 
 fn context_runtime_available(ctx: &ExecutionContext, language: &str) -> bool {
@@ -1300,9 +1486,10 @@ fn context_runtime_available(ctx: &ExecutionContext, language: &str) -> bool {
 #[cfg(test)]
 mod runtime_slot_tests {
     use super::{
-        classify_ssh_failure, context_runtime_available, is_ssh_setup_error,
-        mention_acp_agent_entries, mention_compute_entries, ssh_connectivity_gap,
-        ssh_fail_cause_keys, ssh_setup_context_id, ComposerPickerItem, SshFailKind,
+        acp_profile_display_label, classify_ssh_failure, context_runtime_available,
+        is_ssh_setup_error, mention_acp_agent_entries, mention_compute_entries,
+        ssh_connectivity_gap, ssh_fail_cause_keys, ssh_setup_context_id,
+        update_acp_profile_config_default, ComposerPickerItem, SshFailKind,
     };
     use crate::dto::{AcpAgentProfile, ExecutionContext};
     use crate::i18n::Locale;
@@ -1539,12 +1726,14 @@ mod runtime_slot_tests {
                 label: "Codex".into(),
                 command: "codex-acp".into(),
                 args: vec![],
+                config_defaults: vec![],
             },
             AcpAgentProfile {
                 id: "profile-b".into(),
                 label: "Claude reviewer".into(),
                 command: "claude-acp".into(),
                 args: vec![],
+                config_defaults: vec![],
             },
         ];
         assert_eq!(mention_acp_agent_entries("", &agents).len(), 2);
@@ -1553,6 +1742,47 @@ mod runtime_slot_tests {
             [ComposerPickerItem::AcpAgent { id, .. }] if id == "profile-b"
         ));
         assert!(mention_acp_agent_entries("kimi", &agents).is_empty());
+    }
+
+    #[test]
+    fn acp_defaults_are_editable_and_join_the_mention_label() {
+        let mut profile = AcpAgentProfile {
+            id: "profile-a".into(),
+            label: "Codex ACP".into(),
+            command: "codex-acp".into(),
+            args: vec![],
+            config_defaults: vec![],
+        };
+        let model = serde_json::json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "fast",
+            "options": [
+                {"value": "fast", "name": "Fast"},
+                {"value": "smart", "name": "Smart"}
+            ]
+        });
+        let effort = serde_json::json!({
+            "id": "reasoning_effort",
+            "name": "Reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": [
+                {"value": "medium", "name": "Medium"},
+                {"value": "high", "name": "High"}
+            ]
+        });
+        update_acp_profile_config_default(&mut profile, &effort, "high");
+        update_acp_profile_config_default(&mut profile, &model, "smart");
+        assert_eq!(
+            acp_profile_display_label(&profile),
+            "Codex ACP · Smart · High"
+        );
+        update_acp_profile_config_default(&mut profile, &model, "");
+        assert_eq!(acp_profile_display_label(&profile), "Codex ACP · High");
     }
 }
 
@@ -3942,6 +4172,7 @@ mod review_tests {
             label: "Other ACP".into(),
             command: "other-acp".into(),
             args: vec![],
+            config_defaults: vec![],
         }];
 
         assert_eq!(
@@ -4945,6 +5176,7 @@ pub(super) fn new_acp_form() -> AcpAgentProfile {
         label: String::new(),
         command: String::new(),
         args: Vec::new(),
+        config_defaults: Vec::new(),
     }
 }
 

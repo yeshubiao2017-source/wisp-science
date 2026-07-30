@@ -582,40 +582,6 @@ async fn apply_acp_mode(
     false
 }
 
-fn acp_select_options(option: &serde_json::Value) -> Vec<(String, String)> {
-    let mut result = Vec::new();
-    for row in option
-        .get("options")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        if let Some(value) = row.get("value").and_then(serde_json::Value::as_str) {
-            result.push((
-                value.into(),
-                row.get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or(value)
-                    .into(),
-            ));
-        } else if let Some(options) = row.get("options").and_then(serde_json::Value::as_array) {
-            for choice in options {
-                if let Some(value) = choice.get("value").and_then(serde_json::Value::as_str) {
-                    result.push((
-                        value.into(),
-                        choice
-                            .get("name")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or(value)
-                            .into(),
-                    ));
-                }
-            }
-        }
-    }
-    result
-}
-
 fn remove_optimistic_send_rows(rows: &mut Vec<ChatItem>, display_message: &str) {
     let Some(index) = rows.iter().rposition(|item| {
         matches!(item, ChatItem::User(value) if value == display_message)
@@ -854,6 +820,9 @@ fn App() -> impl IntoView {
     let acp_form = create_rw_signal::<Option<AcpAgentProfile>>(None);
     let acp_form_msg = create_rw_signal::<Option<(bool, String)>>(None);
     let acp_infos = create_rw_signal::<HashMap<String, AcpAgentInfo>>(HashMap::new());
+    let acp_default_options =
+        create_rw_signal::<HashMap<String, Vec<serde_json::Value>>>(HashMap::new());
+    let acp_default_options_loading = create_rw_signal::<HashSet<String>>(HashSet::new());
     let acp_session_configs =
         create_rw_signal::<HashMap<String, Vec<serde_json::Value>>>(HashMap::new());
     let acp_session_modes = create_rw_signal::<HashMap<String, serde_json::Value>>(HashMap::new());
@@ -2634,6 +2603,9 @@ fn App() -> impl IntoView {
         let Ok(state) = serde_wasm_bindgen::from_value::<AcpSessionState>(payload) else {
             return;
         };
+        for warning in &state.preset_warnings {
+            show_warning_toast(warning);
+        }
         if let Some(options) = state.config_options {
             acp_session_configs.update(|all| {
                 all.insert(state.frame_id.clone(), options);
@@ -2850,7 +2822,7 @@ fn App() -> impl IntoView {
                 .get()
                 .into_iter()
                 .find(|agent| &agent.id == id)
-                .map(|agent| agent.label)
+                .map(|agent| acp_profile_display_label(&agent))
                 .or_else(|| Some("ACP Agent".into()))
         } else {
             session_model_label(&models.get(), &session_model_ids.get(), active.as_deref())
@@ -3017,7 +2989,7 @@ fn App() -> impl IntoView {
                 .get()
                 .into_iter()
                 .find(|agent| &agent.id == id)
-                .map(|agent| agent.label)
+                .map(|agent| acp_profile_display_label(&agent))
                 .or_else(|| Some("ACP Agent".into())),
             None => active_model_label(&models.get()),
         };
@@ -9839,7 +9811,7 @@ fn App() -> impl IntoView {
                                         on:click=move |_| model_menu_open.update(|o| *o = !*o)>
                                         <span class="model-picker-label">{move || {
                                             if let Some(id) = active_acp_agent_id.get() {
-                                                acp_agents.get().into_iter().find(|agent| agent.id == id).map(|agent| agent.label).unwrap_or_else(|| "ACP Agent".into())
+                                                acp_agents.get().into_iter().find(|agent| agent.id == id).map(|agent| acp_profile_display_label(&agent)).unwrap_or_else(|| "ACP Agent".into())
                                             } else {
                                                 let l = models.get();
                                                 let selected = active_session.get().and_then(|session_id| {
@@ -9908,6 +9880,7 @@ fn App() -> impl IntoView {
                                                 <div class="compose-group-label">"ACP Agents"</div>
                                                 {acp_agents.get().into_iter().map(|agent| {
                                                     let id = agent.id.clone();
+                                                    let preset_summary = acp_profile_default_summary(&agent);
                                                     let selected_agent = active_acp_agent_id.get();
                                                     let previous_agent_id = selected_agent.clone();
                                                     let active = selected_agent.as_deref() == Some(agent.id.as_str());
@@ -9989,6 +9962,9 @@ fn App() -> impl IntoView {
                                                                                     acp_prepare_busy.set(false);
                                                                                     return;
                                                                                 }
+                                                                                for warning in &state.preset_warnings {
+                                                                                    show_warning_toast(warning);
+                                                                                }
                                                                                 acp_session_configs.update(|all| {
                                                                                     all.insert(
                                                                                         frame_id.clone(),
@@ -10022,7 +9998,11 @@ fn App() -> impl IntoView {
                                                                 }>
                                                                 <span class="model-menu-text">
                                                                     <span class="model-menu-label">{agent.label.clone()}</span>
-                                                                    <span class="model-menu-sub">"ACP · local stdio"</span>
+                                                                    <span class="model-menu-sub">
+                                                                        {preset_summary
+                                                                            .map(|summary| format!("ACP · {summary}"))
+                                                                            .unwrap_or_else(|| "ACP · local stdio".into())}
+                                                                    </span>
                                                                 </span>
                                                                 {active.then(|| view! { <span class="model-menu-check">"✓"</span> })}
                                                             </button>
@@ -11421,7 +11401,7 @@ fn App() -> impl IntoView {
                                                         on:click=move |_| side_chat_model_menu_open.update(|o| *o = !*o)>
                                                         {move || {
                                                             if let Some(id) = side_chat_acp_agent.get() {
-                                                                acp_agents.get().into_iter().find(|agent| agent.id == id).map(|agent| agent.label).unwrap_or_else(|| "ACP Agent".into())
+                                                                acp_agents.get().into_iter().find(|agent| agent.id == id).map(|agent| acp_profile_display_label(&agent)).unwrap_or_else(|| "ACP Agent".into())
                                                             } else {
                                                                 let l = models.get();
                                                                 l.iter()
@@ -11463,6 +11443,7 @@ fn App() -> impl IntoView {
                                                                 <div class="sidechat-model-group">"ACP Agents"</div>
                                                                 {acp_agents.get().into_iter().map(|agent| {
                                                                     let id = agent.id.clone();
+                                                                    let display_label = acp_profile_display_label(&agent);
                                                                     let selected = side_chat_acp_agent.get().as_deref() == Some(agent.id.as_str());
                                                                     view! {
                                                                         <button type="button" class="sidechat-model-row" class:active=selected
@@ -11470,7 +11451,7 @@ fn App() -> impl IntoView {
                                                                                 side_chat_model_menu_open.set(false);
                                                                                 side_chat_acp_agent.set(Some(id.clone()));
                                                                             }>
-                                                                            <span>{agent.label.clone()}</span>
+                                                                            <span>{display_label}</span>
                                                                             {selected.then(|| view! { <span>"✓"</span> })}
                                                                         </button>
                                                                     }
@@ -12202,7 +12183,8 @@ fn App() -> impl IntoView {
                 locale, theme_mode, light_palette, dark_palette, ui_font_size, code_font_size, selection_popup_enabled, send_with_modifier, update_check_enabled, show_settings, settings_section, open_conn_key, channels_open, connectors, model_form,
                 conn_form, memory_selected, specialist_form, settings, bootstrap, settings_message,
                 settings_busy, model_form_open, model_form_key, models, model_form_msg, show_acp_agents,
-                acp_agents, active_acp_agent_id, acp_form, acp_form_msg, acp_infos, specialists,
+                acp_agents, active_acp_agent_id, acp_form, acp_form_msg, acp_infos,
+                acp_default_options, acp_default_options_loading, specialists,
                 specialist_form_open, memory_view, memory_editor, memory_msg, skills_list,
                 skill_filter_tag, skills_search, skills_msg, plugins_list, plugins_msg, plugin_install_open, cred_status, cred_inputs,
                 custom_credentials, cred_msg, approval_grants, conns_view, conn_form_open,

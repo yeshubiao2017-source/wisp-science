@@ -1,10 +1,11 @@
 use crate::app_support::{
-    allow_drop, build_conn_json, close_details_ancestor, compose_icon, conn_form_from_row,
-    context_capability_summary, drag_session_id, focus_element_soon, format_relative_time,
-    join_tags, js_error_text, new_acp_form, new_model_form, profile_to_form, reviewer_backend_key,
-    reviewer_backend_label, reviewer_missing_acp_profile_id, set_reviewer_backend,
-    settings_section_label,
-    settings_subpage_label, skill_matches_filter, start_session_drag, CRED_GROUPS,
+    acp_default_config_options, acp_profile_config_selection, acp_profile_default_summary,
+    acp_select_options, allow_drop, build_conn_json, close_details_ancestor, compose_icon,
+    conn_form_from_row, context_capability_summary, drag_session_id, focus_element_soon,
+    format_relative_time, join_tags, js_error_text, new_acp_form, new_model_form, profile_to_form,
+    reviewer_backend_key, reviewer_backend_label, reviewer_missing_acp_profile_id,
+    set_reviewer_backend, settings_section_label, settings_subpage_label, skill_matches_filter,
+    start_session_drag, update_acp_profile_config_default, CRED_GROUPS,
 };
 use crate::bindings::{invoke, invoke_checked, is_mac, is_windows};
 use crate::dto::*;
@@ -392,6 +393,8 @@ pub(super) struct SettingsViewState {
     pub(super) acp_form: RwSignal<Option<AcpAgentProfile>>,
     pub(super) acp_form_msg: RwSignal<Option<(bool, String)>>,
     pub(super) acp_infos: RwSignal<HashMap<String, AcpAgentInfo>>,
+    pub(super) acp_default_options: RwSignal<HashMap<String, Vec<serde_json::Value>>>,
+    pub(super) acp_default_options_loading: RwSignal<HashSet<String>>,
     pub(super) specialists: RwSignal<Vec<Specialist>>,
     pub(super) specialist_form_open: Memo<bool>,
     pub(super) memory_view: RwSignal<Option<MemoryView>>,
@@ -492,6 +495,8 @@ pub(super) fn SettingsView(
         acp_form,
         acp_form_msg,
         acp_infos,
+        acp_default_options,
+        acp_default_options_loading,
         specialists,
         specialist_form_open,
         memory_view,
@@ -524,6 +529,43 @@ pub(super) fn SettingsView(
         delete_confirm,
     } = state;
     let acp_form_open = create_memo(move |_| acp_form.get().is_some());
+    let load_acp_default_options = Callback::new(move |id: String| {
+        if id.is_empty()
+            || acp_default_options_loading.with_untracked(|all| all.contains(&id))
+        {
+            return;
+        }
+        acp_default_options_loading.update(|all| {
+            all.insert(id.clone());
+        });
+        spawn_local(async move {
+            let args = to_value(&serde_json::json!({ "id": id.clone() })).unwrap();
+            match invoke_checked("inspect_acp_agent_config_options", args).await {
+                Ok(value) => {
+                    match serde_wasm_bindgen::from_value::<Vec<serde_json::Value>>(value) {
+                        Ok(options) => {
+                            acp_default_options.update(|all| {
+                                all.insert(id.clone(), options);
+                            });
+                            acp_form_msg.set(None);
+                        }
+                        Err(error) => {
+                            acp_form_msg.set(Some((false, error.to_string())));
+                        }
+                    }
+                }
+                Err(error) => {
+                    acp_form_msg.set(Some((
+                        false,
+                        localize_backend(locale.get_untracked(), &js_error_text(error)),
+                    )));
+                }
+            }
+            acp_default_options_loading.update(|all| {
+                all.remove(&id);
+            });
+        });
+    });
     // Two-column Memory pane: selected category (None = default), plus
     // session-local categories created before their first note exists.
     let memory_cat = create_rw_signal(None::<String>);
@@ -1447,6 +1489,110 @@ pub(super) fn SettingsView(
                                                 on:input=move |ev| acp_form.update(|o| if let Some(o)=o {
                                                     o.args = event_target_value(&ev).split('\n').map(|arg| arg.to_string()).collect();
                                                 })></textarea></label>
+                                        <div class="span-2 acp-defaults-editor">
+                                            <div class="row">
+                                                <div>
+                                                    <strong>{move || t(locale.get(), "models.acp_defaults")}</strong>
+                                                    <div class="hint">{move || t(locale.get(), "models.acp_defaults_hint")}</div>
+                                                </div>
+                                                <button type="button" data-testid="load-acp-default-options"
+                                                    disabled=move || {
+                                                        let id = acp_form.get().map(|profile| profile.id).unwrap_or_default();
+                                                        id.is_empty() || acp_default_options_loading.with(|all| all.contains(&id))
+                                                    }
+                                                    on:click=move |_| {
+                                                        let Some(profile) = acp_form.get_untracked() else { return; };
+                                                        load_acp_default_options.call(profile.id);
+                                                    }>
+                                                    {move || {
+                                                        let id = acp_form.get().map(|profile| profile.id).unwrap_or_default();
+                                                        if acp_default_options_loading.with(|all| all.contains(&id)) {
+                                                            t(locale.get(), "models.acp_defaults_loading")
+                                                        } else {
+                                                            t(locale.get(), "models.acp_defaults_refresh")
+                                                        }
+                                                    }}
+                                                </button>
+                                            </div>
+                                            {move || {
+                                                let Some(profile) = acp_form.get() else {
+                                                    return view! {}.into_view();
+                                                };
+                                                if profile.id.is_empty() {
+                                                    return view! {
+                                                        <div class="hint">{t(locale.get(), "models.acp_defaults_save_first")}</div>
+                                                    }.into_view();
+                                                }
+                                                let options = acp_default_options
+                                                    .with(|all| all.get(&profile.id).cloned());
+                                                let Some(options) = options else {
+                                                    return view! {
+                                                        <div class="hint">{t(locale.get(), "models.acp_defaults_load_hint")}</div>
+                                                    }.into_view();
+                                                };
+                                                let relevant = acp_default_config_options(&options);
+                                                if relevant.is_empty() {
+                                                    return view! {
+                                                        <div class="hint">{t(locale.get(), "models.acp_defaults_unsupported")}</div>
+                                                    }.into_view();
+                                                }
+                                                relevant.into_iter().map(|option| {
+                                                    let config_id = option
+                                                        .get("id")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        .unwrap_or_default()
+                                                        .to_string();
+                                                    let name = option
+                                                        .get("name")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        .unwrap_or(&config_id)
+                                                        .to_string();
+                                                    let current = acp_profile_config_selection(&profile, &config_id);
+                                                    let option_for_change = option.clone();
+                                                    let is_boolean = option
+                                                        .get("type")
+                                                        .and_then(serde_json::Value::as_str)
+                                                        == Some("boolean");
+                                                    let choices = acp_select_options(&option);
+                                                    view! {
+                                                        <label class="acp-default-config-row">
+                                                            <span>{name}</span>
+                                                            <select data-testid="acp-default-config"
+                                                                aria-label=config_id.clone()
+                                                                on:change=move |event| {
+                                                                    let selection = dom_value(&event);
+                                                                    acp_form.update(|profile| {
+                                                                        if let Some(profile) = profile {
+                                                                            update_acp_profile_config_default(
+                                                                                profile,
+                                                                                &option_for_change,
+                                                                                &selection,
+                                                                            );
+                                                                        }
+                                                                    });
+                                                                }>
+                                                                <option value="" prop:selected=current.is_empty()>
+                                                                    {t(locale.get(), "models.acp_defaults_agent")}
+                                                                </option>
+                                                                {if is_boolean {
+                                                                    vec![
+                                                                        ("true".to_string(), t(locale.get(), "models.acp_defaults_on")),
+                                                                        ("false".to_string(), t(locale.get(), "models.acp_defaults_off")),
+                                                                    ]
+                                                                } else {
+                                                                    choices
+                                                                }.into_iter().map(|(value, label)| {
+                                                                    let selected = value == current;
+                                                                    view! {
+                                                                        <option value=value prop:selected=selected>{label}</option>
+                                                                    }
+                                                                }).collect_view()}
+                                                            </select>
+                                                        </label>
+                                                    }
+                                                }).collect_view().into_view()
+                                            }}
+                                        </div>
                                     </div>
                                     <span class="hint">{move || t(locale.get(), "models.acp_subpage_hint")}</span>
                                     {move || acp_form_msg.get().map(|(ok, text)| view! {
@@ -1730,6 +1876,7 @@ pub(super) fn SettingsView(
                                             <For each=move || acp_agents.get() key=|agent| agent.id.clone() let:agent>
                                                 {
                                                     let edit = agent.clone();
+                                                    let id_for_edit = agent.id.clone();
                                                     let id_for_test = agent.id.clone();
                                                     let id_for_delete = agent.id.clone();
                                                     let label_for_delete = agent.label.clone();
@@ -1741,6 +1888,12 @@ pub(super) fn SettingsView(
                                                             on:click=move |_| {
                                                                 acp_form.set(Some(edit.clone()));
                                                                 acp_form_msg.set(None);
+                                                                let id = id_for_edit.clone();
+                                                                if !id.is_empty()
+                                                                    && !acp_default_options.with_untracked(|all| all.contains_key(&id))
+                                                                {
+                                                                    load_acp_default_options.call(id);
+                                                                }
                                                             }>
                                                             <div class="settings-list-main">
                                                                 <span class="settings-list-title">
@@ -1748,6 +1901,11 @@ pub(super) fn SettingsView(
                                                                     {is_active.then(|| view! { <span class="settings-active-mark" title="active">" ✓"</span> })}
                                                                 </span>
                                                                 <span class="settings-list-sub">{agent.command.clone()}</span>
+                                                                {acp_profile_default_summary(&agent).map(|summary| view! {
+                                                                    <span class="settings-list-sub" data-testid="acp-agent-default-summary">
+                                                                        {summary}
+                                                                    </span>
+                                                                })}
                                                             </div>
                                                             <div class="settings-list-actions">
                                                                 {is_active.then(|| view! {

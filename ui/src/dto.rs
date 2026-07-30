@@ -1266,12 +1266,24 @@ pub(crate) struct QueuedTurnActionArgs {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AcpAgentConfigDefault {
+    pub(crate) config_id: String,
+    pub(crate) config_name: String,
+    pub(crate) value: serde_json::Value,
+    pub(crate) value_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) category: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AcpAgentProfile {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) command: String,
     #[serde(default)]
     pub(crate) args: Vec<String>,
+    #[serde(default)]
+    pub(crate) config_defaults: Vec<AcpAgentConfigDefault>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -1312,6 +1324,8 @@ pub(crate) struct AcpSessionState {
     pub(crate) modes: Option<serde_json::Value>,
     #[serde(default)]
     pub(crate) config_options: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub(crate) preset_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

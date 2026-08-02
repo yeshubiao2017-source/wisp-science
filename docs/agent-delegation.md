@@ -5,6 +5,54 @@ run independent work in parallel, and synthesize their evidence either in the
 same turn or after durable background completion. Codex and ACP are optional
 executor choices; neither is part of the meaning of a code-capable Agent.
 
+## Ask Agent once v0
+
+右侧 **Ask Agent once** 面板用于显式调用一个现有 `Specialist` 回答一次。用户分别
+选择 `Specialist` 与 Native/ACP `Executor`；两者不会被绑定成新的重复配置。每次
+点击 **Ask once** 都先创建新的 workflow，并在返回 durable acceptance 前原子推进到
+`Running`；实际启动 executor 后才创建 attempt 和 child session/frame。若 Immediate
+Stop 在启动前胜出，workflow 可直接 cancelled 而没有 attempt。已启动的 ACP 不复用
+上一次 session，也不会开启父会话的通用 Delegation 开关。
+
+Wisp 在执行前冻结 `ContextPacket`。当前问题使用独立字段，只存放一次；用户必须显式
+选择 `question_only`（默认）、`recent_visible_8` 或 `full_visible`。历史范围只纳入有
+稳定序号的可见 User/Assistant 文本，另外只接受用户明确选择的引用、当前会话 Artifact
+和前序 Side Answer。Artifact 必须属于同一父会话且位于项目根目录内；v0 只读取完整的
+UTF-8 text/JSON/XML/YAML 文件，单个最多 8000 bytes，超限或非文本会显式拒绝，不会只传
+文件名或静默截断。System prompt、hidden reasoning、原始 tool arguments/tool outputs
+不进入 packet；常见 JSON/env/token/PEM credential 形态会在 hash 和持久化之前脱敏。
+`ContextReceipt` 记录实际 scope、消息 sequence、引用、排除计数、字符/token 估计、
+SHA-256 hash 与 `complete | degraded | blocked` 状态。超过 v0 上限时会阻止运行并显示
+原因，不会静默截断或自动摘要；同一长会话仍可改用 `question_only` 发起。
+
+Ask-once 仍通过普通 capability resolver 与 Delegation scheduler 运行，固定解析为
+`session_policy = New`、`workspace_policy = SharedReadOnly`、
+`allow_delegation = false`，并使用无工具的 `reasoning` capability、精确
+`max_tool_calls = 0`、90 秒 timeout 和明确的 `{answer, summary}` 输出契约。workflow
+先持久化并预占 `Running` 状态，再返回 `accepted + workflow_id` 并由现有 scheduler
+后台执行；因此 durable acceptance 后可立即 Stop，且 pre-start 退出会在重启恢复时成为
+显式 failed，而不会留下不可见的 Approved workflow。Native 和 ACP 都把
+requested/resolved model、reasoning、Executor、权限与 warning 写入现有 attempt
+记录；不增加第二套 scheduler 或数据库表。
+
+ACP one-shot 不挂 Wisp MCP bridge，也不同步父会话 execution context；每次在新的空临时
+cwd 启动，并且不保存可复用 ACP binding。Wisp 一旦观察到第一个 `ToolCall` 或
+`ToolCallUpdate` 就立即 cancel 并把 attempt 标为 failed，raw tool payload 不进入 evidence。
+这是 Wisp 对可观察 ACP 边界的强制约束，不能据此证明第三方 provider/Harness 内部绝对
+不存在隐藏能力。
+
+结果以可恢复的 Side Answer Card 显示。它默认不写入父 transcript，也不会自动成为
+下一位 Agent 的上下文。**Add to discussion** 只把安全 answer 暂存为主 composer
+引用，仍需用户发送；**Use as Agent input** 只把该 attempt ID 暂存到下一次 Ask，
+提交后立即清空。用户也可以显式选择当前会话已登记的受限文本 Artifact 内容，或点击
+**Save as Artifact** 把安全 answer 保存到 Wisp app-data 并登记为当前会话 Artifact；
+**Record as Decision** 则把安全 answer 与 attempt/ContextReceipt 来源记录到当前
+project 的 Research Graph。后两项均由用户点击触发，不是 Agent runtime 的 workspace
+写权限，也不会把 raw child transcript、reasoning 或 tool logs 写入结果。Artifact 和
+Decision 都以 `attempt_id + kind` 形成稳定身份；同一 Wisp 单实例内的重复、并发点击和
+重启后重试返回同一 ID，不增加 Artifact version 或 Decision 行。前端在请求期间禁用
+对应按钮，Ask 草稿与运行状态则按父 session 隔离。
+
 ## Inline temporary Agents
 
 1. Open the composer Agent menu and enable **Delegation** for the current

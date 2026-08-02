@@ -385,10 +385,9 @@ impl AgentSpec {
         }
         if self.context_policy.max_tokens == Some(0)
             || self.budget.max_tokens == Some(0)
-            || self.budget.max_tool_calls == Some(0)
             || self.budget.max_cost_microunits == Some(0)
         {
-            anyhow::bail!("agent budgets must be positive");
+            anyhow::bail!("agent token and cost budgets must be positive");
         }
         Ok(())
     }
@@ -1010,6 +1009,24 @@ mod tests {
             timeout_secs: Some(0),
             ..test_spec("a")
         };
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn zero_tool_budget_is_valid_but_other_zero_budgets_are_not() {
+        let mut spec = AgentSpec {
+            budget: AgentBudget {
+                max_tool_calls: Some(0),
+                ..Default::default()
+            },
+            ..test_spec("no-tools")
+        };
+        assert!(spec.validate().is_ok());
+
+        spec.budget.max_tokens = Some(0);
+        assert!(spec.validate().is_err());
+        spec.budget.max_tokens = None;
+        spec.budget.max_cost_microunits = Some(0);
         assert!(spec.validate().is_err());
     }
 

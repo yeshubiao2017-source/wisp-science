@@ -515,6 +515,166 @@ async fn agent_workflow_attempts_persist_cas_lifecycle_and_usage() {
 }
 
 #[tokio::test]
+async fn ask_agent_once_receipt_and_result_round_trip_in_existing_attempt_table() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wisp_ask_agent_once_{}.sqlite",
+        uuid::Uuid::new_v4()
+    ));
+    let store = Store::open(&tmp).await.unwrap();
+    store.create_project("p", "proj", "").await.unwrap();
+    store
+        .create_frame("conversation", "p", "OPERON", "model")
+        .await
+        .unwrap();
+    let mut workflow =
+        AgentWorkflow::new("ask-once-roundtrip", "p", "workspace", "Ask Reader once").unwrap();
+    workflow.frame_id = Some("conversation".into());
+    workflow.plan_json = serde_json::json!({
+        "schema_version": 2,
+        "ask_agent_once": {"version": 1}
+    })
+    .to_string();
+    let step = AgentWorkflowStep::new(
+        "ask-once-roundtrip:answer",
+        "ask-once-roundtrip",
+        0,
+        "reader",
+        "analyst",
+        "local",
+        "bounded one-shot prompt",
+    )
+    .unwrap();
+    store
+        .create_agent_workflow_plan(&workflow, &[step])
+        .await
+        .unwrap();
+    assert!(store
+        .approve_agent_workflow_plan("ask-once-roundtrip", 1)
+        .await
+        .unwrap());
+    assert!(store
+        .transition_agent_workflow_status(
+            "ask-once-roundtrip",
+            AgentWorkflowStatus::Approved,
+            AgentWorkflowStatus::Running,
+        )
+        .await
+        .unwrap());
+
+    let request = serde_json::json!({
+        "ask_agent_once": {
+            "version": 1,
+            "resolution": {
+                "requested_model": "model-a",
+                "resolved_model": "model-a",
+                "requested_executor": {"kind": "native", "profile_id": null},
+                "resolved_executor": {"kind": "native", "profile_id": null}
+            }
+        },
+        "context_packet": {
+            "version": 1,
+            "scope": "recent_visible_8",
+            "current_question": "What is the evidence?",
+            "content_hash": "sha256:test"
+        },
+        "context_receipt": {
+            "version": 1,
+            "scope": "recent_visible_8",
+            "included_message_sequences": [1, 2],
+            "artifact_ids": ["artifact-1"],
+            "prior_result_attempt_ids": [],
+            "content_hash": "sha256:test",
+            "status": "complete"
+        }
+    });
+    let mut attempt = AgentWorkflowAttempt::queued(
+        "ask-attempt",
+        "ask-once-roundtrip",
+        "ask-once-roundtrip:answer",
+        1,
+        "ask-request",
+        "local",
+        request.to_string(),
+    )
+    .unwrap();
+    store.create_agent_workflow_attempt(&attempt).await.unwrap();
+    attempt.status = AgentWorkflowAttemptStatus::Running;
+    attempt.started_at = Some(chrono::Utc::now().timestamp());
+    assert!(store
+        .update_agent_workflow_attempt(&attempt, AgentWorkflowAttemptStatus::Queued)
+        .await
+        .unwrap());
+    attempt.status = AgentWorkflowAttemptStatus::Succeeded;
+    attempt.response_json = Some(
+        serde_json::json!({
+            "request_id": "ask-request",
+            "status": "succeeded",
+            "output": {"answer": "Persisted Side Answer", "summary": "done"}
+        })
+        .to_string(),
+    );
+    attempt.output_json =
+        serde_json::json!({"summary": "done", "data": {"answer": "Persisted Side Answer"}})
+            .to_string();
+    attempt.agent_session_id = Some("fresh-session-1".into());
+    attempt.child_frame_id = Some("fresh-child-frame-1".into());
+    attempt.finished_at = Some(chrono::Utc::now().timestamp());
+    assert!(store
+        .update_agent_workflow_attempt(&attempt, AgentWorkflowAttemptStatus::Running)
+        .await
+        .unwrap());
+    assert!(store
+        .transition_agent_workflow_status(
+            "ask-once-roundtrip",
+            AgentWorkflowStatus::Running,
+            AgentWorkflowStatus::Succeeded,
+        )
+        .await
+        .unwrap());
+
+    store.pool.close().await;
+    let reopened = Store::open(&tmp).await.unwrap();
+    let persisted = reopened
+        .get_agent_workflow_attempt("ask-attempt")
+        .await
+        .unwrap()
+        .unwrap();
+    let persisted_request: serde_json::Value =
+        serde_json::from_str(&persisted.request_json).unwrap();
+    let persisted_output: serde_json::Value = serde_json::from_str(&persisted.output_json).unwrap();
+    assert_eq!(
+        persisted_request.pointer("/context_receipt/content_hash"),
+        Some(&serde_json::json!("sha256:test"))
+    );
+    assert_eq!(
+        persisted_request.pointer("/context_receipt/artifact_ids"),
+        Some(&serde_json::json!(["artifact-1"]))
+    );
+    assert_eq!(
+        persisted_request.pointer("/context_receipt/scope"),
+        Some(&serde_json::json!("recent_visible_8"))
+    );
+    assert_eq!(
+        persisted_request.pointer("/context_receipt/included_message_sequences"),
+        Some(&serde_json::json!([1, 2]))
+    );
+    assert_eq!(
+        persisted_output.pointer("/data/answer"),
+        Some(&serde_json::json!("Persisted Side Answer"))
+    );
+    assert_eq!(
+        persisted.agent_session_id.as_deref(),
+        Some("fresh-session-1")
+    );
+    assert_eq!(
+        persisted.child_frame_id.as_deref(),
+        Some("fresh-child-frame-1")
+    );
+    reopened.pool.close().await;
+    let _ = std::fs::remove_file(tmp);
+}
+
+#[tokio::test]
 async fn interrupted_agent_workflows_recover_to_failed_terminal_state() {
     let tmp = std::env::temp_dir().join(format!(
         "wisp_agent_recovery_{}.sqlite",

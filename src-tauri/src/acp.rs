@@ -219,7 +219,10 @@ fn option_current_label(option: &SessionConfigOption) -> Option<String> {
     }
 }
 
-fn configuration_summary(profile_label: &str, options: Option<&[SessionConfigOption]>) -> String {
+pub(crate) fn configuration_summary(
+    profile_label: &str,
+    options: Option<&[SessionConfigOption]>,
+) -> String {
     let mut parts = options
         .unwrap_or_default()
         .iter()
@@ -240,7 +243,7 @@ fn configuration_summary(profile_label: &str, options: Option<&[SessionConfigOpt
         .join(" · ")
 }
 
-async fn apply_config_defaults(
+pub(crate) async fn apply_config_defaults(
     handle: &AcpSessionHandle,
     session_id: &SessionId,
     mut options: Vec<SessionConfigOption>,
@@ -297,6 +300,45 @@ async fn apply_config_defaults(
         }
     }
     (options, warnings)
+}
+
+pub(crate) fn profile_default_model_and_reasoning(
+    profile: &AcpAgentProfile,
+) -> (Option<String>, Option<String>) {
+    let mut model = None;
+    let mut reasoning = None;
+    for default in &profile.config_defaults {
+        match config_role(
+            default.category.as_deref(),
+            &default.config_id,
+            &default.config_name,
+        ) {
+            Some(0) if model.is_none() => model = Some(default.value_label.clone()),
+            Some(1) if reasoning.is_none() => reasoning = Some(default.value_label.clone()),
+            _ => {}
+        }
+    }
+    (model, reasoning)
+}
+
+pub(crate) fn resolved_model_and_reasoning(
+    options: &[SessionConfigOption],
+) -> (Option<String>, Option<String>) {
+    let mut model = None;
+    let mut reasoning = None;
+    for option in options {
+        let value = option_current_label(option);
+        match config_role(
+            option_category(option),
+            &option.id.to_string(),
+            &option.name,
+        ) {
+            Some(0) if model.is_none() => model = value,
+            Some(1) if reasoning.is_none() => reasoning = value,
+            _ => {}
+        }
+    }
+    (model, reasoning)
 }
 
 pub(crate) async fn profiles(store: &wisp_store::Store) -> Vec<AcpAgentProfile> {

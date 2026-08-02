@@ -3,6 +3,7 @@
 
 pub mod agent;
 pub mod context;
+pub mod context_packet;
 pub mod delegation;
 pub mod delegation_policy;
 pub mod execution;
@@ -15,6 +16,12 @@ pub mod system_prompt;
 
 pub use agent::{agent_loop, agent_loop_continue, GuidanceQueue};
 pub use context::ContextManager;
+pub use context_packet::{
+    build_context_packet, build_context_packet_for_scope, BuiltContextPacket,
+    ContextExclusionCounts, ContextPacket, ContextPacketError, ContextPacketMessage,
+    ContextPacketReference, ContextPacketRole, ContextPacketScope, ContextPacketStatus,
+    ContextReceipt, CONTEXT_PACKET_VERSION, DEFAULT_CONTEXT_PACKET_MAX_CHARS,
+};
 pub use delegation::{
     AgentArtifact, AgentAuthorizationSnapshot, AgentBackend, AgentBudget, AgentDelegationLineage,
     AgentDelegationRequest, AgentDelegationResponse, AgentDelegator, AgentEvidence,

@@ -54,7 +54,7 @@ pub(crate) struct AgentExecutorSelection {
 }
 
 impl AgentExecutorSelection {
-    fn into_ref(self) -> Result<AgentExecutorRef, String> {
+    pub(crate) fn into_ref(self) -> Result<AgentExecutorRef, String> {
         let profile_id = || {
             self.profile_id
                 .clone()
@@ -676,11 +676,11 @@ fn validate_proposal(proposal: &DynamicAgentWorkflowProposal) -> Result<(), Stri
             ));
         }
         if let Some(budget) = &task.budget {
-            if budget.max_tokens == Some(0)
-                || budget.max_tool_calls == Some(0)
-                || budget.max_cost_microunits == Some(0)
-            {
-                return Err(format!("task {} budget limits must be positive", task.id));
+            if budget.max_tokens == Some(0) || budget.max_cost_microunits == Some(0) {
+                return Err(format!(
+                    "task {} token and cost budget limits must be positive",
+                    task.id
+                ));
             }
         }
     }
@@ -778,6 +778,24 @@ mod tests {
                 .unwrap_err()
                 .contains("cycle")
         );
+    }
+
+    #[test]
+    fn proposal_validation_accepts_an_explicit_zero_tool_budget() {
+        let mut no_tools = task("answer", &[]);
+        no_tools.budget = Some(AgentBudgetProposal {
+            max_tokens: Some(1_000),
+            max_tool_calls: Some(0),
+            max_cost_microunits: Some(1_000),
+        });
+        let proposal = DynamicAgentWorkflowProposal {
+            goal: "answer once".into(),
+            context: String::new(),
+            approval_policy: AgentApprovalPolicy::ReviewAll,
+            tasks: vec![no_tools],
+        };
+
+        assert!(validate_proposal(&proposal).is_ok());
     }
 
     #[test]

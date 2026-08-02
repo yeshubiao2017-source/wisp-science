@@ -22,6 +22,7 @@ mod app_commands;
 mod app_updates;
 mod approval_commands;
 mod artifact_commands;
+mod ask_agent_once;
 mod browser_bridge;
 mod channels;
 mod codex_import;
@@ -6263,6 +6264,12 @@ pub fn run() {
             delegation_runtime::cancel_agent_workflow,
             delegation_runtime::discard_agent_workflow,
             delegation_runtime::retry_agent_workflow,
+            ask_agent_once::ask_agent_once,
+            ask_agent_once::list_ask_agent_once_answers,
+            ask_agent_once::get_ask_agent_once_status,
+            ask_agent_once::cancel_ask_agent_once,
+            ask_agent_once::save_ask_agent_once_artifact,
+            ask_agent_once::record_ask_agent_once_decision,
             review_session,
             side_chat,
             context_probe::probe_execution_context,

@@ -247,7 +247,35 @@ pub(crate) async fn persist_dynamic_agent_workflow(
         registry,
         host,
         None,
+        true,
         "Inline dynamic Agent batch",
+    )
+    .await
+}
+
+/// Persist an explicitly user-triggered Ask-once run without changing the
+/// parent conversation's delegation toggle. The resolved plan is still
+/// validated against the same capability and executor policy.
+pub(crate) async fn persist_ask_agent_once_workflow(
+    store: &Store,
+    project_id: &str,
+    project_root: &std::path::Path,
+    frame_id: String,
+    plan: &DelegationPlan,
+    registry: &CapabilityRegistry,
+    host: &DelegationHostPolicy,
+) -> Result<AgentWorkflowSnapshot, String> {
+    persist_resolved_dynamic_workflow(
+        store,
+        project_id,
+        project_root,
+        frame_id,
+        plan,
+        registry,
+        host,
+        None,
+        false,
+        "Ask Agent once v0",
     )
     .await
 }
@@ -279,6 +307,7 @@ pub(crate) async fn persist_nested_dynamic_agent_workflow(
         registry,
         host,
         Some(lineage),
+        false,
         "Nested dynamic Agent batch",
     )
     .await
@@ -331,9 +360,10 @@ async fn persist_resolved_dynamic_workflow(
     registry: &CapabilityRegistry,
     host: &DelegationHostPolicy,
     lineage: Option<NestedWorkflowLineage>,
+    enforce_delegation_toggle: bool,
     description: &str,
 ) -> Result<AgentWorkflowSnapshot, String> {
-    if lineage.is_none() {
+    if enforce_delegation_toggle && lineage.is_none() {
         require_session_delegation(store, project_id, &frame_id).await?;
     }
     if plan.schema_version != DYNAMIC_DELEGATION_SCHEMA_VERSION {
@@ -396,6 +426,7 @@ pub(crate) async fn create_dynamic_agent_workflow_draft(
         &policy.0,
         &policy.1,
         None,
+        true,
         "Dynamic Agent workflow",
     )
     .await
@@ -1050,6 +1081,25 @@ pub(crate) async fn dynamic_delegation_policy_for_project(
     })
 }
 
+pub(crate) async fn ask_agent_once_policy_for_project(
+    store: &Store,
+    project: &ActiveProject,
+    frame_id: Option<&str>,
+    app_data: &std::path::Path,
+) -> Result<ProjectDelegationPolicy, String> {
+    let mut policy =
+        dynamic_delegation_policy_for_project(store, project, frame_id, app_data).await?;
+    policy.host.revision.push_str(":ask-agent-once-v0");
+    policy.host.default_timeout_secs = Some(90);
+    policy.host.timeout_ceiling_secs = Some(90);
+    policy.host.budget_ceiling = policy.host.budget_ceiling.restrict(&AgentBudget {
+        max_tokens: Some(8_000),
+        max_tool_calls: Some(0),
+        max_cost_microunits: Some(500_000),
+    });
+    Ok(policy)
+}
+
 pub(crate) async fn dynamic_delegation_policy(
     store: &Store,
 ) -> Result<(CapabilityRegistry, DelegationHostPolicy), String> {
@@ -1477,6 +1527,46 @@ pub(crate) async fn execute_inline_agent_workflow(
     .await
 }
 
+/// Execute a persisted Ask-once workflow through the ordinary delegation
+/// scheduler while treating the user's Ask action as authorization for this
+/// exact no-tool, read-only snapshot. This does not enable general delegation
+/// on the parent conversation.
+pub(crate) async fn execute_ask_agent_once_workflow(
+    store: &Store,
+    project: ActiveProject,
+    run_manager: crate::run_context::RunManager,
+    runtime_manager: wisp_runtime::RuntimeManager,
+    app_data: std::path::PathBuf,
+    workflow_id: &str,
+) -> Result<DelegationExecutionResult, String> {
+    let workflow = project_workflow(store, &project.id, workflow_id).await?;
+    let policy =
+        ask_agent_once_policy_for_project(store, &project, workflow.frame_id.as_deref(), &app_data)
+            .await?;
+    let delegator = Arc::new(TauriDelegator::new(
+        store.clone(),
+        project.clone(),
+        run_manager,
+        runtime_manager,
+        app_data,
+        policy.resources.clone(),
+    ));
+    let result = execute_agent_workflow_with_delegator_authorization(
+        store,
+        &project.id,
+        workflow_id,
+        delegator.clone(),
+        Some((policy.registry, policy.host)),
+        None,
+        false,
+    )
+    .await;
+    if result.is_err() {
+        delegator.cancel_all().await;
+    }
+    result
+}
+
 pub(crate) async fn execute_agent_workflow_with_delegator(
     store: &Store,
     project_id: &str,
@@ -1484,6 +1574,28 @@ pub(crate) async fn execute_agent_workflow_with_delegator(
     delegator: Arc<dyn AgentDelegator>,
     dynamic_policy: Option<(CapabilityRegistry, DelegationHostPolicy)>,
     attempt_generation: Option<i64>,
+) -> Result<DelegationExecutionResult, String> {
+    execute_agent_workflow_with_delegator_authorization(
+        store,
+        project_id,
+        workflow_id,
+        delegator,
+        dynamic_policy,
+        attempt_generation,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_agent_workflow_with_delegator_authorization(
+    store: &Store,
+    project_id: &str,
+    workflow_id: &str,
+    delegator: Arc<dyn AgentDelegator>,
+    dynamic_policy: Option<(CapabilityRegistry, DelegationHostPolicy)>,
+    attempt_generation: Option<i64>,
+    enforce_delegation_toggle: bool,
 ) -> Result<DelegationExecutionResult, String> {
     let workflow = store
         .get_agent_workflow(workflow_id)
@@ -1493,12 +1605,17 @@ pub(crate) async fn execute_agent_workflow_with_delegator(
     if workflow.project_id != project_id {
         return Err("Agent workflow does not belong to the active project".into());
     }
-    require_workflow_delegation(store, &workflow).await?;
+    if enforce_delegation_toggle {
+        require_workflow_delegation(store, &workflow).await?;
+    }
     let plan = stored_dynamic_plan(&workflow)?;
-    let observer = Arc::new(StoreDelegationObserver::new(
-        store.clone(),
-        attempt_generation,
-    ));
+    let observer = Arc::new(
+        if !enforce_delegation_toggle && workflow.status == AgentWorkflowStatus::Running {
+            StoreDelegationObserver::new_preclaimed(store.clone(), attempt_generation)
+        } else {
+            StoreDelegationObserver::new(store.clone(), attempt_generation)
+        },
+    );
     let depth = u8::try_from(workflow.depth.saturating_add(1))
         .map_err(|_| "Agent workflow depth is invalid".to_string())?;
     let lineage = AgentDelegationLineage {
@@ -2487,12 +2604,24 @@ impl AgentDelegator for NativeDelegator {
             .iter()
             .map(|artifact| artifact.id.clone())
             .collect();
+        let mut evidence = evidence_from_output(&output);
+        if is_ask_agent_once_request(&request) {
+            evidence.push(AgentEvidence {
+                kind: "executor_resolution".into(),
+                summary: serde_json::to_string(&json!({
+                    "resolved_model": model,
+                    "resolved_reasoning": reasoning_effort,
+                    "warnings": [],
+                }))?,
+                reference: request.spec.model.clone(),
+            });
+        }
         Ok(AgentDelegationResponse {
             request_id: request.request_id,
             status: DelegationStatus::Succeeded,
             artifact_ids,
             artifacts,
-            evidence: evidence_from_output(&output),
+            evidence,
             output,
             usage: run.usage,
             agent_session_id: None,
@@ -2631,6 +2760,16 @@ fn specialist_from_request(
     }
 }
 
+fn is_ask_agent_once_request(request: &AgentDelegationRequest) -> bool {
+    request
+        .input
+        .get("ask_agent_once")
+        .and_then(Value::as_object)
+        .and_then(|marker| marker.get("version"))
+        .and_then(Value::as_u64)
+        == Some(1)
+}
+
 fn is_reviewer(request: &AgentDelegationRequest) -> bool {
     request.spec.role == AgentRole::Reviewer
         || request
@@ -2699,6 +2838,35 @@ fn floor_utf8_boundary(value: &str, mut index: usize) -> usize {
 struct ActiveAcpRequest {
     handle: Arc<AcpSessionHandle>,
     session_id: SessionId,
+    _cwd: Option<Arc<EphemeralAcpCwd>>,
+}
+
+struct EphemeralAcpCwd {
+    path: PathBuf,
+}
+
+impl EphemeralAcpCwd {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralAcpCwd {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(target: "wisp", path = %self.path.display(), %error, "failed to remove Ask-once ACP cwd");
+            }
+        }
+    }
+}
+
+fn create_ask_once_acp_cwd(app_data: &Path) -> std::io::Result<EphemeralAcpCwd> {
+    let parent = app_data.join("ask-agent-once-cwds");
+    std::fs::create_dir_all(&parent)?;
+    let path = parent.join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir(&path)?;
+    Ok(EphemeralAcpCwd { path })
 }
 
 struct AcpDelegator {
@@ -2717,6 +2885,7 @@ impl AgentDelegator for AcpDelegator {
         request: ValidatedAgentDelegationRequest,
     ) -> anyhow::Result<AgentDelegationResponse> {
         let request = request.into_request();
+        let ask_once = is_ask_agent_once_request(&request);
         let profiles = acp::profiles(&self.store).await;
         let profile = selected_acp_profile(&request, &profiles)?;
         let resource_grant = self.resources.grant_for_spec(&request.spec);
@@ -2777,12 +2946,16 @@ impl AgentDelegator for AcpDelegator {
                 )
                 .await?;
         }
-        sync_child_execution_contexts(&self.store, Some(&parent_frame_id), &child_frame_id).await?;
-        let prompt_text = format!(
-            "{}{}",
-            delegation_prompt(&request)?,
+        if !ask_once {
+            sync_child_execution_contexts(&self.store, Some(&parent_frame_id), &child_frame_id)
+                .await?;
+        }
+        let resource_prompt = if ask_once {
+            String::new()
+        } else {
             resource_grant.prompt_section()
-        );
+        };
+        let prompt_text = format!("{}{}", delegation_prompt(&request)?, resource_prompt);
         let next_seq = self.store.load_messages(&child_frame_id).await?.len() as i64 + 1;
         self.store
             .append_message(&child_frame_id, next_seq, &Message::user(&prompt_text))
@@ -2791,7 +2964,7 @@ impl AgentDelegator for AcpDelegator {
         let handle = Arc::new(AcpSessionHandle::launch(acp::launch_profile(&profile)).await?);
         let allowed_bridge_tools =
             acp_bridge_tool_allowlist(&request.spec.permissions, &resource_grant);
-        let bridge = if allowed_bridge_tools.is_empty() {
+        let bridge = if ask_once || allowed_bridge_tools.is_empty() {
             vec![]
         } else {
             vec![acp::project_mcp_server(
@@ -2802,28 +2975,47 @@ impl AgentDelegator for AcpDelegator {
             )
             .map_err(anyhow::Error::msg)?]
         };
+        let mut resolved_model = None;
+        let mut resolved_reasoning = None;
+        let mut preset_warnings = Vec::new();
+        let mut resolved_configuration = None;
+        let cwd_guard = ask_once
+            .then(|| create_ask_once_acp_cwd(&self.app_data).map(Arc::new))
+            .transpose()?;
+        let session_cwd = cwd_guard
+            .as_ref()
+            .map(|guard| guard.path())
+            .unwrap_or(&self.project.root);
         let session_id = if let Some((agent_session_id, _)) = &reusable {
             let id = SessionId::new(agent_session_id.clone());
             match handle
-                .resume_session(id.clone(), &self.project.root, bridge.clone())
+                .resume_session(id.clone(), session_cwd, bridge.clone())
                 .await
             {
                 Ok(_) => id,
                 Err(wisp_acp::AcpError::Unsupported(_)) => {
-                    handle
-                        .load_session(id.clone(), &self.project.root, bridge)
-                        .await?;
+                    handle.load_session(id.clone(), session_cwd, bridge).await?;
                     id
                 }
                 Err(error) => return Err(error.into()),
             }
         } else {
-            handle
-                .new_session(&self.project.root, bridge)
-                .await?
-                .session_id
+            let start = handle.new_session(session_cwd, bridge).await?;
+            let options = start.state.config_options.unwrap_or_default();
+            let (options, warnings) = acp::apply_config_defaults(
+                &handle,
+                &start.session_id,
+                options,
+                &profile.config_defaults,
+            )
+            .await;
+            (resolved_model, resolved_reasoning) = acp::resolved_model_and_reasoning(&options);
+            preset_warnings = warnings;
+            resolved_configuration =
+                Some(acp::configuration_summary(&profile.label, Some(&options)));
+            start.session_id
         };
-        if reusable.is_none() {
+        if reusable.is_none() && !ask_once {
             let info = handle.info();
             let now = chrono::Utc::now().timestamp();
             let implementation = info.implementation.as_ref().map(
@@ -2835,7 +3027,7 @@ impl AgentDelegator for AcpDelegator {
                     agent_profile_id: profile.id.clone(),
                     profile_fingerprint: acp::fingerprint(&profile),
                     agent_session_id: session_id.to_string(),
-                    cwd: self.project.root.to_string_lossy().into_owned(),
+                    cwd: session_cwd.to_string_lossy().into_owned(),
                     protocol_version: i64::from(info.protocol_version),
                     agent_info_json: serde_json::to_string(&implementation)?,
                     capabilities_json: info.capabilities.to_string(),
@@ -2865,6 +3057,7 @@ impl AgentDelegator for AcpDelegator {
             ActiveAcpRequest {
                 handle: handle.clone(),
                 session_id: session_id.clone(),
+                _cwd: cwd_guard.clone(),
             },
         );
         let result = run_acp_request(
@@ -2884,7 +3077,7 @@ impl AgentDelegator for AcpDelegator {
             .store
             .agent_workflow_cancel_requested(&request.workflow_id)
             .await?;
-        let result = match result {
+        let mut result = match result {
             Ok(response) => {
                 if !cancelled || response.status == DelegationStatus::Cancelled {
                     response
@@ -2915,6 +3108,18 @@ impl AgentDelegator for AcpDelegator {
                 response
             }
         };
+        if is_ask_agent_once_request(&request) {
+            result.evidence.push(AgentEvidence {
+                kind: "executor_resolution".into(),
+                summary: serde_json::to_string(&json!({
+                    "resolved_model": resolved_model,
+                    "resolved_reasoning": resolved_reasoning,
+                    "resolved_configuration": resolved_configuration,
+                    "warnings": preset_warnings,
+                }))?,
+                reference: Some(profile.id.clone()),
+            });
+        }
         self.active.lock().await.remove(&request.request_id);
         handle.shutdown(Duration::from_secs(2)).await;
         Ok(result)
@@ -2950,6 +3155,40 @@ impl AgentDelegator for AcpDelegator {
             },
         ))
     }
+}
+
+fn observe_acp_tool_event(
+    kind: AcpUpdateKind,
+    payload: &Value,
+    budget: &AgentBudget,
+    tool_call_ids: &mut HashSet<String>,
+    usage: &mut AgentUsage,
+    evidence: &mut Vec<AgentEvidence>,
+) -> Result<(), String> {
+    if !matches!(
+        kind,
+        AcpUpdateKind::ToolCall | AcpUpdateKind::ToolCallUpdate
+    ) {
+        return Ok(());
+    }
+    let call_id = payload
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if kind == AcpUpdateKind::ToolCall && tool_call_ids.insert(call_id.clone()) {
+        usage.tool_calls = usage.tool_calls.saturating_add(1);
+    }
+    if budget.max_tool_calls == Some(0) {
+        usage.tool_calls = usage.tool_calls.max(1);
+        return Err("ACP Agent violated the Ask-once no-tool boundary".into());
+    }
+    evidence.push(AgentEvidence {
+        kind: "acp_tool".into(),
+        summary: bounded_json(payload, 2_000),
+        reference: (!call_id.is_empty()).then_some(call_id),
+    });
+    Ok(())
 }
 
 async fn run_acp_request(
@@ -2996,19 +3235,24 @@ async fn run_acp_request(
                             answer.push_str(text);
                         }
                     } else if matches!(kind, AcpUpdateKind::ToolCall | AcpUpdateKind::ToolCallUpdate) {
-                        let call_id = payload
-                            .get("toolCallId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_string();
-                        if kind == AcpUpdateKind::ToolCall && tool_call_ids.insert(call_id.clone()) {
-                            usage.value.tool_calls = usage.value.tool_calls.saturating_add(1);
+                        if let Err(error) = observe_acp_tool_event(
+                            kind,
+                            &payload,
+                            &request.spec.budget,
+                            &mut tool_call_ids,
+                            &mut usage.value,
+                            &mut evidence,
+                        ) {
+                            let _ = handle.cancel(session_id.clone());
+                            return Ok(failed_acp_response(
+                                &request.request_id,
+                                error,
+                                &session_id,
+                                child_frame_id,
+                                evidence,
+                                usage.value,
+                            ));
                         }
-                        evidence.push(AgentEvidence {
-                            kind: "acp_tool".into(),
-                            summary: bounded_json(&payload, 2_000),
-                            reference: (!call_id.is_empty()).then_some(call_id),
-                        });
                     } else if kind == AcpUpdateKind::Usage {
                         let result = usage_update
                             .as_ref()
@@ -3089,19 +3333,24 @@ async fn run_acp_request(
                 kind,
                 AcpUpdateKind::ToolCall | AcpUpdateKind::ToolCallUpdate
             ) {
-                let call_id = payload
-                    .get("toolCallId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if kind == AcpUpdateKind::ToolCall && tool_call_ids.insert(call_id.clone()) {
-                    usage.value.tool_calls = usage.value.tool_calls.saturating_add(1);
+                if let Err(error) = observe_acp_tool_event(
+                    kind,
+                    &payload,
+                    &request.spec.budget,
+                    &mut tool_call_ids,
+                    &mut usage.value,
+                    &mut evidence,
+                ) {
+                    let _ = handle.cancel(session_id.clone());
+                    return Ok(failed_acp_response(
+                        &request.request_id,
+                        error,
+                        &session_id,
+                        child_frame_id,
+                        evidence,
+                        usage.value,
+                    ));
                 }
-                evidence.push(AgentEvidence {
-                    kind: "acp_tool".into(),
-                    summary: bounded_json(&payload, 2_000),
-                    reference: (!call_id.is_empty()).then_some(call_id),
-                });
             }
         }
     }
@@ -3597,6 +3846,7 @@ pub(crate) struct StoreDelegationObserver {
     attempt_generation: Option<i64>,
     attempt_ids: Mutex<HashMap<String, String>>,
     execution_claimed: AtomicBool,
+    execution_preclaimed: bool,
 }
 
 impl StoreDelegationObserver {
@@ -3606,6 +3856,17 @@ impl StoreDelegationObserver {
             attempt_generation,
             attempt_ids: Mutex::new(HashMap::new()),
             execution_claimed: AtomicBool::new(false),
+            execution_preclaimed: false,
+        }
+    }
+
+    fn new_preclaimed(store: Store, attempt_generation: Option<i64>) -> Self {
+        Self {
+            store,
+            attempt_generation,
+            attempt_ids: Mutex::new(HashMap::new()),
+            execution_claimed: AtomicBool::new(true),
+            execution_preclaimed: true,
         }
     }
 
@@ -3670,6 +3931,17 @@ impl StoreDelegationObserver {
 #[async_trait]
 impl DelegationExecutionObserver for StoreDelegationObserver {
     async fn workflow_started(&self, plan: &DelegationPlan) -> anyhow::Result<()> {
+        if self.execution_preclaimed {
+            let workflow = self
+                .store
+                .get_agent_workflow(&plan.id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Agent workflow does not exist"))?;
+            if workflow.status != AgentWorkflowStatus::Running {
+                anyhow::bail!("Preclaimed Agent workflow is no longer running");
+            }
+            return Ok(());
+        }
         if !self
             .store
             .transition_agent_workflow_status(
@@ -4093,7 +4365,9 @@ mod tests {
         DynamicAgentWorkflowProposal,
     };
     use std::{process::Command, sync::atomic::AtomicUsize};
-    use wisp_core::{AgentSpec, ValidatedAgentDelegationRequest};
+    use wisp_core::{
+        AgentSpec, AgentWorkspacePolicy, DelegatedTaskProposal, ValidatedAgentDelegationRequest,
+    };
     use wisp_store::AgentWorkflow;
 
     #[test]
@@ -6312,6 +6586,49 @@ mod tests {
         .is_some());
     }
 
+    #[test]
+    fn zero_tool_budget_fails_first_acp_tool_event_without_persisting_payload() {
+        let mut usage = AgentUsage::default();
+        let mut evidence = Vec::new();
+        let mut ids = HashSet::new();
+        let payload = json!({
+            "toolCallId": "tool-secret",
+            "title": "RAW_TOOL_PAYLOAD_MUST_NOT_PERSIST",
+        });
+        let budget = AgentBudget {
+            max_tool_calls: Some(0),
+            ..Default::default()
+        };
+
+        let error = observe_acp_tool_event(
+            AcpUpdateKind::ToolCall,
+            &payload,
+            &budget,
+            &mut ids,
+            &mut usage,
+            &mut evidence,
+        )
+        .unwrap_err();
+
+        assert!(error.contains("no-tool"));
+        assert_eq!(usage.tool_calls, 1);
+        assert!(evidence.is_empty());
+    }
+
+    #[test]
+    fn ask_once_acp_working_directory_is_empty_and_ephemeral() {
+        let base =
+            std::env::temp_dir().join(format!("wisp-ask-once-cwd-test-{}", uuid::Uuid::new_v4()));
+        let guard = create_ask_once_acp_cwd(&base).unwrap();
+        let path = guard.path().to_path_buf();
+
+        assert!(path.starts_with(base.join("ask-agent-once-cwds")));
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        drop(guard);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     struct SuccessfulDelegator;
 
     #[async_trait]
@@ -6348,6 +6665,541 @@ mod tests {
                 nested_results: vec![],
             })
         }
+    }
+
+    struct FreshAskOnceDelegator {
+        calls: AtomicUsize,
+        closed: AtomicUsize,
+        specs: StdMutex<Vec<AgentSpec>>,
+    }
+
+    #[async_trait]
+    impl AgentDelegator for FreshAskOnceDelegator {
+        async fn delegate_validated(
+            &self,
+            request: ValidatedAgentDelegationRequest,
+        ) -> anyhow::Result<AgentDelegationResponse> {
+            let request = request.into_request();
+            self.specs.lock().unwrap().push(request.spec.clone());
+            let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            self.closed.fetch_add(1, Ordering::SeqCst);
+            Ok(AgentDelegationResponse {
+                request_id: request.request_id,
+                status: DelegationStatus::Succeeded,
+                output: json!({
+                    "answer": format!("Side Answer {call}"),
+                    "summary": format!("answer {call}"),
+                }),
+                artifact_ids: vec![],
+                artifacts: vec![],
+                evidence: vec![],
+                usage: AgentUsage::default(),
+                agent_session_id: Some(format!("fresh-session-{call}")),
+                child_frame_id: Some(format!("fresh-child-{call}")),
+                error: None,
+                nested_results: vec![],
+            })
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum TerminalAskMode {
+        Failed,
+        WaitForCancellation,
+    }
+
+    struct TerminalAskOnceDelegator {
+        mode: TerminalAskMode,
+        started: AtomicBool,
+        cancelled: AtomicBool,
+        closed: AtomicBool,
+    }
+
+    impl TerminalAskOnceDelegator {
+        fn new(mode: TerminalAskMode) -> Self {
+            Self {
+                mode,
+                started: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn response(
+            request_id: String,
+            status: DelegationStatus,
+            error: Option<String>,
+        ) -> AgentDelegationResponse {
+            AgentDelegationResponse {
+                request_id,
+                status,
+                output: json!({}),
+                artifact_ids: vec![],
+                artifacts: vec![],
+                evidence: vec![],
+                usage: AgentUsage::default(),
+                agent_session_id: Some("terminal-session".into()),
+                child_frame_id: Some("terminal-child".into()),
+                error,
+                nested_results: vec![],
+            }
+        }
+    }
+
+    #[async_trait]
+    impl AgentDelegator for TerminalAskOnceDelegator {
+        async fn delegate_validated(
+            &self,
+            request: ValidatedAgentDelegationRequest,
+        ) -> anyhow::Result<AgentDelegationResponse> {
+            let request_id = request.as_request().request_id.clone();
+            self.started.store(true, Ordering::SeqCst);
+            match self.mode {
+                TerminalAskMode::Failed => {
+                    self.closed.store(true, Ordering::SeqCst);
+                    Ok(Self::response(
+                        request_id,
+                        DelegationStatus::Failed,
+                        Some("provider failed".into()),
+                    ))
+                }
+                TerminalAskMode::WaitForCancellation => {
+                    while !self.cancelled.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    self.closed.store(true, Ordering::SeqCst);
+                    Ok(Self::response(
+                        request_id,
+                        DelegationStatus::Cancelled,
+                        Some("cancelled".into()),
+                    ))
+                }
+            }
+        }
+
+        async fn cancel(&self, _request_id: &str) -> anyhow::Result<bool> {
+            self.cancelled.store(true, Ordering::SeqCst);
+            self.closed.store(true, Ordering::SeqCst);
+            Ok(true)
+        }
+
+        async fn status(
+            &self,
+            request_id: &str,
+        ) -> anyhow::Result<Option<AgentDelegationResponse>> {
+            Ok(Some(Self::response(
+                request_id.into(),
+                DelegationStatus::Running,
+                None,
+            )))
+        }
+    }
+
+    fn ask_once_test_plan(
+        workflow_id: &str,
+        registry: &CapabilityRegistry,
+        host: &DelegationHostPolicy,
+    ) -> DelegationPlan {
+        registry
+            .resolve_plan_with_id(
+                workflow_id.into(),
+                "Ask Reader once".into(),
+                DelegationMode::Automatic,
+                1,
+                vec![DelegatedTaskProposal {
+                    id: format!("{workflow_id}:answer"),
+                    instruction: "Answer once".into(),
+                    context_summary: "Visible context only".into(),
+                    depends_on: vec![],
+                    capabilities: vec!["reasoning".into()],
+                    specialist: None,
+                    output_schema: Some(json!({
+                        "type": "object",
+                        "properties": {
+                            "answer": {"type": "string"},
+                            "summary": {"type": "string"}
+                        },
+                        "required": ["answer", "summary"],
+                        "additionalProperties": false
+                    })),
+                    isolated: false,
+                    model_id: Some("local".into()),
+                    executor: Some(AgentExecutorRef::Native),
+                    budget: Some(AgentBudget {
+                        max_tokens: Some(8_000),
+                        max_tool_calls: Some(0),
+                        max_cost_microunits: Some(500_000),
+                    }),
+                    input: json!({
+                        "ask_agent_once": {"version": 1},
+                        "context_packet": {
+                            "version": 1,
+                            "current_question": "Question",
+                        },
+                        "context_receipt": {
+                            "version": 1,
+                            "content_hash": "sha256:test",
+                            "status": "complete",
+                        }
+                    }),
+                }],
+                host,
+            )
+            .unwrap()
+            .into_plan()
+    }
+
+    #[tokio::test]
+    async fn ask_agent_once_uses_fresh_attempts_and_exact_read_only_specs() {
+        let (store, root) = dynamic_fixture().await;
+        save_session_delegation_enabled(&store, "p", "f", false)
+            .await
+            .unwrap();
+        let policy = test_dynamic_policy();
+        let delegator = Arc::new(FreshAskOnceDelegator {
+            calls: AtomicUsize::new(0),
+            closed: AtomicUsize::new(0),
+            specs: StdMutex::new(vec![]),
+        });
+        let mut attempts = Vec::new();
+
+        for workflow_id in ["ask-once-first", "ask-once-second"] {
+            let plan = ask_once_test_plan(workflow_id, &policy.0, &policy.1);
+            let created = persist_ask_agent_once_workflow(
+                &store,
+                "p",
+                &root,
+                "f".into(),
+                &plan,
+                &policy.0,
+                &policy.1,
+            )
+            .await
+            .unwrap();
+            approve_created_automatic_workflow(&store, created)
+                .await
+                .unwrap();
+            assert!(store
+                .transition_agent_workflow_status(
+                    workflow_id,
+                    AgentWorkflowStatus::Approved,
+                    AgentWorkflowStatus::Running,
+                )
+                .await
+                .unwrap());
+            let result = execute_agent_workflow_with_delegator_authorization(
+                &store,
+                "p",
+                workflow_id,
+                delegator.clone(),
+                Some(policy.clone()),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.status, DelegationExecutionStatus::Succeeded);
+            attempts.push(
+                store
+                    .list_agent_workflow_attempts(workflow_id)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .next()
+                    .unwrap(),
+            );
+        }
+
+        assert_ne!(attempts[0].id, attempts[1].id);
+        assert_ne!(attempts[0].request_id, attempts[1].request_id);
+        assert_ne!(attempts[0].agent_session_id, attempts[1].agent_session_id);
+        assert_ne!(attempts[0].child_frame_id, attempts[1].child_frame_id);
+        assert_eq!(
+            attempts[0].agent_session_id.as_deref(),
+            Some("fresh-session-1")
+        );
+        assert_eq!(
+            attempts[1].agent_session_id.as_deref(),
+            Some("fresh-session-2")
+        );
+        assert_eq!(delegator.closed.load(Ordering::SeqCst), 2);
+        let specs = delegator.specs.lock().unwrap();
+        assert_eq!(specs.len(), 2);
+        for spec in specs.iter() {
+            assert_eq!(spec.session_policy, AgentSessionPolicy::New);
+            assert_eq!(
+                spec.workspace_policy,
+                Some(AgentWorkspacePolicy::SharedReadOnly)
+            );
+            assert!(!spec.allow_delegation);
+            assert_eq!(spec.permissions, PermissionSet::default());
+            assert_eq!(spec.budget.max_tool_calls, Some(0));
+        }
+
+        drop(specs);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    async fn persist_approved_ask_once(
+        store: &Store,
+        root: &Path,
+        workflow_id: &str,
+        policy: &(CapabilityRegistry, DelegationHostPolicy),
+    ) {
+        let plan = ask_once_test_plan(workflow_id, &policy.0, &policy.1);
+        let created = persist_ask_agent_once_workflow(
+            store,
+            "p",
+            root,
+            "f".into(),
+            &plan,
+            &policy.0,
+            &policy.1,
+        )
+        .await
+        .unwrap();
+        approve_created_automatic_workflow(store, created)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ask_agent_once_immediate_cancel_from_approved_is_idempotent() {
+        let (store, root) = dynamic_fixture().await;
+        let policy = test_dynamic_policy();
+        persist_approved_ask_once(&store, &root, "ask-once-immediate-cancel", &policy).await;
+
+        assert!(crate::ask_agent_once::cancel_persisted_ask_agent_once(
+            &store,
+            "p",
+            "ask-once-immediate-cancel",
+        )
+        .await
+        .unwrap());
+        assert!(crate::ask_agent_once::cancel_persisted_ask_agent_once(
+            &store,
+            "p",
+            "ask-once-immediate-cancel",
+        )
+        .await
+        .unwrap());
+
+        let workflow = store
+            .get_agent_workflow("ask-once-immediate-cancel")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(workflow.status, AgentWorkflowStatus::Cancelled);
+        assert!(store
+            .list_agent_workflow_attempts("ask-once-immediate-cancel")
+            .await
+            .unwrap()
+            .iter()
+            .all(|attempt| attempt.status != AgentWorkflowAttemptStatus::Succeeded));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn ask_agent_once_preclaimed_running_without_attempt_fails_on_restart_recovery() {
+        let (store, root) = dynamic_fixture().await;
+        let policy = test_dynamic_policy();
+        persist_approved_ask_once(&store, &root, "ask-once-prestart-restart", &policy).await;
+        assert!(store
+            .transition_agent_workflow_status(
+                "ask-once-prestart-restart",
+                AgentWorkflowStatus::Approved,
+                AgentWorkflowStatus::Running,
+            )
+            .await
+            .unwrap());
+        assert!(store
+            .list_agent_workflow_attempts("ask-once-prestart-restart")
+            .await
+            .unwrap()
+            .is_empty());
+
+        assert_eq!(
+            store.recover_interrupted_agent_workflows().await.unwrap(),
+            (0, 1)
+        );
+        assert_eq!(
+            store
+                .get_agent_workflow("ask-once-prestart-restart")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentWorkflowStatus::Failed
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn ask_agent_once_cancel_without_attempt_prevents_a_late_start() {
+        let (store, root) = dynamic_fixture().await;
+        let policy = test_dynamic_policy();
+        persist_approved_ask_once(&store, &root, "ask-once-cancel-race", &policy).await;
+        assert!(store
+            .transition_agent_workflow_status(
+                "ask-once-cancel-race",
+                AgentWorkflowStatus::Approved,
+                AgentWorkflowStatus::Running,
+            )
+            .await
+            .unwrap());
+
+        assert!(crate::ask_agent_once::cancel_persisted_ask_agent_once(
+            &store,
+            "p",
+            "ask-once-cancel-race",
+        )
+        .await
+        .unwrap());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let attempt = AgentWorkflowAttempt::queued(
+            "ask-once-race-attempt",
+            "ask-once-cancel-race",
+            "ask-once-cancel-race:answer",
+            1,
+            "ask-once-race-request",
+            "local",
+            "{}",
+        )
+        .unwrap();
+        let started = store
+            .try_create_started_agent_workflow_attempt(attempt)
+            .await
+            .unwrap();
+        assert!(matches!(
+            started,
+            wisp_store::AgentWorkflowAttemptStart::Stopped(_)
+        ));
+        assert_eq!(
+            store
+                .get_agent_workflow("ask-once-cancel-race")
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            AgentWorkflowStatus::Cancelled
+        );
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn ask_agent_once_failure_timeout_and_cancel_persist_and_close_runtime() {
+        let (store, root) = dynamic_fixture().await;
+
+        let failure_policy = test_dynamic_policy();
+        persist_approved_ask_once(&store, &root, "ask-once-failure", &failure_policy).await;
+        let failed = Arc::new(TerminalAskOnceDelegator::new(TerminalAskMode::Failed));
+        let failure_result = execute_agent_workflow_with_delegator_authorization(
+            &store,
+            "p",
+            "ask-once-failure",
+            failed.clone(),
+            Some(failure_policy),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(failure_result.status, DelegationExecutionStatus::Failed);
+        let failure_attempt = store
+            .list_agent_workflow_attempts("ask-once-failure")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(failure_attempt.status, AgentWorkflowAttemptStatus::Failed);
+        assert!(failed.closed.load(Ordering::SeqCst));
+
+        let mut timeout_policy = test_dynamic_policy();
+        timeout_policy.1.default_timeout_secs = Some(1);
+        persist_approved_ask_once(&store, &root, "ask-once-timeout", &timeout_policy).await;
+        let timed_out = Arc::new(TerminalAskOnceDelegator::new(
+            TerminalAskMode::WaitForCancellation,
+        ));
+        let timeout_result = execute_agent_workflow_with_delegator_authorization(
+            &store,
+            "p",
+            "ask-once-timeout",
+            timed_out.clone(),
+            Some(timeout_policy),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timeout_result.status, DelegationExecutionStatus::Failed);
+        let timeout_attempt = store
+            .list_agent_workflow_attempts("ask-once-timeout")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(timeout_attempt.status, AgentWorkflowAttemptStatus::Failed);
+        assert!(timeout_attempt
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("timed out")));
+        assert!(timed_out.cancelled.load(Ordering::SeqCst));
+        assert!(timed_out.closed.load(Ordering::SeqCst));
+
+        let cancel_policy = test_dynamic_policy();
+        persist_approved_ask_once(&store, &root, "ask-once-cancel", &cancel_policy).await;
+        let cancelled = Arc::new(TerminalAskOnceDelegator::new(
+            TerminalAskMode::WaitForCancellation,
+        ));
+        let execution_store = store.clone();
+        let execution_delegator = cancelled.clone();
+        let execution = tokio::spawn(async move {
+            execute_agent_workflow_with_delegator_authorization(
+                &execution_store,
+                "p",
+                "ask-once-cancel",
+                execution_delegator,
+                Some(cancel_policy),
+                None,
+                false,
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if cancelled.started.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(cancelled.started.load(Ordering::SeqCst));
+        assert_eq!(
+            store
+                .request_agent_workflow_cancel("ask-once-cancel")
+                .await
+                .unwrap(),
+            1
+        );
+        let cancel_result = execution.await.unwrap().unwrap();
+        assert_eq!(cancel_result.status, DelegationExecutionStatus::Cancelled);
+        let cancel_attempt = store
+            .list_agent_workflow_attempts("ask-once-cancel")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(cancel_attempt.status, AgentWorkflowAttemptStatus::Cancelled);
+        assert!(cancelled.cancelled.load(Ordering::SeqCst));
+        assert!(cancelled.closed.load(Ordering::SeqCst));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     async fn persist_observer_test_plan(

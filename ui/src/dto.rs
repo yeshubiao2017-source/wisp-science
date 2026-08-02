@@ -2126,6 +2126,114 @@ pub(crate) struct AgentExecutorSelection {
     pub(crate) profile_id: Option<String>,
 }
 
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AskAgentExclusionCounts {
+    #[serde(default)]
+    pub(crate) system_messages: usize,
+    #[serde(default)]
+    pub(crate) hidden_reasoning_fields: usize,
+    #[serde(default)]
+    pub(crate) raw_tool_calls: usize,
+    #[serde(default)]
+    pub(crate) raw_tool_messages: usize,
+    #[serde(default)]
+    pub(crate) secret_fragments: usize,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AskAgentContextReceipt {
+    pub(crate) version: u32,
+    #[serde(default)]
+    pub(crate) scope: String,
+    #[serde(default)]
+    pub(crate) included_message_sequences: Vec<i64>,
+    #[serde(default)]
+    pub(crate) included_reference_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) artifact_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) prior_result_attempt_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) excluded: AskAgentExclusionCounts,
+    pub(crate) char_count: usize,
+    pub(crate) estimated_tokens: usize,
+    pub(crate) max_chars: usize,
+    pub(crate) content_hash: String,
+    pub(crate) status: String,
+    #[serde(default)]
+    pub(crate) reasons: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AskAgentPermissionSet {
+    #[serde(default)]
+    pub(crate) tools: Vec<String>,
+    #[serde(default)]
+    pub(crate) paths: Vec<String>,
+    #[serde(default)]
+    pub(crate) network: bool,
+    #[serde(default)]
+    pub(crate) write: bool,
+    #[serde(default)]
+    pub(crate) execute: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AskAgentResolution {
+    pub(crate) requested_model: Option<String>,
+    pub(crate) resolved_model: Option<String>,
+    pub(crate) requested_reasoning: Option<String>,
+    pub(crate) resolved_reasoning: Option<String>,
+    pub(crate) requested_executor: AgentExecutorSelection,
+    pub(crate) resolved_executor: AgentExecutorSelection,
+    pub(crate) permissions: AskAgentPermissionSet,
+    pub(crate) workspace_policy: String,
+    pub(crate) session_policy: String,
+    pub(crate) allow_delegation: bool,
+    pub(crate) resolved_configuration: Option<String>,
+    #[serde(default)]
+    pub(crate) warnings: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AskAgentUsage {
+    pub(crate) input_tokens: i64,
+    pub(crate) output_tokens: i64,
+    pub(crate) tool_calls: i64,
+    pub(crate) cost_microunits: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AskAgentOnceCard {
+    pub(crate) workflow_id: String,
+    pub(crate) attempt_id: String,
+    pub(crate) request_id: String,
+    pub(crate) question: String,
+    pub(crate) specialist_id: String,
+    pub(crate) specialist_name: String,
+    pub(crate) status: String,
+    pub(crate) answer: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) agent_session_id: Option<String>,
+    pub(crate) child_frame_id: Option<String>,
+    pub(crate) receipt: AskAgentContextReceipt,
+    pub(crate) resolution: AskAgentResolution,
+    pub(crate) usage: AskAgentUsage,
+    pub(crate) created_at: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AskAgentOnceOutcome {
+    pub(crate) workflow_id: String,
+    pub(crate) status: String,
+    pub(crate) card: Option<AskAgentOnceCard>,
+    pub(crate) receipt: AskAgentContextReceipt,
+    pub(crate) error: Option<String>,
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentCapabilityOption {
     pub(crate) id: String,

@@ -75,6 +75,97 @@ const THEME_STORAGE_KEY: &str = "wisp-theme";
 const SIDE_CHAT_SCROLLER_ID: &str = "side-chat-scroller";
 const SIDE_CHAT_INPUT_ID: &str = "side-chat-input";
 
+#[derive(Clone)]
+struct AskOnceSessionState {
+    input: String,
+    quotes: Vec<ComposerQuote>,
+    prior_results: Vec<String>,
+    artifact_ids: Vec<String>,
+    context_scope: String,
+    busy: bool,
+    active_workflow: Option<String>,
+    error: Option<String>,
+    blocked_receipt: Option<AskAgentContextReceipt>,
+}
+
+impl Default for AskOnceSessionState {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            quotes: vec![],
+            prior_results: vec![],
+            artifact_ids: vec![],
+            context_scope: "question_only".into(),
+            busy: false,
+            active_workflow: None,
+            error: None,
+            blocked_receipt: None,
+        }
+    }
+}
+
+struct AskOncePollResult {
+    status: String,
+    card: Option<AskAgentOnceCard>,
+}
+
+async fn ask_once_sleep(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(window) = web_sys::window() {
+            let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+}
+
+async fn poll_ask_once(
+    session_id: &str,
+    workflow_id: &str,
+) -> Result<AskOncePollResult, String> {
+    for _ in 0..400 {
+        let list_arg = to_value(&serde_json::json!({ "sessionId": session_id }))
+            .map_err(|error| error.to_string())?;
+        let cards_value = invoke_checked("list_ask_agent_once_answers", list_arg)
+            .await
+            .map_err(js_error_text)?;
+        let cards = serde_wasm_bindgen::from_value::<Vec<AskAgentOnceCard>>(cards_value)
+            .map_err(|error| error.to_string())?;
+        let card = cards
+            .into_iter()
+            .find(|card| card.workflow_id == workflow_id);
+        if card.as_ref().is_some_and(|card| {
+            matches!(
+                card.status.as_str(),
+                "succeeded" | "failed" | "cancelled" | "blocked"
+            )
+        }) {
+            let status = card.as_ref().unwrap().status.clone();
+            return Ok(AskOncePollResult { status, card });
+        }
+
+        let status_arg = to_value(&serde_json::json!({ "workflowId": workflow_id }))
+            .map_err(|error| error.to_string())?;
+        let status_value = invoke_checked("get_ask_agent_once_status", status_arg)
+            .await
+            .map_err(js_error_text)?;
+        let status = serde_wasm_bindgen::from_value::<String>(status_value)
+            .map_err(|error| error.to_string())?;
+        if matches!(status.as_str(), "cancelled" | "failed" | "succeeded") && card.is_none() {
+            return Ok(AskOncePollResult { status, card: None });
+        }
+        ask_once_sleep(250).await;
+    }
+    Err("Ask Agent once did not reach a terminal state before its UI deadline.".into())
+}
+
+fn ask_agent_executor_label(executor: &AgentExecutorSelection) -> String {
+    executor
+        .profile_id
+        .as_deref()
+        .map(|profile_id| format!("{}:{profile_id}", executor.kind))
+        .unwrap_or_else(|| executor.kind.clone())
+}
+
 /// Let component-owned inner surfaces consume Escape before the app-level
 /// stack sees it. The listener is capture-phase and owner-scoped, so it does
 /// not depend on focus landing inside the surface and is removed on cleanup.
@@ -879,10 +970,22 @@ fn App() -> impl IntoView {
     let queue_seq = create_rw_signal(0u64);
     let side_chat_input = create_rw_signal(String::new());
     let side_chat_quotes = create_rw_signal::<Vec<ComposerQuote>>(vec![]);
-    let side_chat_items = create_rw_signal::<Vec<ChatItem>>(vec![]);
+    let side_answers = create_rw_signal::<Vec<AskAgentOnceCard>>(vec![]);
+    let side_answers_generation = create_rw_signal(0u64);
     let side_chat_busy = create_rw_signal(false);
+    let side_chat_error = create_rw_signal::<Option<String>>(None);
+    let side_chat_blocked_receipt = create_rw_signal::<Option<AskAgentContextReceipt>>(None);
+    let side_chat_active_workflow = create_rw_signal::<Option<String>>(None);
+    let side_chat_context_scope = create_rw_signal("question_only".to_string());
+    let side_chat_specialist_id = create_rw_signal::<Option<String>>(None);
+    let side_chat_model_id = create_rw_signal::<Option<String>>(None);
+    let side_chat_prior_results = create_rw_signal::<Vec<String>>(vec![]);
+    let side_chat_artifact_ids = create_rw_signal::<Vec<String>>(vec![]);
     let side_chat_model_menu_open = create_rw_signal(false);
-    // Side chat routes through this ACP Agent when set; None = the active model.
+    let side_chat_session_states =
+        create_rw_signal::<HashMap<String, AskOnceSessionState>>(HashMap::new());
+    let side_chat_adoption_pending = create_rw_signal::<HashSet<String>>(HashSet::new());
+    // Ask-once routes through this ACP Agent when set; None = a Native model.
     let side_chat_acp_agent = create_rw_signal::<Option<String>>(None);
     let settings_busy = create_rw_signal(false);
     // Owned here so the window-level Escape stack can close the confirm before
@@ -1206,17 +1309,27 @@ fn App() -> impl IntoView {
     // asks `list_artifacts` for the session too. Refetched when the session
     // changes and at each turn boundary, which is when new rows appear.
     let db_artifacts = create_rw_signal::<Vec<ArtifactInfo>>(vec![]);
+    let db_artifacts_generation = create_rw_signal(0u64);
     create_effect(move |_| {
         let _ = busy.get();
+        let generation = db_artifacts_generation
+            .get_untracked()
+            .wrapping_add(1);
+        db_artifacts_generation.set(generation);
         let Some(session_id) = active_session.get() else {
             db_artifacts.set(vec![]);
             return;
         };
         spawn_local(async move {
-            let arg = to_value(&serde_json::json!({ "sessionId": session_id })).unwrap();
+            let arg =
+                to_value(&serde_json::json!({ "sessionId": session_id.clone() })).unwrap();
             let value = invoke("list_artifacts", arg).await;
             if let Ok(rows) = serde_wasm_bindgen::from_value::<Vec<ArtifactInfo>>(value) {
-                db_artifacts.set(rows);
+                if db_artifacts_generation.get_untracked() == generation
+                    && active_session.get_untracked().as_deref() == Some(session_id.as_str())
+                {
+                    db_artifacts.set(rows);
+                }
             }
         });
     });
@@ -1248,7 +1361,9 @@ fn App() -> impl IntoView {
     let research_graph = create_rw_signal(ResearchGraph::default());
     let show_research_graph = create_rw_signal(false);
     create_effect(move |_| {
-        side_chat_items.with(|items| items.len());
+        side_answers.with(|items| items.len());
+        let _ = side_chat_busy.get();
+        let _ = side_chat_error.get();
         if !show_right.get() || right_tab.get() != RightTab::SideChat {
             return;
         }
@@ -1337,10 +1452,9 @@ fn App() -> impl IntoView {
         center_file.set(selected);
         *previous_session = current_session;
     });
-    // Side chat is per-session, same as the center tabs above: stash the
-    // outgoing session's Q&A and restore the incoming session's, so switching
-    // sessions no longer leaves the previous session's side chat on screen.
-    let side_chat_by_session = create_rw_signal::<HashMap<String, Vec<ChatItem>>>(HashMap::new());
+    // Side Answers are restored from the existing workflow/attempt tables.
+    // They are never reconstructed from the parent transcript or an in-memory
+    // Side Chat serializer.
     let previous_side_chat_session = Rc::new(RefCell::new(None::<String>));
     create_effect(move |_| {
         let current_session = active_session.get();
@@ -1349,23 +1463,102 @@ fn App() -> impl IntoView {
             return;
         }
         if let Some(session_id) = previous_session.as_ref() {
-            side_chat_by_session.update(|states| {
-                states.insert(session_id.clone(), side_chat_items.get_untracked());
+            side_chat_session_states.update(|states| {
+                states.insert(
+                    session_id.clone(),
+                    AskOnceSessionState {
+                        input: side_chat_input.get_untracked(),
+                        quotes: side_chat_quotes.get_untracked(),
+                        prior_results: side_chat_prior_results.get_untracked(),
+                        artifact_ids: side_chat_artifact_ids.get_untracked(),
+                        context_scope: side_chat_context_scope.get_untracked(),
+                        busy: side_chat_busy.get_untracked(),
+                        active_workflow: side_chat_active_workflow.get_untracked(),
+                        error: side_chat_error.get_untracked(),
+                        blocked_receipt: side_chat_blocked_receipt.get_untracked(),
+                    },
+                );
             });
         }
-        let restored = current_session.as_ref().and_then(|session_id| {
-            side_chat_by_session.with_untracked(|states| states.get(session_id).cloned())
-        });
-        side_chat_items.set(restored.unwrap_or_default());
-        side_chat_input.set(String::new());
-        side_chat_quotes.set(vec![]);
+
+        let restored = current_session
+            .as_ref()
+            .and_then(|session_id| {
+                side_chat_session_states
+                    .with_untracked(|states| states.get(session_id).cloned())
+            })
+            .unwrap_or_default();
+        let generation = side_answers_generation
+            .get_untracked()
+            .wrapping_add(1);
+        side_answers_generation.set(generation);
+        side_answers.set(vec![]);
+        side_chat_input.set(restored.input);
+        side_chat_quotes.set(restored.quotes);
+        side_chat_prior_results.set(restored.prior_results);
+        side_chat_artifact_ids.set(restored.artifact_ids);
+        side_chat_error.set(restored.error);
+        side_chat_blocked_receipt.set(restored.blocked_receipt);
         side_chat_model_menu_open.set(false);
-        // ponytail: busy is a global flag, so we clear it on switch to drop a
-        // stale spinner. Trade-off: returning to a session whose request is
-        // still in flight won't re-show its spinner. Make busy per-session if
-        // that ever matters.
-        side_chat_busy.set(false);
-        *previous_session = current_session;
+        side_chat_busy.set(restored.busy);
+        side_chat_active_workflow.set(restored.active_workflow);
+        side_chat_context_scope.set(restored.context_scope);
+        *previous_session = current_session.clone();
+        let Some(session_id) = current_session else {
+            return;
+        };
+        spawn_local(async move {
+            let arg = to_value(&serde_json::json!({ "sessionId": session_id.clone() })).unwrap();
+            match invoke_checked("list_ask_agent_once_answers", arg).await {
+                Ok(value) => {
+                    let Ok(cards) = serde_wasm_bindgen::from_value::<Vec<AskAgentOnceCard>>(value)
+                    else {
+                        return;
+                    };
+                    if side_answers_generation.get_untracked() == generation
+                        && active_session.get_untracked().as_deref()
+                            == Some(session_id.as_str())
+                    {
+                        side_answers.set(cards);
+                    }
+                }
+                Err(error) => {
+                    if side_answers_generation.get_untracked() != generation {
+                        return;
+                    }
+                    let error = localize_backend(
+                        locale.get_untracked(),
+                        &js_error_text(error),
+                    );
+                    side_chat_session_states.update(|states| {
+                        states.entry(session_id.clone()).or_default().error = Some(error.clone());
+                    });
+                    if side_answers_generation.get_untracked() == generation
+                        && active_session.get_untracked().as_deref()
+                            == Some(session_id.as_str())
+                    {
+                        side_chat_error.set(Some(error));
+                    }
+                }
+            }
+        });
+    });
+    create_effect(move |_| {
+        let available = specialists.get();
+        let selected = side_chat_specialist_id.get();
+        if selected
+            .as_ref()
+            .is_some_and(|id| available.iter().any(|specialist| &specialist.id == id))
+        {
+            return;
+        }
+        side_chat_specialist_id.set(
+            available
+                .iter()
+                .find(|specialist| specialist.id == "reader")
+                .or_else(|| available.first())
+                .map(|specialist| specialist.id.clone()),
+        );
     });
     // Dedicated project windows use the same guarded transition as every
     // interactive project-open path. The callback is built after `load_session`.
@@ -2971,60 +3164,250 @@ fn App() -> impl IntoView {
     });
     let send_side_chat = move |request: (String, Vec<ComposerQuote>, bool)| {
         let (question, quotes, clear_draft) = request;
-        let question = message_with_read_only_quotes(&question, &quotes);
+        let question = question.trim().to_string();
+        ensure_right_tab(RightTab::SideChat, show_right, open_right_tabs, right_tab);
+        let Some(session_id) = active_session.get() else {
+            side_chat_error.set(Some(t(locale.get(), "sidechat.session_required").into()));
+            return;
+        };
+        let Some(specialist_id) = side_chat_specialist_id.get() else {
+            side_chat_error.set(Some(t(locale.get(), "sidechat.specialist_required").into()));
+            return;
+        };
         if question.is_empty() || side_chat_busy.get() {
             return;
         }
-        ensure_right_tab(RightTab::SideChat, show_right, open_right_tabs, right_tab);
-        if clear_draft {
-            side_chat_input.set(String::new());
-            side_chat_quotes.set(vec![]);
-        }
-        side_chat_items.update(|v| v.push(ChatItem::User(question.clone())));
-        side_chat_busy.set(true);
-        let sid = active_session.get();
+        let run_id = format!(
+            "ask-once-{}-{}",
+            js_sys::Date::now() as u64,
+            (js_sys::Math::random() * 1_000_000_000.0) as u64
+        );
+        let references = quotes
+            .iter()
+            .enumerate()
+            .map(|(index, quote)| {
+                serde_json::json!({
+                    "id": format!("{run_id}-quote-{index}"),
+                    "kind": "quote",
+                    "label": quote.source.clone().unwrap_or_else(|| "Quoted text".into()),
+                    "content": quote.text,
+                })
+            })
+            .collect::<Vec<_>>();
         let acp_agent = side_chat_acp_agent.get();
-        let model = match acp_agent.as_ref() {
-            Some(id) => acp_agents
-                .get()
-                .into_iter()
-                .find(|agent| &agent.id == id)
-                .map(|agent| acp_profile_display_label(&agent))
-                .or_else(|| Some("ACP Agent".into())),
-            None => active_model_label(&models.get()),
+        let executor = match acp_agent.as_ref() {
+            Some(profile_id) => serde_json::json!({
+                "kind": "acp",
+                "profile_id": profile_id,
+            }),
+            None => serde_json::json!({
+                "kind": "native",
+                "profile_id": null,
+            }),
         };
+        let model_id = acp_agent
+            .is_none()
+            .then(|| side_chat_model_id.get())
+            .flatten();
+        let prior_result_attempt_ids = side_chat_prior_results.get();
+        let artifact_ids = side_chat_artifact_ids.get();
+        let context_scope = side_chat_context_scope.get();
+        let staged_input = side_chat_input.get();
+        let staged_quotes = side_chat_quotes.get();
+        side_chat_error.set(None);
+        side_chat_blocked_receipt.set(None);
+        side_chat_busy.set(true);
+        side_chat_active_workflow.set(None);
+        side_chat_session_states.update(|states| {
+            let state = states.entry(session_id.clone()).or_default();
+            state.input.clone_from(&staged_input);
+            state.quotes.clone_from(&staged_quotes);
+            state.prior_results.clone_from(&prior_result_attempt_ids);
+            state.artifact_ids.clone_from(&artifact_ids);
+            state.context_scope.clone_from(&context_scope);
+            state.busy = true;
+            state.active_workflow = None;
+            state.error = None;
+            state.blocked_receipt = None;
+        });
         spawn_local(async move {
             let arg = to_value(&serde_json::json!({
-                "sessionId": sid.clone(),
-                "question": question,
-                "acpAgentId": acp_agent,
+                "request": {
+                    "runId": run_id.clone(),
+                    "sessionId": session_id.clone(),
+                    "question": question,
+                    "specialistId": specialist_id,
+                    "contextScope": context_scope,
+                    "executor": executor,
+                    "modelId": model_id,
+                    "references": references,
+                    "artifactIds": artifact_ids,
+                    "priorResultAttemptIds": prior_result_attempt_ids,
+                }
             }))
             .unwrap();
-            let reply = match invoke_checked("side_chat", arg).await {
-                Ok(v) => ChatItem::Assistant {
-                    text: v.as_string().unwrap_or_default(),
-                    model: model.clone(),
-                    resources: Vec::new(),
-                },
-                Err(err) => ChatItem::Assistant {
-                    text: format!(
-                        "Error: {}",
-                        localize_backend(locale.get(), &js_error_text(err))
-                    ),
-                    model: model.clone(),
-                    resources: Vec::new(),
-                },
+            let result = match invoke_checked("ask_agent_once", arg).await {
+                Ok(value) => serde_wasm_bindgen::from_value::<AskAgentOnceOutcome>(value)
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(localize_backend(
+                    locale.get_untracked(),
+                    &js_error_text(error),
+                )),
             };
-            // The user may have switched sessions while this was in flight.
-            // Deliver the answer to the session it was asked about, not whatever
-            // side chat is on screen now.
-            if active_session.get_untracked() == sid {
-                side_chat_items.update(|items| items.push(reply));
-                side_chat_busy.set(false);
-            } else if let Some(id) = sid {
-                side_chat_by_session.update(|states| {
-                    states.entry(id).or_default().push(reply);
+            let outcome = match result {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    side_chat_session_states.update(|states| {
+                        let state = states.entry(session_id.clone()).or_default();
+                        state.busy = false;
+                        state.active_workflow = None;
+                        state.error = Some(error.clone());
+                    });
+                    if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
+                        side_chat_error.set(Some(error));
+                        side_chat_busy.set(false);
+                        side_chat_active_workflow.set(None);
+                    }
+                    return;
+                }
+            };
+
+            if outcome.status != "accepted" {
+                let blocked_receipt = (outcome.status == "blocked").then_some(outcome.receipt);
+                let error = outcome.error;
+                let card = outcome.card;
+                side_chat_session_states.update(|states| {
+                    let state = states.entry(session_id.clone()).or_default();
+                    state.busy = false;
+                    state.active_workflow = None;
+                    state.error.clone_from(&error);
+                    state.blocked_receipt.clone_from(&blocked_receipt);
                 });
+                if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
+                    if let Some(card) = card {
+                        side_answers_generation
+                            .update(|value| *value = value.wrapping_add(1));
+                        side_answers.update(|cards| {
+                            cards.retain(|existing| existing.attempt_id != card.attempt_id);
+                            cards.insert(0, card);
+                        });
+                    }
+                    side_chat_error.set(error);
+                    side_chat_blocked_receipt.set(blocked_receipt);
+                    side_chat_busy.set(false);
+                    side_chat_active_workflow.set(None);
+                }
+                return;
+            }
+
+            let accepted_id = outcome.workflow_id;
+            if accepted_id != run_id {
+                let error = "Ask Agent once returned a mismatched workflow id.".to_string();
+                side_chat_session_states.update(|states| {
+                    let state = states.entry(session_id.clone()).or_default();
+                    state.busy = false;
+                    state.error = Some(error.clone());
+                });
+                if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
+                    side_chat_error.set(Some(error));
+                    side_chat_busy.set(false);
+                }
+                return;
+            }
+            side_chat_session_states.update(|states| {
+                let state = states.entry(session_id.clone()).or_default();
+                state.busy = true;
+                state.active_workflow = Some(accepted_id.clone());
+                if clear_draft {
+                    state.input.clear();
+                    state.quotes.clear();
+                    state.prior_results.clear();
+                    state.artifact_ids.clear();
+                }
+            });
+            if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
+                side_chat_active_workflow.set(Some(accepted_id.clone()));
+                if clear_draft {
+                    side_chat_input.set(String::new());
+                    side_chat_quotes.set(vec![]);
+                    side_chat_prior_results.set(vec![]);
+                    side_chat_artifact_ids.set(vec![]);
+                }
+            }
+
+            let polled = poll_ask_once(&session_id, &accepted_id).await;
+            let (status, card, error) = match polled {
+                Ok(result) => {
+                    let error = result.card.as_ref().and_then(|card| card.error.clone());
+                    (result.status, result.card, error)
+                }
+                Err(error) => ("failed".into(), None, Some(error)),
+            };
+            let error = if status == "failed" && card.is_none() && error.is_none() {
+                Some("Ask Agent once failed before an attempt started.".into())
+            } else {
+                error
+            };
+            side_chat_session_states.update(|states| {
+                let state = states.entry(session_id.clone()).or_default();
+                if state.active_workflow.as_deref() == Some(accepted_id.as_str()) {
+                    state.busy = false;
+                    state.active_workflow = None;
+                    state.error.clone_from(&error);
+                }
+            });
+            if active_session.get_untracked().as_deref() == Some(session_id.as_str())
+                && side_chat_active_workflow.get_untracked().as_deref()
+                    == Some(accepted_id.as_str())
+            {
+                if let Some(card) = card {
+                    side_answers_generation.update(|value| *value = value.wrapping_add(1));
+                    side_answers.update(|cards| {
+                        cards.retain(|existing| existing.attempt_id != card.attempt_id);
+                        cards.insert(0, card);
+                    });
+                }
+                side_chat_error.set(error);
+                side_chat_busy.set(false);
+                side_chat_active_workflow.set(None);
+            }
+        });
+    };
+    let cancel_side_chat = move |_| {
+        let Some(session_id) = active_session.get() else {
+            return;
+        };
+        let Some(workflow_id) = side_chat_active_workflow.get() else {
+            return;
+        };
+        side_chat_error.set(Some(t(locale.get(), "sidechat.cancelling").into()));
+        side_chat_session_states.update(|states| {
+            states.entry(session_id.clone()).or_default().error =
+                Some(t(locale.get_untracked(), "sidechat.cancelling").into());
+        });
+        spawn_local(async move {
+            let arg = to_value(&serde_json::json!({ "workflowId": workflow_id.clone() })).unwrap();
+            let error = match invoke_checked("cancel_ask_agent_once", arg).await {
+                Ok(value) => (!serde_wasm_bindgen::from_value::<bool>(value).unwrap_or(false))
+                    .then(|| "Ask Agent once could not be cancelled in its current state.".into()),
+                Err(error) => Some(localize_backend(
+                    locale.get_untracked(),
+                    &js_error_text(error),
+                )),
+            };
+            if let Some(error) = error {
+                side_chat_session_states.update(|states| {
+                    let state = states.entry(session_id.clone()).or_default();
+                    if state.active_workflow.as_deref() == Some(workflow_id.as_str()) {
+                        state.error = Some(error.clone());
+                    }
+                });
+                if active_session.get_untracked().as_deref() == Some(session_id.as_str())
+                    && side_chat_active_workflow.get_untracked().as_deref()
+                        == Some(workflow_id.as_str())
+                {
+                    side_chat_error.set(Some(error));
+                }
             }
         });
     };
@@ -3180,13 +3563,23 @@ fn App() -> impl IntoView {
                             &serde_json::json!({ "sessionId": dialog.session_id.clone() }),
                         )
                         .unwrap();
+                        let artifact_generation = db_artifacts_generation
+                            .get_untracked()
+                            .wrapping_add(1);
+                        db_artifacts_generation.set(artifact_generation);
                         if let Ok(value) =
                             invoke_checked("list_artifacts", artifact_args).await
                         {
                             if let Ok(rows) =
                                 serde_wasm_bindgen::from_value::<Vec<ArtifactInfo>>(value)
                             {
-                                db_artifacts.set(rows);
+                                if db_artifacts_generation.get_untracked()
+                                    == artifact_generation
+                                    && active_session.get_untracked().as_deref()
+                                        == Some(dialog.session_id.as_str())
+                                {
+                                    db_artifacts.set(rows);
+                                }
                             }
                         }
                         refresh_session_history();
@@ -11320,32 +11713,362 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="sidechat-log" id=SIDE_CHAT_SCROLLER_ID>
                                         {move || {
-                                            let rows = side_chat_items.get();
-                                            if rows.is_empty() && !side_chat_busy.get() {
+                                            let cards = side_answers.get();
+                                            if cards.is_empty()
+                                                && !side_chat_busy.get()
+                                                && side_chat_error.get().is_none()
+                                            {
                                                 view! { <div class="sidechat-empty">{move || t(locale.get(), "sidechat.empty")}</div> }.into_view()
                                             } else {
-                                                rows.into_iter().map(|item| match item {
-                                                    ChatItem::User(text) => view! {
-                                                        <div class="sidechat-row user"><div class="sidechat-bubble">{text}</div></div>
-                                                    }.into_view(),
-                                                    ChatItem::Assistant { text, model, .. } => {
-                                                        let error = text.starts_with("Error: ");
-                                                        view! {
-                                                            <div class="sidechat-row assistant">
-                                                                {model.filter(|_| !error).map(|m| view! { <div class="sidechat-model-label">{m}</div> })}
-                                                                <div class="sidechat-answer" class:error=error inner_html=md_to_html(&text)></div>
-                                                            </div>
-                                                        }.into_view()
+                                                cards.into_iter().map(|card| {
+                                                    let attempt_id = card.attempt_id.clone();
+                                                    let attempt_for_adoption = attempt_id.clone();
+                                                    let attempt_for_input_state = attempt_id.clone();
+                                                    let attempt_for_input_click = attempt_id.clone();
+                                                    let attempt_for_artifact = attempt_id.clone();
+                                                    let attempt_for_decision = attempt_id.clone();
+                                                    let artifact_pending_key = format!("artifact:{attempt_id}");
+                                                    let artifact_pending_check = artifact_pending_key.clone();
+                                                    let artifact_pending_click = artifact_pending_key;
+                                                    let decision_pending_key = format!("decision:{attempt_id}");
+                                                    let decision_pending_check = decision_pending_key.clone();
+                                                    let decision_pending_click = decision_pending_key;
+                                                    let answer = card.answer.clone();
+                                                    let answer_for_adoption = answer.clone();
+                                                    let status = card.status.clone();
+                                                    let receipt = card.receipt.clone();
+                                                    let resolution = card.resolution.clone();
+                                                    let executor = ask_agent_executor_label(
+                                                        &resolution.resolved_executor,
+                                                    );
+                                                    let requested_model = resolution
+                                                        .requested_model
+                                                        .clone()
+                                                        .unwrap_or_else(|| "default".into());
+                                                    let resolved_model = resolution
+                                                        .resolved_model
+                                                        .clone()
+                                                        .unwrap_or_else(|| "runtime default".into());
+                                                    let requested_reasoning = resolution
+                                                        .requested_reasoning
+                                                        .clone()
+                                                        .unwrap_or_else(|| "default".into());
+                                                    let resolved_reasoning = resolution
+                                                        .resolved_reasoning
+                                                        .clone()
+                                                        .unwrap_or_else(|| "runtime default".into());
+                                                    let excluded_count =
+                                                        receipt.excluded.system_messages
+                                                            + receipt.excluded.hidden_reasoning_fields
+                                                            + receipt.excluded.raw_tool_calls
+                                                            + receipt.excluded.raw_tool_messages;
+                                                    view! {
+                                                        <article class="side-answer-card"
+                                                            data-testid="side-answer-card"
+                                                            data-attempt-id=attempt_id.clone()
+                                                            data-status=status.clone()>
+                                                            <header class="side-answer-head">
+                                                                <div>
+                                                                    <div class="side-answer-specialist">{card.specialist_name}</div>
+                                                                    <div class="side-answer-question">{card.question}</div>
+                                                                </div>
+                                                                <span class="side-answer-status">{status}</span>
+                                                            </header>
+                                                            {answer.clone().map(|text| view! {
+                                                                <div class="sidechat-answer" inner_html=md_to_html(&text)></div>
+                                                            })}
+                                                            {card.error.map(|error| view! {
+                                                                <div class="sidechat-answer error">{error}</div>
+                                                            })}
+                                                            <details class="side-answer-receipt" data-testid="context-receipt">
+                                                                <summary>{move || t(locale.get(), "sidechat.receipt")}</summary>
+                                                                <dl>
+                                                                    <dt>{move || t(locale.get(), "sidechat.context_status")}</dt>
+                                                                    <dd>{receipt.status.clone()}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.scope")}</dt>
+                                                                    <dd>{receipt.scope.clone()}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.context_size")}</dt>
+                                                                    <dd>{format!("{} chars · ~{} tokens", receipt.char_count, receipt.estimated_tokens)}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.messages")}</dt>
+                                                                    <dd>{format!("{:?}", receipt.included_message_sequences)}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.references")}</dt>
+                                                                    <dd>{format!("{} · artifacts {} · Agent results {}", receipt.included_reference_ids.len(), receipt.artifact_ids.len(), receipt.prior_result_attempt_ids.len())}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.excluded")}</dt>
+                                                                    <dd>{format!("{} hidden/raw · {} redacted", excluded_count, receipt.excluded.secret_fragments)}</dd>
+                                                                    <dt>"SHA-256"</dt>
+                                                                    <dd class="side-answer-hash">{receipt.content_hash.clone()}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.executor")}</dt>
+                                                                    <dd>{format!("{executor} · {requested_model} → {resolved_model}")}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.reasoning")}</dt>
+                                                                    <dd>{format!("{requested_reasoning} → {resolved_reasoning}")}</dd>
+                                                                    <dt>{move || t(locale.get(), "sidechat.permissions")}</dt>
+                                                                    <dd>{format!(
+                                                                        "{} · {} · tools={} · write={} · execute={} · network={}",
+                                                                        resolution.session_policy,
+                                                                        resolution.workspace_policy,
+                                                                        resolution.permissions.tools.len(),
+                                                                        resolution.permissions.write,
+                                                                        resolution.permissions.execute,
+                                                                        resolution.permissions.network,
+                                                                    )}</dd>
+                                                                </dl>
+                                                                {(!resolution.warnings.is_empty()).then(|| view! {
+                                                                    <ul class="side-answer-warnings">
+                                                                        {resolution.warnings.into_iter().map(|warning| view! {
+                                                                            <li>{warning}</li>
+                                                                        }).collect_view()}
+                                                                    </ul>
+                                                                })}
+                                                            </details>
+                                                            {answer_for_adoption.map(|text| {
+                                                                let source = format!("agent-result:{attempt_for_adoption}");
+                                                                view! {
+                                                                    <div class="side-answer-actions">
+                                                                        <button type="button"
+                                                                            on:click=move |_| {
+                                                                                let text = text.clone();
+                                                                                let source = source.clone();
+                                                                                composer_quotes.update(|quotes| {
+                                                                                    if !quotes.iter().any(|quote| quote.source.as_deref() == Some(source.as_str())) {
+                                                                                        quotes.push(ComposerQuote::from_selection(text, Some(source)));
+                                                                                    }
+                                                                                });
+                                                                            }>
+                                                                            {move || t(locale.get(), "sidechat.add_to_discussion")}
+                                                                        </button>
+                                                                        <button type="button"
+                                                                            class:active=move || side_chat_prior_results.with(|ids| ids.contains(&attempt_for_input_state))
+                                                                            on:click=move |_| {
+                                                                                side_chat_prior_results.update(|ids| {
+                                                                                    if let Some(index) = ids.iter().position(|id| id == &attempt_for_input_click) {
+                                                                                        ids.remove(index);
+                                                                                    } else {
+                                                                                        ids.push(attempt_for_input_click.clone());
+                                                                                    }
+                                                                                });
+                                                                            }>
+                                                                            {move || t(locale.get(), "sidechat.use_as_input")}
+                                                                        </button>
+                                                                        <button type="button"
+                                                                            data-testid="side-answer-save-artifact"
+                                                                            disabled=move || side_chat_adoption_pending.with(|pending| pending.contains(&artifact_pending_check))
+                                                                            on:click=move |_| {
+                                                                                let Some(session_id) = active_session.get_untracked() else {
+                                                                                    return;
+                                                                                };
+                                                                                let pending_key = artifact_pending_click.clone();
+                                                                                if side_chat_adoption_pending.with_untracked(|pending| pending.contains(&pending_key)) {
+                                                                                    return;
+                                                                                }
+                                                                                side_chat_adoption_pending.update(|pending| {
+                                                                                    pending.insert(pending_key.clone());
+                                                                                });
+                                                                                let attempt_id = attempt_for_artifact.clone();
+                                                                                spawn_local(async move {
+                                                                                    let arg = to_value(&serde_json::json!({
+                                                                                        "sessionId": session_id.clone(),
+                                                                                        "attemptId": attempt_id,
+                                                                                    })).unwrap();
+                                                                                    match invoke_checked("save_ask_agent_once_artifact", arg).await {
+                                                                                        Ok(_) => {
+                                                                                            let artifact_generation = db_artifacts_generation
+                                                                                                .get_untracked()
+                                                                                                .wrapping_add(1);
+                                                                                            db_artifacts_generation.set(artifact_generation);
+                                                                                            let refresh = to_value(&serde_json::json!({
+                                                                                                "sessionId": session_id.clone(),
+                                                                                            })).unwrap();
+                                                                                            if let Ok(value) = invoke_checked("list_artifacts", refresh).await {
+                                                                                                if let Ok(rows) = serde_wasm_bindgen::from_value::<Vec<ArtifactInfo>>(value) {
+                                                                                                    if db_artifacts_generation.get_untracked() == artifact_generation
+                                                                                                        && active_session.get_untracked().as_deref() == Some(session_id.as_str())
+                                                                                                    {
+                                                                                                        db_artifacts.set(rows);
+                                                                                                    }
+                                                                                                }
+                                                                                            }
+                                                                                            show_toast(&t(locale.get_untracked(), "sidechat.artifact_saved"));
+                                                                                        }
+                                                                                        Err(error) => show_toast(&localize_backend(
+                                                                                            locale.get_untracked(),
+                                                                                            &js_error_text(error),
+                                                                                        )),
+                                                                                    }
+                                                                                    side_chat_adoption_pending.update(|pending| {
+                                                                                        pending.remove(&pending_key);
+                                                                                    });
+                                                                                });
+                                                                            }>
+                                                                            {move || t(locale.get(), "sidechat.save_artifact")}
+                                                                        </button>
+                                                                        <button type="button"
+                                                                            data-testid="side-answer-record-decision"
+                                                                            disabled=move || side_chat_adoption_pending.with(|pending| pending.contains(&decision_pending_check))
+                                                                            on:click=move |_| {
+                                                                                let Some(session_id) = active_session.get_untracked() else {
+                                                                                    return;
+                                                                                };
+                                                                                let pending_key = decision_pending_click.clone();
+                                                                                if side_chat_adoption_pending.with_untracked(|pending| pending.contains(&pending_key)) {
+                                                                                    return;
+                                                                                }
+                                                                                side_chat_adoption_pending.update(|pending| {
+                                                                                    pending.insert(pending_key.clone());
+                                                                                });
+                                                                                let attempt_id = attempt_for_decision.clone();
+                                                                                spawn_local(async move {
+                                                                                    let arg = to_value(&serde_json::json!({
+                                                                                        "sessionId": session_id,
+                                                                                        "attemptId": attempt_id,
+                                                                                    })).unwrap();
+                                                                                    match invoke_checked("record_ask_agent_once_decision", arg).await {
+                                                                                        Ok(_) => show_toast(&t(locale.get_untracked(), "sidechat.decision_recorded")),
+                                                                                        Err(error) => show_toast(&localize_backend(
+                                                                                            locale.get_untracked(),
+                                                                                            &js_error_text(error),
+                                                                                        )),
+                                                                                    }
+                                                                                    side_chat_adoption_pending.update(|pending| {
+                                                                                        pending.remove(&pending_key);
+                                                                                    });
+                                                                                });
+                                                                            }>
+                                                                            {move || t(locale.get(), "sidechat.record_decision")}
+                                                                        </button>
+                                                                    </div>
+                                                                }
+                                                            })}
+                                                        </article>
                                                     }
-                                                    _ => view! {}.into_view(),
                                                 }).collect_view()
                                             }
                                         }}
+                                        {move || side_chat_error.get().map(|error| view! {
+                                            <div class="sidechat-answer error" role="alert">{error}</div>
+                                        })}
+                                        {move || side_chat_blocked_receipt.get().map(|receipt| view! {
+                                            <div class="side-answer-blocked" data-testid="context-receipt-blocked">
+                                                <strong>{receipt.status}</strong>
+                                                <span>{receipt.reasons.join(" ")}</span>
+                                                <code>{receipt.content_hash}</code>
+                                            </div>
+                                        })}
                                         {move || side_chat_busy.get().then(|| view! {
-                                            <div class="sidechat-thinking">{move || t(locale.get(), "sidechat.thinking")}</div>
+                                            <div class="sidechat-thinking">
+                                                <span>{move || t(locale.get(), "sidechat.thinking")}</span>
+                                                {move || side_chat_active_workflow.get().is_some().then(|| view! {
+                                                    <button type="button" class="sidechat-cancel"
+                                                        on:click=cancel_side_chat>
+                                                        {move || t(locale.get(), "composer.stop")}
+                                                    </button>
+                                                })}
+                                            </div>
                                         })}
                                     </div>
                                     <div class="sidechat-composer">
+                                        <label class="sidechat-specialist">
+                                            <span>{move || t(locale.get(), "sidechat.scope")}</span>
+                                            <select aria-label=move || t(locale.get(), "sidechat.scope")
+                                                disabled=move || side_chat_busy.get()
+                                                on:change=move |event| side_chat_context_scope.set(dom_value(&event))>
+                                                <option value="question_only"
+                                                    prop:selected=move || side_chat_context_scope.get() == "question_only">
+                                                    {move || t(locale.get(), "sidechat.scope_question")}
+                                                </option>
+                                                <option value="recent_visible_8"
+                                                    prop:selected=move || side_chat_context_scope.get() == "recent_visible_8">
+                                                    {move || t(locale.get(), "sidechat.scope_recent")}
+                                                </option>
+                                                <option value="full_visible"
+                                                    prop:selected=move || side_chat_context_scope.get() == "full_visible">
+                                                    {move || t(locale.get(), "sidechat.scope_full")}
+                                                </option>
+                                            </select>
+                                        </label>
+                                        <label class="sidechat-specialist">
+                                            <span>{move || t(locale.get(), "sidechat.specialist")}</span>
+                                            <select aria-label=move || t(locale.get(), "sidechat.specialist")
+                                                disabled=move || side_chat_busy.get()
+                                                on:change=move |event| {
+                                                    let value = dom_value(&event);
+                                                    side_chat_specialist_id.set((!value.is_empty()).then_some(value));
+                                                }>
+                                                {move || specialists.get().into_iter().map(|specialist| {
+                                                    let selected = side_chat_specialist_id.get().as_deref()
+                                                        == Some(specialist.id.as_str());
+                                                    view! {
+                                                        <option value=specialist.id prop:selected=selected>
+                                                            {specialist.name}
+                                                        </option>
+                                                    }
+                                                }).collect_view()}
+                                            </select>
+                                        </label>
+                                        {move || {
+                                            let artifacts = db_artifacts.get();
+                                            (!artifacts.is_empty()).then(|| {
+                                                view! {
+                                                    <details class="sidechat-artifacts">
+                                                        <summary>{move || {
+                                                            let selected = side_chat_artifact_ids.get().len().to_string();
+                                                            tf(
+                                                                locale.get(),
+                                                                "sidechat.selected_artifacts",
+                                                                &[("count", &selected)],
+                                                            )
+                                                        }}</summary>
+                                                        <div class="sidechat-artifact-options">
+                                                            <p class="sidechat-artifact-note">
+                                                                {move || t(locale.get(), "sidechat.artifact_limit")}
+                                                            </p>
+                                                            {artifacts.into_iter().map(|artifact| {
+                                                                let checked_id = artifact.id.clone();
+                                                                let toggle_id = artifact.id.clone();
+                                                                let label = artifact.name.clone();
+                                                                view! {
+                                                                    <label>
+                                                                        <input type="checkbox"
+                                                                            aria-label=format!("Include Artifact {label}")
+                                                                            prop:checked=move || side_chat_artifact_ids.with(|ids| ids.contains(&checked_id))
+                                                                            on:change=move |_| side_chat_artifact_ids.update(|ids| {
+                                                                                if let Some(index) = ids.iter().position(|id| id == &toggle_id) {
+                                                                                    ids.remove(index);
+                                                                                } else {
+                                                                                    ids.push(toggle_id.clone());
+                                                                                }
+                                                                            })/>
+                                                                        <span>{artifact.name}</span>
+                                                                    </label>
+                                                                }
+                                                            }).collect_view()}
+                                                        </div>
+                                                    </details>
+                                                }
+                                            })
+                                        }}
+                                        {move || (!side_chat_prior_results.get().is_empty()).then(|| view! {
+                                            <div class="sidechat-prior-results">
+                                                <span>{move || t(locale.get(), "sidechat.selected_inputs")}</span>
+                                                {side_chat_prior_results.get().into_iter().map(|attempt_id| {
+                                                    let label = side_answers
+                                                        .get()
+                                                        .into_iter()
+                                                        .find(|card| card.attempt_id == attempt_id)
+                                                        .map(|card| card.specialist_name)
+                                                        .unwrap_or_else(|| attempt_id.clone());
+                                                    view! {
+                                                        <button type="button" data-testid="sidechat-prior-result"
+                                                            title=move || t(locale.get(), "composer.remove_attachment")
+                                                            on:click=move |_| side_chat_prior_results.update(|ids| {
+                                                                ids.retain(|id| id != &attempt_id);
+                                                            })>
+                                                            <span>{label}</span>
+                                                            {compose_icon("close")}
+                                                        </button>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        })}
                                         {move || (!side_chat_quotes.get().is_empty()).then(|| view! {
                                             <div class="composer-attachments composer-reference-chips sidechat-quotes">
                                                 {side_chat_quotes.get().into_iter().enumerate().map(|(idx, quote)| {
@@ -11405,10 +12128,11 @@ fn App() -> impl IntoView {
                                                             } else {
                                                                 let l = models.get();
                                                                 l.iter()
-                                                                    .find(|m| m.active && m.is_chat_model())
+                                                                    .find(|m| side_chat_model_id.get().as_deref() == Some(m.id.as_str()))
+                                                                    .or_else(|| l.iter().find(|m| m.active && m.is_chat_model()))
                                                                     .or_else(|| l.iter().find(|m| m.is_chat_model()))
-                                                                    .map(|m| m.label.clone())
-                                                                    .unwrap_or_default()
+                                                                    .map(|m| format!("Native · {}", m.label))
+                                                                    .unwrap_or_else(|| "Native".into())
                                                             }
                                                         }}
                                                         <span>"▾"</span>
@@ -11418,21 +12142,14 @@ fn App() -> impl IntoView {
                                                         <div class="sidechat-model-menu">
                                                             {move || models.get().into_iter().filter(ModelProfile::is_chat_model).map(|m| {
                                                                 let pick_id = m.id.clone();
-                                                                let is_active = m.active && side_chat_acp_agent.get().is_none();
+                                                                let is_active = side_chat_acp_agent.get().is_none()
+                                                                    && side_chat_model_id.get().as_deref() == Some(m.id.as_str());
                                                                 view! {
                                                                     <button type="button" class="sidechat-model-row" class:active=is_active
                                                                         on:click=move |_| {
                                                                             side_chat_model_menu_open.set(false);
                                                                             side_chat_acp_agent.set(None);
-                                                                            let id = pick_id.clone();
-                                                                            spawn_local(async move {
-                                                                                let arg = to_value(&serde_json::json!({ "id": id })).unwrap();
-                                                                                if let Ok(v) = invoke_checked("set_active_model", arg).await {
-                                                                                    if let Ok(list) = serde_wasm_bindgen::from_value::<Vec<ModelProfile>>(v) {
-                                                                                        models.set(list);
-                                                                                    }
-                                                                                }
-                                                                            });
+                                                                            side_chat_model_id.set(Some(pick_id.clone()));
                                                                         }>
                                                                         <span>{m.label.clone()}</span>
                                                                         {is_active.then(|| view! { <span>"✓"</span> })}
@@ -11450,6 +12167,7 @@ fn App() -> impl IntoView {
                                                                             on:click=move |_| {
                                                                                 side_chat_model_menu_open.set(false);
                                                                                 side_chat_acp_agent.set(Some(id.clone()));
+                                                                                side_chat_model_id.set(None);
                                                                             }>
                                                                             <span>{display_label}</span>
                                                                             {selected.then(|| view! { <span>"✓"</span> })}
@@ -11463,14 +12181,14 @@ fn App() -> impl IntoView {
                                             })}
                                             <button type="button" class="sidechat-send"
                                                 disabled=move || side_chat_busy.get()
-                                                    || (side_chat_input.get().trim().is_empty()
-                                                        && side_chat_quotes.get().is_empty())
+                                                    || side_chat_input.get().trim().is_empty()
+                                                    || side_chat_specialist_id.get().is_none()
                                                 on:click=move |_| send_side_chat((
                                                     side_chat_input.get(),
                                                     side_chat_quotes.get(),
                                                     true,
                                                 ))>
-                                                {move || t(locale.get(), "composer.send")}
+                                                {move || t(locale.get(), "sidechat.ask_once")}
                                             </button>
                                         </div>
                                     </div>

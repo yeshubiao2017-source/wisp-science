@@ -275,6 +275,108 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
   ];
   let mockAgentWorkflowCounter = 0;
   let mockAgentWorkflows: any[] = [];
+  let mockAskAgentCounter = 0;
+  const mockAskAnswers: Record<string, any[]> = {};
+  const mockAskStatuses: Record<string, string> = {};
+  const mockAskRecovery = query.get("mockAskRecovery") === "1";
+  const persistMockAskAnswers = () => {
+    if (mockAskRecovery) {
+      localStorage.setItem("mock-ask-once-answers", JSON.stringify(mockAskAnswers));
+    }
+  };
+  if (mockAskRecovery) {
+    try {
+      Object.assign(
+        mockAskAnswers,
+        JSON.parse(localStorage.getItem("mock-ask-once-answers") ?? "{}"),
+      );
+    } catch {
+      localStorage.removeItem("mock-ask-once-answers");
+    }
+  }
+  const mockPendingAsks: Record<string, { sessionId: string; card: any }> = {};
+  (window as any).__completeMockAsk = (workflowId: string, status = "succeeded") => {
+    const pending = mockPendingAsks[String(workflowId)];
+    if (!pending) return false;
+    const terminalStatus = String(status);
+    mockAskStatuses[String(workflowId)] = terminalStatus;
+    if (terminalStatus === "succeeded" || terminalStatus === "failed") {
+      const card = {
+        ...pending.card,
+        status: terminalStatus,
+        answer: terminalStatus === "succeeded" ? pending.card.answer : null,
+        error: terminalStatus === "failed" ? "Mock provider failed after acceptance." : null,
+      };
+      (mockAskAnswers[pending.sessionId] ??= []).unshift(card);
+      persistMockAskAnswers();
+    }
+    delete mockPendingAsks[String(workflowId)];
+    return true;
+  };
+  const mockAskAdoptionDelay = query.get("mockAskAdoptionDelay") === "1";
+  const mockAskAdoptionResolvers: Record<string, Array<() => void>> = {};
+  (window as any).__resolveMockAskAdoption = (kind: string, attemptId: string) => {
+    const key = `${String(kind)}:${String(attemptId)}`;
+    const resolvers = mockAskAdoptionResolvers[key] ?? [];
+    delete mockAskAdoptionResolvers[key];
+    resolvers.forEach((resolve) => resolve());
+    return resolvers.length;
+  };
+  const mockAskAcceptanceDelay = query.get("mockAskAcceptanceDelay") === "1";
+  const mockAskAcceptanceResolvers: Record<string, () => void> = {};
+  (window as any).__resolveMockAskAcceptance = (workflowId: string) => {
+    const key = String(workflowId);
+    const resolve = mockAskAcceptanceResolvers[key];
+    if (!resolve) return false;
+    delete mockAskAcceptanceResolvers[key];
+    resolve();
+    return true;
+  };
+  const mockArtifactListDelay = query.get("mockArtifactListDelay") === "1";
+  let mockArtifactListCall = 0;
+  const mockArtifactListResolvers: Array<{
+    id: number;
+    sessionId: string;
+    call: number;
+    resolve: (rows: any[]) => void;
+  }> = [];
+  (window as any).__pendingMockArtifactLists = () => mockArtifactListResolvers
+    .map(({ id, sessionId, call }) => ({ id, sessionId, call }));
+  (window as any).__resolveMockArtifactList = (id: number) => {
+    const index = mockArtifactListResolvers.findIndex((item) => item.id === Number(id));
+    if (index < 0) return false;
+    const [pending] = mockArtifactListResolvers.splice(index, 1);
+    pending.resolve([{
+      id: `artifact-${pending.sessionId}-${pending.call}`,
+      name: `${pending.sessionId}-${pending.call}.tsv`,
+      kind: "text/tab-separated-values",
+      path: `/tmp/${pending.sessionId}-${pending.call}.tsv`,
+      ts: 1_783_000_000 + pending.call,
+      sessionId: pending.sessionId,
+    }]);
+    return true;
+  };
+  let mockAskAnswerListDelay = false;
+  let mockAskAnswerListCall = 0;
+  const mockAskAnswerListResolvers: Array<{
+    id: number;
+    sessionId: string;
+    count: number;
+    cards: any[];
+    resolve: (cards: any[]) => void;
+  }> = [];
+  (window as any).__setMockAskAnswerListDelay = (enabled: boolean) => {
+    mockAskAnswerListDelay = Boolean(enabled);
+  };
+  (window as any).__pendingMockAskAnswerLists = () => mockAskAnswerListResolvers
+    .map(({ id, sessionId, count }) => ({ id, sessionId, count }));
+  (window as any).__resolveMockAskAnswerList = (id: number) => {
+    const index = mockAskAnswerListResolvers.findIndex((item) => item.id === Number(id));
+    if (index < 0) return false;
+    const [pending] = mockAskAnswerListResolvers.splice(index, 1);
+    pending.resolve(pending.cards.map((card) => ({ ...card })));
+    return true;
+  };
   const mockDynamicAgentOptions = {
     capabilities: [
       { id: "reasoning", display_name: "Reasoning", description: "Reason without project tools.", risk: "read_only" },
@@ -2452,8 +2554,186 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
               unsupportedFiles: ["paper.docx"],
               conflicts: [],
             };
-          case "list_artifacts":
-            return [];
+          case "list_artifacts": {
+            const sessionId = String(arg("sessionId") ?? "");
+            if (mockArtifactListDelay) {
+              const call = ++mockArtifactListCall;
+              return await new Promise<any[]>((resolve) => {
+                mockArtifactListResolvers.push({ id: call, sessionId, call, resolve });
+              });
+            }
+            return query.get("mockAskArtifacts") === "1"
+              ? [{
+                  id: "artifact-evidence",
+                  name: "evidence.tsv",
+                  kind: "text/tab-separated-values",
+                  path: "/tmp/evidence.tsv",
+                  ts: 1_783_000_000,
+                  sessionId,
+                }]
+              : [];
+          }
+          case "list_ask_agent_once_answers": {
+            const sessionId = String(arg("sessionId") ?? "");
+            const cards = (mockAskAnswers[sessionId] ?? []).map((card) => ({ ...card }));
+            if (mockAskAnswerListDelay) {
+              const id = ++mockAskAnswerListCall;
+              return await new Promise<any[]>((resolve) => {
+                mockAskAnswerListResolvers.push({
+                  id,
+                  sessionId,
+                  count: cards.length,
+                  cards,
+                  resolve,
+                });
+              });
+            }
+            return cards;
+          }
+          case "ask_agent_once": {
+            const request = plain(arg("request") ?? {});
+            if (request.question === "PROVIDER_ERROR") {
+              throw new Error("Mock Ask Agent provider unavailable");
+            }
+            const sessionId = String(request.sessionId ?? "");
+            const specialist = mockSpecialists.find((item) => item.id === request.specialistId)
+              ?? mockSpecialists[0];
+            const call = ++mockAskAgentCounter;
+            const attemptId = `ask-attempt-${call}`;
+            const executor = plain(request.executor ?? { kind: "native", profile_id: null });
+            const isAcp = executor.kind === "acp";
+            const answer = request.question === "SIDESCROLLTEST"
+              ? Array.from(
+                  { length: 40 },
+                  (_, index) => `Side answer line ${index + 1}`,
+                ).join("\n\n")
+              : `Side answer: ${String(request.question ?? "")}`;
+            const receipt = {
+              version: 1,
+              scope: String(request.contextScope ?? "question_only"),
+              included_message_sequences: [1, 2, 3],
+              included_reference_ids: (request.references ?? []).map((item: any) => item.id),
+              artifact_ids: request.artifactIds ?? [],
+              prior_result_attempt_ids: request.priorResultAttemptIds ?? [],
+              excluded: {
+                system_messages: 1,
+                hidden_reasoning_fields: 1,
+                raw_tool_calls: 1,
+                raw_tool_messages: 1,
+                secret_fragments: 0,
+              },
+              char_count: 640,
+              estimated_tokens: 160,
+              max_chars: 10_000,
+              content_hash: `sha256:mock-${String(request.runId ?? call)}`,
+              status: "complete",
+              reasons: [] as string[],
+            };
+            if (request.question === "BLOCK_CONTEXT") {
+              receipt.char_count = 12_400;
+              receipt.estimated_tokens = 3_100;
+              receipt.status = "blocked";
+              receipt.reasons = ["Context exceeds the 10000-character limit."];
+              return {
+                workflowId: String(request.runId ?? `ask-once-${call}`),
+                status: "blocked",
+                card: null,
+                receipt,
+                error: receipt.reasons[0],
+              };
+            }
+            const requestedModel = isAcp ? "Smart" : (request.modelId ?? null);
+            const resolvedModel = isAcp ? "Smart" : (request.modelId ?? "default");
+            const requestedReasoning = isAcp ? "High" : "";
+            const card = {
+              workflowId: String(request.runId ?? `ask-once-${call}`),
+              attemptId,
+              requestId: `ask-request-${call}`,
+              question: String(request.question ?? ""),
+              specialistId: specialist.id,
+              specialistName: specialist.name,
+              status: "succeeded",
+              answer,
+              error: null,
+              agentSessionId: `fresh-session-${call}`,
+              childFrameId: `fresh-child-${call}`,
+              receipt,
+              resolution: {
+                requested_model: requestedModel,
+                resolved_model: resolvedModel,
+                requested_reasoning: requestedReasoning,
+                resolved_reasoning: requestedReasoning,
+                requested_executor: executor,
+                resolved_executor: executor,
+                permissions: {
+                  tools: [],
+                  paths: [],
+                  network: false,
+                  write: false,
+                  execute: false,
+                },
+                workspace_policy: "shared_read_only",
+                session_policy: "new",
+                allow_delegation: false,
+                resolved_configuration: isAcp ? "Test ACP Agent · Smart · High" : null,
+                warnings: [],
+              },
+              usage: {
+                inputTokens: 120,
+                outputTokens: 40,
+                toolCalls: 0,
+                costMicrounits: 0,
+              },
+              createdAt: 1_783_000_000 + call,
+            };
+            if (String(request.question ?? "").startsWith("PENDING_")) {
+              mockPendingAsks[card.workflowId] = { sessionId, card };
+              mockAskStatuses[card.workflowId] = "approved";
+            } else {
+              (mockAskAnswers[sessionId] ??= []).unshift(card);
+              mockAskStatuses[card.workflowId] = "succeeded";
+              persistMockAskAnswers();
+            }
+            const accepted = {
+              workflowId: card.workflowId,
+              status: "accepted",
+              card: null,
+              receipt,
+              error: null,
+            };
+            if (mockAskAcceptanceDelay && request.question === "PENDING_ACCEPTANCE") {
+              await new Promise<void>((resolve) => {
+                mockAskAcceptanceResolvers[card.workflowId] = resolve;
+              });
+            }
+            return accepted;
+          }
+          case "get_ask_agent_once_status":
+            return mockAskStatuses[String(arg("workflowId") ?? "")] ?? "approved";
+          case "cancel_ask_agent_once": {
+            const workflowId = String(arg("workflowId") ?? "");
+            mockAskStatuses[workflowId] = "cancelled";
+            delete mockPendingAsks[workflowId];
+            return true;
+          }
+          case "save_ask_agent_once_artifact": {
+            const attemptId = String(arg("attemptId") ?? "");
+            if (mockAskAdoptionDelay) {
+              await new Promise<void>((resolve) => {
+                (mockAskAdoptionResolvers[`artifact:${attemptId}`] ??= []).push(resolve);
+              });
+            }
+            return `side-answer-artifact-${attemptId}`;
+          }
+          case "record_ask_agent_once_decision": {
+            const attemptId = String(arg("attemptId") ?? "");
+            if (mockAskAdoptionDelay) {
+              await new Promise<void>((resolve) => {
+                (mockAskAdoptionResolvers[`decision:${attemptId}`] ??= []).push(resolve);
+              });
+            }
+            return `side-answer-decision-${attemptId}`;
+          }
           case "side_chat": {
             const question = String(arg("question") ?? "");
             if (question === "SIDESCROLLTEST") {

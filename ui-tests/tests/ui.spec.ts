@@ -1661,48 +1661,87 @@ test("long unbroken user text wraps inside the chat column", async ({ page }) =>
   expect(scrollWidth).toBeLessThanOrEqual(clientWidth + 1);
 });
 
-test("side chat answers in a temporary side panel and can switch model", async ({ page }) => {
+test("Ask Agent once resolves Specialist plus Executor without changing the parent discussion", async ({ page }) => {
   await enterApp(page);
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+  const parentCallsBefore = (await invokeArgsList(page, "send_message")).length;
+
   await composer(page).fill("what did the main thread miss?");
   await page.getByRole("button", { name: "Message options" }).click();
-  await page.getByRole("button", { name: "Side chat" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
 
   const panel = page.locator(".rightpane");
   await expect(panel).toBeVisible();
   await expect(panel.locator(".sidechat-in-pane")).toBeVisible();
   await expect(panel.getByText("Side answer: what did the main thread miss?")).toBeVisible();
+  const firstCard = panel.getByTestId("side-answer-card")
+    .filter({ hasText: "what did the main thread miss?" });
+  await expect(firstCard).toContainText("Reader");
+  await expect(firstCard.getByTestId("context-receipt")).toBeVisible();
   await expect(panel).not.toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const closeBox = await panel.getByRole("button", { name: "Close tab" }).first().boundingBox();
   const panelBox = await panel.boundingBox();
   expect(closeBox && panelBox && closeBox.x + closeBox.width <= panelBox.x + panelBox.width).toBeTruthy();
-  await expect.poll(() => lastInvokeArgs(page, "side_chat")).toMatchObject({
-    question: "what did the main thread miss?",
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+    request: {
+      question: "what did the main thread miss?",
+      specialistId: "reader",
+      executor: { kind: "native" },
+      priorResultAttemptIds: [],
+    },
   });
-  await expect.poll(async () => {
-    const args = await lastInvokeArgs(page, "send_message");
-    return args?.message ?? null;
-  }).toBeNull();
+  const firstRequest = (await lastInvokeArgs(page, "ask_agent_once")).request;
+  expect(JSON.stringify(firstRequest).match(/what did the main thread miss\?/g)).toHaveLength(1);
+  expect((await invokeArgsList(page, "send_message")).length).toBe(parentCallsBefore);
 
-  await panel.getByRole("button", { name: /deepseek-v4-pro/ }).click();
+  await panel.getByRole("button", { name: /Native · deepseek-v4-pro/ }).click();
   await panel.getByRole("button", { name: "opus-4.8" }).click();
-  await expect(panel.getByRole("button", { name: /opus-4.8/ })).toBeVisible();
+  await expect(panel.getByRole("button", { name: /Native · opus-4.8/ })).toBeVisible();
+  await expect.poll(() => lastInvokeArgs(page, "set_active_model")).toBeNull();
 
-  // Side chat can route through an ACP Agent (#250).
-  await panel.getByRole("button", { name: /opus-4.8/ }).click();
+  await panel.getByRole("combobox", { name: "Specialist" }).selectOption("reviewer");
+  await panel.getByPlaceholder("Ask this Specialist once…").fill("review this evidence");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+  const secondCard = panel.getByTestId("side-answer-card")
+    .filter({ hasText: "review this evidence" });
+  await expect(secondCard).toContainText("Reviewer");
+  const nativeCalls = await invokeArgsList(page, "ask_agent_once");
+  expect(nativeCalls).toHaveLength(2);
+  expect(nativeCalls[0].request.runId).not.toBe(nativeCalls[1].request.runId);
+  expect(nativeCalls[1].request).toMatchObject({
+    specialistId: "reviewer",
+    modelId: "opus",
+    priorResultAttemptIds: [],
+  });
+  expect(await firstCard.getAttribute("data-attempt-id"))
+    .not.toBe(await secondCard.getAttribute("data-attempt-id"));
+  expect((await invokeArgsList(page, "send_message")).length).toBe(parentCallsBefore);
+
+  // The same entry can resolve the Specialist through an ACP Executor.
+  await panel.getByRole("button", { name: /Native · opus-4.8/ }).click();
   await panel.getByRole("button", { name: "Test ACP Agent" }).click();
   await expect(panel.getByRole("button", { name: /Test ACP Agent/ })).toBeVisible();
-  await panel.getByPlaceholder("Follow up…").fill("acp side question");
-  await panel.getByRole("button", { name: "Send" }).click();
-  await expect.poll(() => lastInvokeArgs(page, "side_chat")).toMatchObject({
-    question: "acp side question", acpAgentId: "acp-test",
+  await panel.getByPlaceholder("Ask this Specialist once…").fill("acp side question");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+    request: {
+      question: "acp side question",
+      specialistId: "reviewer",
+      executor: { kind: "acp", profile_id: "acp-test" },
+    },
   });
 });
 
-test("side chat stays at the latest message after sending and switching tabs", async ({ page }) => {
+test("persisted Side Answers stay at the latest card after switching tabs", async ({ page }) => {
   await enterApp(page);
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
   await composer(page).fill("SIDESCROLLTEST");
   await page.getByRole("button", { name: "Message options" }).click();
-  await page.getByRole("button", { name: "Side chat" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
 
   const panel = page.locator(".rightpane");
   const log = panel.locator(".sidechat-log");
@@ -1716,13 +1755,573 @@ test("side chat stays at the latest message after sending and switching tabs", a
   await expect.poll(bottomGap).toBeLessThan(8);
 
   await panel.locator(".rp-tab", { hasText: "Artifacts" }).click();
-  await panel.getByRole("button", { name: "Side chat", exact: true }).click();
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
   await expect.poll(bottomGap).toBeLessThan(8);
 
-  await panel.getByPlaceholder("Follow up…").fill("latest side follow-up");
-  await panel.getByRole("button", { name: "Send" }).click();
+  await panel.getByPlaceholder("Ask this Specialist once…").fill("latest side follow-up");
+  await panel.getByRole("button", { name: "Ask once" }).click();
   await expect(panel.getByText("Side answer: latest side follow-up")).toBeVisible();
   await expect.poll(bottomGap).toBeLessThan(8);
+  await expect.poll(() => lastInvokeArgs(page, "list_ask_agent_once_answers"))
+    .toMatchObject({ sessionId: expect.any(String) });
+});
+
+test("Ask Agent once shows an oversized ContextReceipt without a Side Answer", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+  const parentCallsBefore = (await invokeArgsList(page, "send_message")).length;
+
+  await composer(page).fill("BLOCK_CONTEXT");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  const blocked = panel.getByTestId("context-receipt-blocked");
+  await expect(blocked).toContainText("blocked");
+  await expect(blocked).toContainText("Context exceeds the 10000-character limit.");
+  await expect(panel.getByTestId("side-answer-card")
+    .filter({ hasText: "BLOCK_CONTEXT" })).toHaveCount(0);
+  expect((await invokeArgsList(page, "send_message")).length).toBe(parentCallsBefore);
+});
+
+test("Side Answers require explicit adoption and explicit manual chaining", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+  const parentCallsBefore = (await invokeArgsList(page, "send_message")).length;
+
+  await composer(page).fill("first isolated question");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  const firstCard = panel.getByTestId("side-answer-card")
+    .filter({ hasText: "first isolated question" });
+  await expect(firstCard).toContainText("Side answer: first isolated question");
+  await expect(page.locator(".composer-reference-chips .quote")).toHaveCount(0);
+  expect((await invokeArgsList(page, "send_message")).length).toBe(parentCallsBefore);
+  expect(await lastInvokeArgs(page, "save_ask_agent_once_artifact")).toBeNull();
+  expect(await lastInvokeArgs(page, "record_ask_agent_once_decision")).toBeNull();
+
+  const firstAttempt = await firstCard.getAttribute("data-attempt-id");
+  expect(firstAttempt).toBeTruthy();
+  await firstCard.getByRole("button", { name: "Save as Artifact" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "save_ask_agent_once_artifact")).toMatchObject({
+    sessionId: expect.any(String),
+    attemptId: firstAttempt,
+  });
+  await firstCard.getByRole("button", { name: "Record as Decision" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "record_ask_agent_once_decision")).toMatchObject({
+    sessionId: expect.any(String),
+    attemptId: firstAttempt,
+  });
+  await firstCard.getByRole("button", { name: "Use as Agent input" }).click();
+  await expect(panel.getByTestId("sidechat-prior-result")).toBeVisible();
+  await panel.getByPlaceholder("Ask this Specialist once…").fill("second isolated question");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+    request: {
+      question: "second isolated question",
+      priorResultAttemptIds: [firstAttempt],
+    },
+  });
+  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(0);
+
+  await composer(page).fill("");
+  await firstCard.getByRole("button", { name: "Add to discussion" }).click();
+  const adopted = page.locator(".composer-reference-chips .quote")
+    .filter({ hasText: "Side answer: first isolated question" });
+  await expect(adopted).toBeVisible();
+  expect((await invokeArgsList(page, "send_message")).length).toBe(parentCallsBefore);
+
+  await composer(page).fill("Use this answer in the discussion.");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
+    message: expect.stringContaining("Side answer: first isolated question"),
+  });
+  const adoptedSend = await lastInvokeArgs(page, "send_message");
+  expect(adoptedSend.message).not.toContain("AI source-edit instruction");
+});
+
+test("Side Answer adoption disables duplicate in-flight requests", async ({ page }) => {
+  await enterApp(page, "/?mockAskAdoptionDelay=1");
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("adopt this isolated answer once");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const card = page.getByTestId("side-answer-card")
+    .filter({ hasText: "adopt this isolated answer once" });
+  await expect(card).toBeVisible();
+  const attemptId = await card.getAttribute("data-attempt-id");
+  expect(attemptId).toBeTruthy();
+
+  const save = card.getByRole("button", { name: "Save as Artifact" });
+  await save.dblclick();
+  await expect(save).toBeDisabled();
+  const artifactPending = await page.evaluate(async (id) => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    return (window as any).__resolveMockAskAdoption("artifact", id);
+  }, attemptId);
+  expect(artifactPending).toBe(1);
+  await expect(save).toBeEnabled();
+  expect((await invokeArgsList(page, "save_ask_agent_once_artifact")).length).toBe(1);
+
+  const decision = card.getByRole("button", { name: "Record as Decision" });
+  await decision.dblclick();
+  await expect(decision).toBeDisabled();
+  const decisionPending = await page.evaluate(async (id) => {
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    return (window as any).__resolveMockAskAdoption("decision", id);
+  }, attemptId);
+  expect(decisionPending).toBe(1);
+  await expect(decision).toBeEnabled();
+  expect((await invokeArgsList(page, "record_ask_agent_once_decision")).length).toBe(1);
+});
+
+for (const failure of [
+  { question: "BLOCK_CONTEXT", label: "blocked context" },
+  { question: "PROVIDER_ERROR", label: "provider startup error" },
+]) {
+  test(`Ask Agent once preserves every staged input after ${failure.label}`, async ({ page }) => {
+    await enterApp(page, "/?mockAskArtifacts=1");
+    await composer(page).fill("seed the parent conversation");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+    await composer(page).fill("prior isolated answer");
+    await page.getByRole("button", { name: "Message options" }).click();
+    await page.getByRole("button", { name: "Ask Agent once" }).click();
+    const panel = page.locator(".rightpane");
+    const priorCard = panel.getByTestId("side-answer-card")
+      .filter({ hasText: "prior isolated answer" });
+    await expect(priorCard).toBeVisible();
+    const priorAttempt = await priorCard.getAttribute("data-attempt-id");
+    expect(priorAttempt).toBeTruthy();
+    await priorCard.getByRole("button", { name: "Use as Agent input" }).click();
+
+    await composer(page).fill("STEPSDEMO");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+    await selectAssistantReplyText(page);
+    await page.locator(".selection-popup")
+      .getByRole("button", { name: "Quote in side chat" }).click();
+    await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+
+    await panel.getByText("Selected Artifacts: 0").click();
+    const artifact = panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" });
+    await artifact.click();
+    await expect(artifact).toBeChecked();
+    await panel.locator("#side-chat-input").fill(failure.question);
+    await panel.getByRole("button", { name: "Ask once" }).click();
+
+    if (failure.question === "BLOCK_CONTEXT") {
+      await expect(panel.getByTestId("context-receipt-blocked")).toBeVisible();
+    } else {
+      await expect(panel.getByRole("alert")).toContainText("Mock Ask Agent provider unavailable");
+    }
+    await expect(panel.locator("#side-chat-input")).toHaveValue(failure.question);
+    await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+    await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(1);
+    await expect(panel.getByRole("button", { name: "Ask once" })).toBeEnabled();
+    await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
+    await panel.getByText("Selected Artifacts: 1").click();
+    await expect(panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" }))
+      .toBeChecked();
+    await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+      request: {
+        question: failure.question,
+        artifactIds: ["artifact-evidence"],
+        priorResultAttemptIds: [priorAttempt],
+        references: [expect.objectContaining({ kind: "quote" })],
+      },
+    });
+  });
+}
+
+test("Ask Agent once keeps staged inputs until durable acceptance", async ({ page }) => {
+  await enterApp(page, "/?mockAskArtifacts=1&mockAskAcceptanceDelay=1");
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("prior answer for acceptance gate");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  const prior = panel.getByTestId("side-answer-card")
+    .filter({ hasText: "prior answer for acceptance gate" });
+  await expect(prior).toBeVisible();
+  await prior.getByRole("button", { name: "Use as Agent input" }).click();
+
+  await composer(page).fill("STEPSDEMO");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+  await selectAssistantReplyText(page);
+  await page.locator(".selection-popup")
+    .getByRole("button", { name: "Quote in side chat" }).click();
+  await panel.getByText("Selected Artifacts: 0").click();
+  await panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" }).click();
+  await panel.locator("#side-chat-input").fill("PENDING_ACCEPTANCE");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+
+  const workflowId = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
+  expect(workflowId).toBeTruthy();
+  await expect(panel.locator("#side-chat-input")).toHaveValue("PENDING_ACCEPTANCE");
+  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(1);
+  await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
+  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+
+  expect(await page.evaluate((id) => {
+    return (window as any).__resolveMockAskAcceptance(id);
+  }, workflowId)).toBe(true);
+  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  await expect(panel.locator("#side-chat-input")).toHaveValue("");
+  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
+  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(0);
+  await expect(panel.getByText("Selected Artifacts: 0")).toBeVisible();
+});
+
+test("a failed composer shortcut does not overwrite an existing Side Ask draft", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("STEPSDEMO");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+  await selectAssistantReplyText(page);
+  await page.locator(".selection-popup")
+    .getByRole("button", { name: "Quote in side chat" }).click();
+  const panel = page.locator(".rightpane");
+  await panel.locator("#side-chat-input").fill("keep this existing side draft");
+  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+
+  await composer(page).fill("PROVIDER_ERROR");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("main").getByRole("button", { name: "Ask Agent once" }).click();
+  await expect(panel.getByRole("alert")).toContainText("Mock Ask Agent provider unavailable");
+  await expect(panel.locator("#side-chat-input")).toHaveValue("keep this existing side draft");
+  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+  await expect(panel.getByRole("button", { name: "Ask once" })).toBeEnabled();
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once"))
+    .toMatchObject({ request: { question: "PROVIDER_ERROR" } });
+});
+
+test("Artifact lists reject cross-session and A-B-A stale responses", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1&mockArtifactListDelay=1");
+  const sessionA = page.locator('[data-session-id="s-model-a"]');
+  const sessionB = page.locator('[data-session-id="s-model-b"]');
+
+  await sessionA.click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__pendingMockArtifactLists()
+      .filter((item: any) => item.sessionId === "s-model-a").length,
+  )).toBeGreaterThanOrEqual(1);
+  await sessionB.click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__pendingMockArtifactLists()
+      .filter((item: any) => item.sessionId === "s-model-b").length,
+  )).toBeGreaterThanOrEqual(1);
+  await sessionA.click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__pendingMockArtifactLists()
+      .filter((item: any) => item.sessionId === "s-model-a").length,
+  )).toBeGreaterThanOrEqual(2);
+  await page.waitForTimeout(50);
+
+  const pending = await page.evaluate(() => (window as any).__pendingMockArtifactLists());
+  const aCalls = pending.filter((item: any) => item.sessionId === "s-model-a")
+    .sort((left: any, right: any) => left.call - right.call);
+  const bCalls = pending.filter((item: any) => item.sessionId === "s-model-b");
+  const currentA = aCalls[aCalls.length - 1];
+  expect(currentA).toBeTruthy();
+  await page.evaluate((id) => (window as any).__resolveMockArtifactList(id), currentA.id);
+
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  await panel.getByText("Selected Artifacts: 0").click();
+  const currentName = `s-model-a-${currentA.call}.tsv`;
+  await expect(panel.getByRole("checkbox", {
+    name: `Include Artifact ${currentName}`,
+  })).toBeVisible();
+
+  for (const stale of [...bCalls, ...aCalls.slice(0, -1)]) {
+    await page.evaluate((id) => (window as any).__resolveMockArtifactList(id), stale.id);
+  }
+  await page.waitForTimeout(50);
+  await expect(panel.getByRole("checkbox", {
+    name: `Include Artifact ${currentName}`,
+  })).toBeVisible();
+  for (const stale of aCalls.slice(0, -1)) {
+    await expect(panel.getByRole("checkbox", {
+      name: `Include Artifact s-model-a-${stale.call}.tsv`,
+    })).toHaveCount(0);
+  }
+  for (const stale of bCalls) {
+    await expect(panel.getByRole("checkbox", {
+      name: `Include Artifact s-model-b-${stale.call}.tsv`,
+    })).toHaveCount(0);
+  }
+});
+
+test("Ask Agent once can Stop immediately after durable acceptance", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("PENDING_STOP");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  const stop = panel.locator(".sidechat-cancel");
+  await expect(stop).toBeVisible();
+  const request = await lastInvokeArgs(page, "ask_agent_once");
+  const workflowId = request?.request?.runId;
+  expect(workflowId).toBeTruthy();
+
+  await stop.click();
+  await expect.poll(() => lastInvokeArgs(page, "cancel_ask_agent_once"))
+    .toMatchObject({ workflowId });
+  await expect.poll(async () => (await invokeArgsList(page, "cancel_ask_agent_once")).length)
+    .toBe(1);
+  await expect(stop).toHaveCount(0);
+  await panel.locator("#side-chat-input").fill("retry after stop");
+  await expect(panel.getByRole("button", { name: "Ask once" })).toBeEnabled();
+  await expect(panel.getByTestId("side-answer-card")
+    .filter({ hasText: "PENDING_STOP" })).toHaveCount(0);
+
+  await page.reload();
+  await page.locator(".proj-card-main").first().click();
+  await expect(newSessionButton(page)).toBeVisible();
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const recoveredPanel = page.locator(".rightpane");
+  await expect(recoveredPanel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(recoveredPanel.getByTestId("side-answer-card")
+    .filter({ hasText: "PENDING_STOP" })).toHaveCount(0);
+});
+
+test("Ask Agent once keeps concurrent workflow state isolated by session", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1");
+  const sessionA = page.locator('[data-session-id="s-model-a"]');
+  const sessionB = page.locator('[data-session-id="s-model-b"]');
+  await sessionA.click();
+
+  await composer(page).fill("PENDING_A");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  const runA = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
+  expect(runA).toBeTruthy();
+
+  await sessionB.click();
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+  await panel.locator("#side-chat-input").fill("PENDING_B");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  const runB = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
+  expect(runB).toBeTruthy();
+  expect(runB).not.toBe(runA);
+  await expect.poll(async () => (await invokeArgsList(page, "ask_agent_once")).length).toBe(2);
+
+  await sessionA.click();
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  const listCallsBeforeB = (await invokeArgsList(page, "list_ask_agent_once_answers"))
+    .filter((args) => args.sessionId === "s-model-b").length;
+  await page.evaluate((id) => {
+    (window as any).__completeMockAsk(id, "succeeded");
+  }, runB);
+  await expect.poll(async () => (await invokeArgsList(page, "list_ask_agent_once_answers"))
+    .filter((args) => args.sessionId === "s-model-b").length).toBeGreaterThan(listCallsBeforeB);
+  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_B" }))
+    .toHaveCount(0);
+
+  await sessionB.click();
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_B" }))
+    .toContainText("Side answer: PENDING_B");
+  const listCallsBeforeA = (await invokeArgsList(page, "list_ask_agent_once_answers"))
+    .filter((args) => args.sessionId === "s-model-a").length;
+  await page.evaluate((id) => {
+    (window as any).__completeMockAsk(id, "succeeded");
+  }, runA);
+  await expect.poll(async () => (await invokeArgsList(page, "list_ask_agent_once_answers"))
+    .filter((args) => args.sessionId === "s-model-a").length).toBeGreaterThan(listCallsBeforeA);
+  await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_B" }))
+    .toBeVisible();
+
+  await sessionA.click();
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_A" }))
+    .toContainText("Side answer: PENDING_A");
+  await expect.poll(async () => (await invokeArgsList(page, "ask_agent_once")).length).toBe(2);
+});
+
+test("Ask Agent once keeps every staged field isolated by parent session", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1&mockAskArtifacts=1");
+  const sessionA = page.locator('[data-session-id="s-model-a"]');
+  const sessionB = page.locator('[data-session-id="s-model-b"]');
+  const panel = page.locator(".rightpane");
+
+  const stageSession = async (session: "A" | "B") => {
+    await composer(page).fill("STEPSDEMO");
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.getByText(/60,675 genes/).last()).toBeVisible({ timeout: 10_000 });
+    await page.evaluate(() => {
+      const bodies = Array.from(document.querySelectorAll<HTMLElement>(".msg.assistant .body"));
+      const body = bodies.at(-1);
+      if (!body) throw new Error("latest assistant body is missing");
+      const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      let node: Text | null = null;
+      while (walker.nextNode()) {
+        const candidate = walker.currentNode as Text;
+        if (candidate.data.trim().length > 20) {
+          node = candidate;
+          break;
+        }
+      }
+      if (!node) throw new Error("latest assistant reply has no selectable text");
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+    });
+    await page.locator(".selection-popup")
+      .getByRole("button", { name: "Quote in side chat" }).click();
+    await composer(page).fill(`prior ${session}`);
+    await page.getByRole("button", { name: "Message options" }).click();
+    await page.getByRole("main").getByRole("button", { name: "Ask Agent once" }).click();
+    const prior = panel.getByTestId("side-answer-card").filter({ hasText: `prior ${session}` });
+    await expect(prior).toBeVisible();
+    await prior.getByRole("button", { name: "Use as Agent input" }).click();
+    await panel.getByText("Selected Artifacts: 0").click();
+    await panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" }).click();
+    await panel.locator("#side-chat-input").fill(`draft ${session}`);
+  };
+
+  const assertSession = async (session: "A" | "B") => {
+    await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+    await expect(panel.locator("#side-chat-input")).toHaveValue(`draft ${session}`);
+    await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+    await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(1);
+    await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
+  };
+
+  await sessionA.click();
+  await stageSession("A");
+  await sessionB.click();
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+  await expect(panel.locator("#side-chat-input")).toHaveValue("");
+  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
+  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(0);
+  await expect(panel.getByText("Selected Artifacts: 0")).toBeVisible();
+  await stageSession("B");
+
+  await sessionA.click();
+  await assertSession("A");
+  await sessionB.click();
+  await assertSession("B");
+});
+
+test("Side Answer lists reject an A-B-A stale snapshot", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1");
+  const sessionA = page.locator('[data-session-id="s-model-a"]');
+  const sessionB = page.locator('[data-session-id="s-model-b"]');
+  await sessionA.click();
+  await composer(page).fill("PENDING_ANSWER_ABA");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const workflowId = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
+  expect(workflowId).toBeTruthy();
+
+  await page.evaluate(() => (window as any).__setMockAskAnswerListDelay(true));
+  await sessionB.click();
+  await sessionA.click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__pendingMockAskAnswerLists()
+      .filter((item: any) => item.sessionId === "s-model-a" && item.count === 0).length,
+  )).toBeGreaterThanOrEqual(1);
+
+  await sessionB.click();
+  expect(await page.evaluate((id) => (window as any).__completeMockAsk(id, "succeeded"), workflowId))
+    .toBe(true);
+  await sessionA.click();
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__pendingMockAskAnswerLists()
+      .filter((item: any) => item.sessionId === "s-model-a" && item.count === 1).length,
+  )).toBeGreaterThanOrEqual(1);
+
+  const panel = page.locator(".rightpane");
+  await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
+  const card = panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_ANSWER_ABA" });
+  for (let attempt = 0; attempt < 10 && await card.count() === 0; attempt += 1) {
+    const fresh = await page.evaluate(() => (window as any).__pendingMockAskAnswerLists()
+      .filter((item: any) => item.sessionId === "s-model-a" && item.count === 1)
+      .sort((left: any, right: any) => right.id - left.id));
+    for (const item of fresh) {
+      await page.evaluate((id) => (window as any).__resolveMockAskAnswerList(id), item.id);
+    }
+    await page.waitForTimeout(50);
+  }
+  await expect(card).toBeVisible();
+
+  const stale = await page.evaluate(() => (window as any).__pendingMockAskAnswerLists()
+    .filter((item: any) => item.count === 0));
+  for (const item of stale) {
+    await page.evaluate((id) => (window as any).__resolveMockAskAnswerList(id), item.id);
+  }
+  await page.waitForTimeout(50);
+  await expect(card).toBeVisible();
+});
+
+test("persisted Side Answer recovers after a full UI reload", async ({ page }) => {
+  const path = "/?mockSessionModels=1&mockAskRecovery=1";
+  await enterApp(page, path);
+  const sessionA = page.locator('[data-session-id="s-model-a"]');
+  await sessionA.click();
+  await composer(page).fill("recover this Side Answer after reload");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const card = page.getByTestId("side-answer-card")
+    .filter({ hasText: "recover this Side Answer after reload" });
+  await expect(card).toBeVisible();
+  const attemptId = await card.getAttribute("data-attempt-id");
+  expect(attemptId).toBeTruthy();
+
+  await page.reload();
+  await page.locator(".proj-card-main").first().click();
+  await expect(newSessionButton(page)).toBeVisible();
+  await page.locator('[data-session-id="s-model-a"]').click();
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  const recovered = panel.getByTestId("side-answer-card")
+    .filter({ hasText: "recover this Side Answer after reload" });
+  await expect(recovered).toBeVisible();
+  await expect(recovered).toHaveAttribute("data-attempt-id", attemptId!);
+  await expect(recovered).toHaveAttribute("data-status", "succeeded");
+  await expect(recovered).toContainText("Side answer: recover this Side Answer after reload");
+  const receipt = recovered.getByTestId("context-receipt");
+  await receipt.getByText("Context receipt").click();
+  await expect(receipt).toContainText("question_only");
+  await expect(receipt).toContainText("sha256:mock-");
+  await expect(receipt).toContainText("native");
+  await expect(receipt).toContainText("new · shared_read_only");
+  await expect.poll(() => lastInvokeArgs(page, "list_ask_agent_once_answers"))
+    .toMatchObject({ sessionId: "s-model-a" });
+  expect(await lastInvokeArgs(page, "ask_agent_once")).toBeNull();
 });
 
 test("transcript selections add to the main composer without closing the right pane", async ({ page }) => {
@@ -1757,7 +2356,53 @@ test("transcript selections add to the main composer without closing the right p
   await expect(panel).toBeVisible();
 });
 
-test("selected text can be staged as a removable side-chat quote", async ({ page }) => {
+test("Ask Agent once includes only explicitly selected Artifacts", async ({ page }) => {
+  await enterApp(page, "/?mockAskArtifacts=1");
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("inspect the selected table");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  await expect(panel.getByText("Selected Artifacts: 0")).toBeVisible();
+  await panel.getByText("Selected Artifacts: 0").click();
+  await panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" }).click();
+  await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
+  await panel.getByPlaceholder("Ask this Specialist once…").fill("inspect the selected table");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+    request: {
+      question: "inspect the selected table",
+      artifactIds: ["artifact-evidence"],
+    },
+  });
+});
+
+test("Ask Agent once sends an explicit visible context scope", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("seed the parent conversation");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("ask with bounded context");
+  await page.getByRole("button", { name: "Message options" }).click();
+  await page.getByRole("button", { name: "Ask Agent once" }).click();
+  const panel = page.locator(".rightpane");
+  const scope = panel.getByRole("combobox", { name: "Context scope" });
+  await expect(scope).toHaveValue("question_only");
+  await scope.selectOption("recent_visible_8");
+  await panel.getByPlaceholder("Ask this Specialist once…").fill("ask with bounded context");
+  await panel.getByRole("button", { name: "Ask once" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+    request: { contextScope: "recent_visible_8" },
+  });
+});
+
+test("selected text enters Ask-once only as an explicit reference", async ({ page }) => {
   await enterApp(page);
   await composer(page).fill("STEPSDEMO");
   await page.getByRole("button", { name: "Send" }).click();
@@ -1772,7 +2417,7 @@ test("selected text can be staged as a removable side-chat quote", async ({ page
   await expect(panel.locator(".sidechat-in-pane")).toBeVisible();
   const quote = panel.getByTestId("sidechat-quote");
   await expect(quote).toContainText(selected.slice(0, 30));
-  const input = panel.getByPlaceholder("Follow up…");
+  const input = panel.getByPlaceholder("Ask this Specialist once…");
   await expect(input).toBeFocused();
 
   // Removing the staged quote leaves the side-chat draft untouched.
@@ -1784,13 +2429,19 @@ test("selected text can be staged as a removable side-chat quote", async ({ page
     .getByRole("button", { name: "Quote in side chat" })
     .click();
   await input.fill("Why is this important?");
-  await panel.getByRole("button", { name: "Send" }).click();
+  await panel.getByRole("button", { name: "Ask once" }).click();
 
-  await expect.poll(() => lastInvokeArgs(page, "side_chat")).toMatchObject({
-    question: expect.stringContaining("Why is this important?"),
+  await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
+    request: {
+      question: "Why is this important?",
+      references: [expect.objectContaining({
+        kind: "quote",
+        content: selected,
+      })],
+    },
   });
-  const args = await lastInvokeArgs(page, "side_chat");
-  expect(args.question).toContain(`> ${selected}`);
+  const args = (await lastInvokeArgs(page, "ask_agent_once")).request;
+  expect(args.question).not.toContain(selected);
   expect(args.question).not.toContain("AI source-edit instruction");
   await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
   await expect(input).toHaveValue("");
@@ -4948,14 +5599,14 @@ test("right panel keeps actions and the active tab visible when tabs overflow", 
 
   const panel = page.locator(".rightpane");
   const addPanel = panel.getByRole("button", { name: "Add panel" });
-  for (const name of [/^Notebook/, /^Highlights/, /^Provenance/, /^Side chat$/]) {
+  for (const name of [/^Notebook/, /^Highlights/, /^Provenance/, /^Ask Agent once$/]) {
     await addPanel.click();
     await panel.locator(".rp-tab-add-menu").getByRole("button", { name }).click();
   }
 
   await expect(panel.locator(".rp-tab-scroll")).toBeVisible();
   await expect(addPanel).toBeVisible();
-  await expect(panel.locator(".rp-tab.active")).toHaveText("Side chat");
+  await expect(panel.locator(".rp-tab.active")).toHaveText("Ask Agent once");
   await expect.poll(() => panel.evaluate((node) => {
     const scroller = node.querySelector<HTMLElement>(".rp-tab-scroll")!;
     const active = node.querySelector<HTMLElement>(".rp-tab.active")!;

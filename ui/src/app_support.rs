@@ -299,6 +299,7 @@ impl ComposerQuote {
         self.source.as_deref().filter(|source| {
             !source.starts_with("artifact:")
                 && !source.starts_with("artifact-version:")
+                && !source.starts_with("agent-result:")
                 && remote_file_path(source).is_none()
                 && matches!(
                     file_kind(source),
@@ -3111,12 +3112,6 @@ pub(super) fn message_with_quotes(text: &str, quotes: &[ComposerQuote]) -> Strin
     message_with_quotes_inner(text, quotes, true)
 }
 
-/// Side chat is intentionally read-only. It still needs the source label for
-/// useful context, but must not inherit the main composer's file-edit command.
-pub(super) fn message_with_read_only_quotes(text: &str, quotes: &[ComposerQuote]) -> String {
-    message_with_quotes_inner(text, quotes, false)
-}
-
 /// Chip label for a quoted selection: first line, capped at 40 chars.
 pub(super) fn quote_label(text: &str) -> String {
     let line = text.trim().lines().next().unwrap_or_default();
@@ -4306,9 +4301,9 @@ mod start_user_turn_tests {
         append_assistant_delta, append_reasoning_delta, completed_activity_end,
         composer_text_from_user_message, is_commentary_at, is_image_generation_tool,
         is_tool_activity, message_with_attachments, message_with_composer_context,
-        message_with_quotes, message_with_read_only_quotes, process_item_insert_index,
-        runtime_object_quote, selection_targets_center_file, start_user_turn, trailing_queue_start,
-        ComposerQuote, ComposerReferenceChip,
+        message_with_quotes, process_item_insert_index, runtime_object_quote,
+        selection_targets_center_file, start_user_turn, trailing_queue_start, ComposerQuote,
+        ComposerReferenceChip,
     };
     use crate::dto::ChatItem;
 
@@ -4405,21 +4400,6 @@ mod start_user_turn_tests {
         assert!(!selection_targets_center_file(None, None));
         assert!(!selection_targets_center_file(Some("analysis.R"), None));
         assert!(!selection_targets_center_file(None, Some("analysis.R")));
-    }
-
-    #[test]
-    fn read_only_quotes_keep_source_without_edit_instruction() {
-        let message = message_with_read_only_quotes(
-            "这是什么意思?",
-            &[ComposerQuote::from_selection(
-                "plot(1:3)",
-                Some("analysis.R".into()),
-            )],
-        );
-        assert!(message.starts_with(
-            "Selected excerpt from workspace file `analysis.R`:\n> plot(1:3)\n\n这是什么意思?"
-        ));
-        assert!(!message.contains("AI source-edit instruction"));
     }
 
     #[test]
@@ -4725,6 +4705,18 @@ mod start_user_turn_tests {
             &items[3],
             ChatItem::Assistant { text, .. } if text.is_empty()
         ));
+    }
+
+    #[test]
+    fn adopted_agent_result_is_not_treated_as_a_workspace_edit_target() {
+        let quote = ComposerQuote::from_selection(
+            "Persisted Side Answer",
+            Some("agent-result:attempt-1".into()),
+        );
+
+        assert!(quote.workspace_source().is_none());
+        let message = message_with_quotes("Use this", &[quote]);
+        assert!(!message.contains("AI source-edit instruction"));
     }
 
     #[test]

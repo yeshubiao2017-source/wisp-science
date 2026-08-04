@@ -85,6 +85,25 @@ async fn create_running_nested_test_root(
         .unwrap()
 }
 
+#[test]
+fn root_agent_limits_allow_zero_tool_calls_but_not_other_zero_budgets() {
+    let mut limits = AgentDelegationRootLimits::default();
+    limits.max_tool_calls = 0;
+    assert!(limits.validate().is_ok());
+
+    let mut invalid = limits.clone();
+    invalid.max_tokens = 0;
+    assert!(invalid.validate().is_err());
+
+    let mut invalid = limits.clone();
+    invalid.max_cost_microunits = 0;
+    assert!(invalid.validate().is_err());
+
+    let mut invalid = limits;
+    invalid.wall_time_secs = 0;
+    assert!(invalid.validate().is_err());
+}
+
 #[tokio::test]
 async fn roundtrip() {
     let tmp = std::env::temp_dir().join(format!("wisp_store_test_{}.sqlite", uuid::Uuid::new_v4()));
@@ -529,12 +548,15 @@ async fn ask_agent_once_receipt_and_result_round_trip_in_existing_attempt_table(
     let mut workflow =
         AgentWorkflow::new("ask-once-roundtrip", "p", "workspace", "Ask Reader once").unwrap();
     workflow.frame_id = Some("conversation".into());
+    let mut root_limits = AgentDelegationRootLimits::default();
+    root_limits.max_tool_calls = 0;
+    workflow.root_limits_json = serde_json::to_string(&root_limits).unwrap();
     workflow.plan_json = serde_json::json!({
         "schema_version": 2,
         "ask_agent_once": {"version": 1}
     })
     .to_string();
-    let step = AgentWorkflowStep::new(
+    let mut step = AgentWorkflowStep::new(
         "ask-once-roundtrip:answer",
         "ask-once-roundtrip",
         0,
@@ -544,6 +566,12 @@ async fn ask_agent_once_receipt_and_result_round_trip_in_existing_attempt_table(
         "bounded one-shot prompt",
     )
     .unwrap();
+    step.budget_json = serde_json::json!({
+        "max_tokens": null,
+        "max_tool_calls": 0,
+        "max_cost_microunits": null,
+    })
+    .to_string();
     store
         .create_agent_workflow_plan(&workflow, &[step])
         .await

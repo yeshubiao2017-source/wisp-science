@@ -41,12 +41,8 @@ impl AgentDelegationRootLimits {
         if self.max_parallel == 0 || self.max_parallel > 2 {
             anyhow::bail!("root Agent max_parallel must be between 1 and 2");
         }
-        if self.max_tokens == 0
-            || self.max_tool_calls == 0
-            || self.max_cost_microunits == 0
-            || self.wall_time_secs == 0
-        {
-            anyhow::bail!("root Agent budgets must be positive");
+        if self.max_tokens == 0 || self.max_cost_microunits == 0 || self.wall_time_secs == 0 {
+            anyhow::bail!("root Agent token, cost, and wall-time budgets must be positive");
         }
         Ok(())
     }

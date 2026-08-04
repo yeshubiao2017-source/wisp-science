@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, io::Read, path::Path, sync::OnceLock};
 use tauri::State;
 use wisp_core::{
-    build_context_packet_for_scope, AgentBudget, AgentEvidence, AgentExecutorRef, AgentOrigin,
+    build_context_packet_for_scope, AgentEvidence, AgentExecutorRef, AgentOrigin,
     AgentSessionPolicy, AgentSpec, AgentWorkspacePolicy, ContextPacket, ContextPacketReference,
     ContextPacketScope, ContextPacketStatus, ContextReceipt, DelegatedTaskProposal, DelegationMode,
     DelegationPlan, PermissionSet, SpecialistSnapshot, DEFAULT_CONTEXT_PACKET_MAX_CHARS,
@@ -241,11 +241,7 @@ pub(crate) async fn ask_agent_once(
         isolated: false,
         model_id: request.model_id.filter(|value| !value.trim().is_empty()),
         executor: Some(executor),
-        budget: Some(AgentBudget {
-            max_tokens: Some(8_000),
-            max_tool_calls: Some(0),
-            max_cost_microunits: Some(500_000),
-        }),
+        budget: Some(delegation_runtime::ask_agent_once_budget()),
         input: serde_json::to_value(&stored_input).map_err(|error| error.to_string())?,
     };
     let mut plan = policy

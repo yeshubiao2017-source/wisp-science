@@ -3,7 +3,7 @@
 ## 元数据
 
 - 日期：2026-07-31
-- 状态：`AUTOMATED_VERIFICATION_COMPLETE / PENDING_USER_ACCEPTANCE`
+- 状态：`REAL_ACP_ACCEPTED / NATIVE_PROFILE_UNAVAILABLE`
 - `implementation_authorized: true`
 - 基线分支：`codex/personal-acp-roundtable`
 - 基线提交：`b537cc2a3a03c599aad93c941bee2eab8e1835d2`
@@ -152,15 +152,17 @@ recursive delegation、workspace
 - 独立 UI Rust 单元测试 157/157 通过；`wasm32-unknown-unknown` 编译检查通过。
 - Playwright mocked Tauri 全套 251 passed、1 个既有 real-Motif 项 skipped、0 failed，
   共 252 项；skip 数未增加，Roundtable 回归通过。
-- 未运行真实 Native provider 或真实 ACP provider E2E；自动测试没有使用 API key、
-  真实 SSH/GPU/网络服务。
+- 2026-08-04 已完成真实 Codex ACP 与 Kimi ACP E2E；Native 自动覆盖通过，但当前安装
+  没有可用 Native executor profile，真实 Native E2E 仍未运行。
 - 2026-08-02 用户已明确把 `crates/wisp-core/src/delegation.rs` 补入任务白名单；
-  本地提交门解除。真实 Native/ACP 独立验收完成前仍不得称为 merge-ready。
+  本地提交门解除。ACP 路径可进入提交审查；真实 Native 验收完成前，不得称所有
+  Executor 均 merge-ready。
 
 ## 独立验收清单
 
-总体状态：`PENDING_USER_ACCEPTANCE`。请从本分支本地构建的 App 验收；不要在个人版内
-安装官方 updater 更新。只使用 dummy secret，不输入真实 credential。
+总体状态：`REAL_ACP_ACCEPTED / NATIVE_PROFILE_UNAVAILABLE`。以下清单保留为可重跑的
+独立验收规范；不要在个人版内安装官方 updater 更新。只使用 dummy secret，不输入真实
+credential。
 
 1. **Native / scope**：同一父会话分别运行 `question_only`、`recent_visible_8`、
    `full_visible`，展开 receipt 核对 scope 与实际 sequence；长 full 应 blocked，
@@ -180,4 +182,60 @@ recursive delegation、workspace
 
 验收记录需保存：日期、App commit、Native/ACP profile、requested/resolved model 与
 reasoning、scope、workflow/attempt ID、每项 PASS/FAIL、失败截图或日志。全部 PASS 后再把
-状态改为 `USER_ACCEPTED`；本计划当前不得代替真实 provider 验收。
+状态改为 `USER_ACCEPTED`；当前已经具备真实 ACP 证据，但在配置可用 Native profile 前，
+不得声称所有 Executor 均完成真实验收。
+
+## 2026-08-04 独立验收记录
+
+### 验收构建与必要修复
+
+- 分支：`codex/ask-agent-once-v0`；验收运行起点 HEAD 为 `f796965`。下述验收修复与本
+  记录归入同一个后续本地提交，因此正式复核不能只停在该起点 commit。
+- `max_tool_calls = 0` 现被 Store 视为合法的严格无工具预算；token、cost 与 wall time 的
+  零值仍然拒绝。
+- Ask Agent once 不再使用 Wisp 的 8,000-token/500,000-microunit 执行门槛；仍固定
+  `tools=0`、`write=false`、`execute=false`、`network=false`、
+  `allow_delegation=false` 和 90 秒 timeout。该策略只作用于 Ask Agent once，不改变
+  Delegation、Roundtable 或普通 reasoning 的预算。
+- ACP 文本解析改为优先读取标准 v1 `content.text`，并兼容旧嵌套/顶层 `text`。修复前
+  真实 Codex/Kimi 已经返回内容，但 Wisp 会把它误解析为空 Side Answer。
+
+### 真实 ACP 结果
+
+- **Kimi ACP：PASS**。workflow `ask-once-1785816297565-916105932`，attempt
+  `7d1d08f6-c484-494d-8495-5988e6d98e59`，fresh session
+  `session_28aa8422-0c00-4504-bf5a-7bbb64c3727b`；终态 `succeeded`，tool calls 为 0。
+- **Codex ACP：PASS**。workflow `ask-once-1785816639598-447159036`，attempt
+  `bd5584e2-f21d-462d-8430-90da7d3e9beb`，fresh session
+  `019fcaf7-942d-7a13-aa3c-00706cf61f69`；resolved model 为 `GPT-5.6-Sol`、reasoning
+  为 `Xhigh`，终态 `succeeded`，tool calls 为 0。该请求实际输入约 25,430 tokens，证明
+  旧 8,000-token Wisp gate 会错误阻断可正常处理的 ACP 请求。
+- **Fresh session：PASS**。成功、取消与历史失败尝试的 ACP session/child frame 均不同，
+  未复用持久子会话。
+- **Immediate Stop：PASS**。workflow `ask-once-1785816568790-829525072` 最终为
+  `cancelled`；重载后未变成 succeeded。
+- **ContextReceipt：PASS**。`question_only` receipt 显示纳入序列为空、引用/Artifact/
+  AgentResult 均为 0、hidden/raw 为 0、redacted 为 0，并保存 executor、resolved model、
+  reasoning、只读 policy 与 content hash。
+- **默认隔离与显式采纳：PASS**。Side Answer 只出现在右侧面板；“加入讨论”仅加入
+  composer attachment，没有自动发送父消息。“保存为 Artifact”和“记录为 Decision”
+  各重复点击两次仍各只有一条记录，稳定 ID 分别为
+  `ask-agent-once-artifact-5de4468ddc0170bc55e90ccc306c8b77ceba2703437aed47c711ed61a25dffdb`
+  与
+  `ask-agent-once-decision-5de4468ddc0170bc55e90ccc306c8b77ceba2703437aed47c711ed61a25dffdb`。
+- **恢复与 A/B 隔离：PASS**。完整退出并重开 App 后，成功卡片、receipt、resolution、
+  Artifact 与 Decision 均恢复；切换到另一父会话时不显示本会话卡片，切回后恢复。
+- **Native：环境前置条件未满足**。选择 `Native · Default` 时在创建 workflow 前返回
+  `unknown or unavailable executor profile: native`；未产生 Native attempt。此项不是已
+  观察到的 Ask runtime 失败，但阻止当前版本声称真实 Native provider 已通过。
+
+### 验证证据
+
+- `cargo test -p wisp-store`：79/79；`cargo test -p wisp-tauri ask_agent_once`：11/11；
+  新增标准 ACP v1 文本解析测试通过。
+- `cargo test --workspace`、`cargo fmt --all -- --check`、`git diff --check` 与 UI
+  `wasm32-unknown-unknown` check 全部通过。
+- 完整 Playwright：251 passed、1 个既有测试 skipped、0 failed。首次运行仅因 PATH 中
+  缺少 `trunk` 未启动测试；使用 Pixi 提供 `trunk` 后全套通过。
+- 未执行 fetch、merge、rebase、push、PR、删除、依赖更新或 updater 操作；未读取或写入
+  credential。验收用 Artifact/Decision 与历史失败卡片按持久化语义保留，未清理。

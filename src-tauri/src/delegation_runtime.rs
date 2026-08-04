@@ -1051,6 +1051,41 @@ pub(crate) struct ProjectDelegationPolicy {
     pub(crate) resources: crate::delegation_resources::ScientificResourceCatalog,
 }
 
+pub(crate) fn ask_agent_once_budget() -> AgentBudget {
+    AgentBudget {
+        max_tokens: None,
+        max_tool_calls: Some(0),
+        max_cost_microunits: None,
+    }
+}
+
+fn specialize_ask_agent_once_policy(
+    registry: &CapabilityRegistry,
+    host: &DelegationHostPolicy,
+) -> Result<(CapabilityRegistry, DelegationHostPolicy), String> {
+    let mut definitions = registry.definitions();
+    let reasoning = definitions
+        .iter_mut()
+        .find(|definition| definition.id == "reasoning")
+        .ok_or_else(|| "Ask Agent once requires the reasoning capability.".to_string())?;
+    let budget = ask_agent_once_budget();
+    reasoning.revision = reasoning.revision.saturating_add(1);
+    reasoning.default_budget = budget.clone();
+    reasoning.budget_ceiling = budget.clone();
+
+    let registry = CapabilityRegistry::new(
+        format!("{}:ask-agent-once-v0", registry.revision()),
+        definitions,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut host = host.clone();
+    host.revision.push_str(":ask-agent-once-v0");
+    host.default_timeout_secs = Some(90);
+    host.timeout_ceiling_secs = Some(90);
+    host.budget_ceiling = budget;
+    Ok((registry, host))
+}
+
 pub(crate) async fn dynamic_delegation_policy_for_project(
     store: &Store,
     project: &ActiveProject,
@@ -1089,14 +1124,8 @@ pub(crate) async fn ask_agent_once_policy_for_project(
 ) -> Result<ProjectDelegationPolicy, String> {
     let mut policy =
         dynamic_delegation_policy_for_project(store, project, frame_id, app_data).await?;
-    policy.host.revision.push_str(":ask-agent-once-v0");
-    policy.host.default_timeout_secs = Some(90);
-    policy.host.timeout_ceiling_secs = Some(90);
-    policy.host.budget_ceiling = policy.host.budget_ceiling.restrict(&AgentBudget {
-        max_tokens: Some(8_000),
-        max_tool_calls: Some(0),
-        max_cost_microunits: Some(500_000),
-    });
+    (policy.registry, policy.host) =
+        specialize_ask_agent_once_policy(&policy.registry, &policy.host)?;
     Ok(policy)
 }
 
@@ -4343,8 +4372,10 @@ fn acp_text(payload: &Value) -> Option<&str> {
     payload
         .get("content")
         .and_then(|content| content.get("text"))
-        .and_then(|content| content.get("text"))
-        .and_then(Value::as_str)
+        .and_then(|text| {
+            text.as_str()
+                .or_else(|| text.get("text").and_then(Value::as_str))
+        })
         .or_else(|| payload.get("text").and_then(Value::as_str))
 }
 
@@ -4374,6 +4405,20 @@ mod tests {
     fn bounded_values_snap_to_utf8_boundaries() {
         assert_eq!(bounded_text("a中b", 2), "a…");
         assert_eq!(bounded_json(&json!({"text": "中"}), 11), "{\"text\":\"…");
+    }
+
+    #[test]
+    fn acp_text_reads_standard_v1_agent_message_payloads() {
+        assert_eq!(
+            acp_text(&json!({"content": {"text": "answer"}})),
+            Some("answer")
+        );
+        assert_eq!(
+            acp_text(&json!({"content": {"text": {"text": "nested legacy"}}})),
+            Some("nested legacy")
+        );
+        assert_eq!(acp_text(&json!({"text": "legacy"})), Some("legacy"));
+        assert_eq!(acp_text(&json!({"content": {"image": "ignored"}})), None);
     }
 
     async fn dynamic_fixture() -> (Store, std::path::PathBuf) {
@@ -6825,11 +6870,7 @@ mod tests {
                     isolated: false,
                     model_id: Some("local".into()),
                     executor: Some(AgentExecutorRef::Native),
-                    budget: Some(AgentBudget {
-                        max_tokens: Some(8_000),
-                        max_tool_calls: Some(0),
-                        max_cost_microunits: Some(500_000),
-                    }),
+                    budget: Some(ask_agent_once_budget()),
                     input: json!({
                         "ask_agent_once": {"version": 1},
                         "context_packet": {
@@ -6849,13 +6890,18 @@ mod tests {
             .into_plan()
     }
 
+    fn ask_once_test_policy() -> (CapabilityRegistry, DelegationHostPolicy) {
+        let (registry, host) = test_dynamic_policy();
+        specialize_ask_agent_once_policy(&registry, &host).unwrap()
+    }
+
     #[tokio::test]
     async fn ask_agent_once_uses_fresh_attempts_and_exact_read_only_specs() {
         let (store, root) = dynamic_fixture().await;
         save_session_delegation_enabled(&store, "p", "f", false)
             .await
             .unwrap();
-        let policy = test_dynamic_policy();
+        let policy = ask_once_test_policy();
         let delegator = Arc::new(FreshAskOnceDelegator {
             calls: AtomicUsize::new(0),
             closed: AtomicUsize::new(0),
@@ -6933,7 +6979,9 @@ mod tests {
             );
             assert!(!spec.allow_delegation);
             assert_eq!(spec.permissions, PermissionSet::default());
+            assert_eq!(spec.budget.max_tokens, None);
             assert_eq!(spec.budget.max_tool_calls, Some(0));
+            assert_eq!(spec.budget.max_cost_microunits, None);
         }
 
         drop(specs);
@@ -6967,7 +7015,7 @@ mod tests {
     #[tokio::test]
     async fn ask_agent_once_immediate_cancel_from_approved_is_idempotent() {
         let (store, root) = dynamic_fixture().await;
-        let policy = test_dynamic_policy();
+        let policy = ask_once_test_policy();
         persist_approved_ask_once(&store, &root, "ask-once-immediate-cancel", &policy).await;
 
         assert!(crate::ask_agent_once::cancel_persisted_ask_agent_once(
@@ -7005,7 +7053,7 @@ mod tests {
     #[tokio::test]
     async fn ask_agent_once_preclaimed_running_without_attempt_fails_on_restart_recovery() {
         let (store, root) = dynamic_fixture().await;
-        let policy = test_dynamic_policy();
+        let policy = ask_once_test_policy();
         persist_approved_ask_once(&store, &root, "ask-once-prestart-restart", &policy).await;
         assert!(store
             .transition_agent_workflow_status(
@@ -7042,7 +7090,7 @@ mod tests {
     #[tokio::test]
     async fn ask_agent_once_cancel_without_attempt_prevents_a_late_start() {
         let (store, root) = dynamic_fixture().await;
-        let policy = test_dynamic_policy();
+        let policy = ask_once_test_policy();
         persist_approved_ask_once(&store, &root, "ask-once-cancel-race", &policy).await;
         assert!(store
             .transition_agent_workflow_status(
@@ -7097,7 +7145,7 @@ mod tests {
     async fn ask_agent_once_failure_timeout_and_cancel_persist_and_close_runtime() {
         let (store, root) = dynamic_fixture().await;
 
-        let failure_policy = test_dynamic_policy();
+        let failure_policy = ask_once_test_policy();
         persist_approved_ask_once(&store, &root, "ask-once-failure", &failure_policy).await;
         let failed = Arc::new(TerminalAskOnceDelegator::new(TerminalAskMode::Failed));
         let failure_result = execute_agent_workflow_with_delegator_authorization(
@@ -7121,7 +7169,7 @@ mod tests {
         assert_eq!(failure_attempt.status, AgentWorkflowAttemptStatus::Failed);
         assert!(failed.closed.load(Ordering::SeqCst));
 
-        let mut timeout_policy = test_dynamic_policy();
+        let mut timeout_policy = ask_once_test_policy();
         timeout_policy.1.default_timeout_secs = Some(1);
         persist_approved_ask_once(&store, &root, "ask-once-timeout", &timeout_policy).await;
         let timed_out = Arc::new(TerminalAskOnceDelegator::new(
@@ -7153,7 +7201,7 @@ mod tests {
         assert!(timed_out.cancelled.load(Ordering::SeqCst));
         assert!(timed_out.closed.load(Ordering::SeqCst));
 
-        let cancel_policy = test_dynamic_policy();
+        let cancel_policy = ask_once_test_policy();
         persist_approved_ask_once(&store, &root, "ask-once-cancel", &cancel_policy).await;
         let cancelled = Arc::new(TerminalAskOnceDelegator::new(
             TerminalAskMode::WaitForCancellation,

@@ -651,6 +651,16 @@ test("prepared ACP selection can return to HTTP without losing the draft or atta
   await expect(composer(page)).toHaveValue("preserved first prompt");
   await expect(page.locator(".composer-attachment.ready")).toHaveText("prepared-context.csv");
   await expect.poll(() => lastInvokeArgs(page, "send_message")).toBeNull();
+
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
+    sessionId: preparedFrameId,
+  });
+  const resumedHttpSend = await lastInvokeArgs(page, "send_message");
+  expect(resumedHttpSend.acpAgentId).toBeUndefined();
+  expect(resumedHttpSend.message).toContain("preserved first prompt");
+  await expect(composer(page)).toHaveValue("");
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
 });
 
 test("switching an ACP conversation to HTTP starts a new frame and preserves the draft", async ({ page }) => {
@@ -689,6 +699,16 @@ test("switching an ACP conversation to HTTP starts a new frame and preserves the
   await expect(page.locator(".copy-toast")).toContainText(
     "Started a new session to keep the ACP and HTTP conversations separate",
   );
+
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
+    sessionId: switched.sessionId,
+  });
+  const switchedHttpSend = await lastInvokeArgs(page, "send_message");
+  expect(switchedHttpSend.acpAgentId).toBeUndefined();
+  expect(switchedHttpSend.message).toContain("preserved follow-up draft");
+  await expect(composer(page)).toHaveValue("");
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
 });
 
 test("ACP turn maps config, overlapping tools, plan, usage, and exact permission response", async ({ page }) => {

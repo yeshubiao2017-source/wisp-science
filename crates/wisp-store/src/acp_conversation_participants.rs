@@ -319,9 +319,7 @@ async fn insert_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ACP_CONVERSATION_PARTICIPANTS_MIGRATION, RUN_ARTIFACT_LINEAGE_MIGRATION,
-    };
+    use crate::{ACP_CONVERSATION_PARTICIPANTS_MIGRATION, RUN_ARTIFACT_LINEAGE_MIGRATION};
 
     async fn store_with_parent() -> (Store, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -547,7 +545,14 @@ mod tests {
             .await
             .unwrap()
             .is_some());
-        assert_eq!(upgraded.acp_conversation_turns("parent").await.unwrap().len(), 1);
+        assert_eq!(
+            upgraded
+                .acp_conversation_turns("parent")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(upgraded.load_messages("parent").await.unwrap().len(), 2);
         let migrations = upgraded.schema_migrations().await.unwrap();
         assert!(migrations.contains(&ACP_CONVERSATION_PARTICIPANTS_MIGRATION.to_string()));
@@ -555,7 +560,14 @@ mod tests {
         upgraded.pool.close().await;
 
         let reopened = Store::open(&path).await.unwrap();
-        assert_eq!(reopened.acp_conversation_turns("parent").await.unwrap().len(), 1);
+        assert_eq!(
+            reopened
+                .acp_conversation_turns("parent")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
         reopened.delete_session("parent", "p").await.unwrap();
         assert!(reopened
             .get_acp_conversation_participant("parent", "profile-codex")

@@ -11,6 +11,115 @@ use crate::i18n::Locale;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub(crate) struct ContextUsage {
+    #[serde(default)]
+    pub(crate) system_prompt: usize,
+    #[serde(default)]
+    pub(crate) tool_definitions: usize,
+    #[serde(default)]
+    pub(crate) rules: usize,
+    #[serde(default)]
+    pub(crate) skills: usize,
+    #[serde(default)]
+    pub(crate) mcp_dynamic_tools: usize,
+    #[serde(default)]
+    pub(crate) subagent_definitions: usize,
+    #[serde(default)]
+    pub(crate) conversation: usize,
+}
+
+impl ContextUsage {
+    pub(crate) fn total(self) -> usize {
+        self.system_prompt
+            .saturating_add(self.tool_definitions)
+            .saturating_add(self.rules)
+            .saturating_add(self.skills)
+            .saturating_add(self.mcp_dynamic_tools)
+            .saturating_add(self.subagent_definitions)
+            .saturating_add(self.conversation)
+    }
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub(crate) struct ContextUsageSnapshot {
+    pub(crate) used: usize,
+    pub(crate) max: usize,
+    pub(crate) breakdown: Option<ContextUsage>,
+    pub(crate) estimated: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContextToolDetail {
+    pub(crate) name: String,
+    pub(crate) description: String,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContextUsageDetails {
+    #[serde(default)]
+    pub(crate) system_prompt: String,
+    #[serde(default)]
+    pub(crate) tool_definitions: Vec<ContextToolDetail>,
+    #[serde(default)]
+    pub(crate) rules: String,
+    #[serde(default)]
+    pub(crate) skills: String,
+    #[serde(default)]
+    pub(crate) mcp_dynamic_tools: Vec<ContextToolDetail>,
+    #[serde(default)]
+    pub(crate) subagent_definitions: Vec<ContextToolDetail>,
+}
+
+/// Progress emitted by the native project archive importer/exporter. Mirrors
+/// `ProjectTransferProgress` in `src-tauri/src/project_transfer.rs`.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectTransferProgress {
+    pub(crate) direction: String,
+    pub(crate) stage: String,
+    pub(crate) completed_files: u64,
+    pub(crate) total_files: Option<u64>,
+    pub(crate) completed_bytes: u64,
+    pub(crate) total_bytes: Option<u64>,
+    #[serde(default)]
+    pub(crate) current_path: Option<String>,
+}
+
+impl ProjectTransferProgress {
+    pub(crate) fn selecting(direction: &str) -> Self {
+        Self {
+            direction: direction.into(),
+            stage: if direction == "export" {
+                "selecting_export_destination".into()
+            } else {
+                "selecting_archive".into()
+            },
+            completed_files: 0,
+            total_files: None,
+            completed_bytes: 0,
+            total_bytes: None,
+            current_path: None,
+        }
+    }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        self.stage == "complete"
+    }
+
+    pub(crate) fn complete(direction: &str, current_path: Option<String>) -> Self {
+        Self {
+            direction: direction.into(),
+            stage: "complete".into(),
+            completed_files: 0,
+            total_files: None,
+            completed_bytes: 0,
+            total_bytes: None,
+            current_path,
+        }
+    }
+}
+
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CustomCredentialStatus {
@@ -91,11 +200,17 @@ pub(crate) enum AgentEvent {
         cached: u64,
         ctx_tokens: usize,
         max_context: usize,
+        #[serde(default)]
+        context_usage: ContextUsage,
     },
     Compaction {
         frame_id: String,
         before: usize,
         after: usize,
+        strategy: String,
+    },
+    CompactionStarted {
+        frame_id: String,
         strategy: String,
     },
     ContextWarning {
@@ -199,7 +314,10 @@ pub(crate) enum ChatItem {
     /// waits, editable/cancellable, until the backend drains it into a fresh
     /// turn (or a cut-in folds it into the running one) and emits the matching
     /// User event. `id` is the frontend-assigned key the queue commands target.
-    QueuedUser { id: u64, text: String },
+    QueuedUser {
+        id: u64,
+        text: String,
+    },
     Assistant {
         text: String,
         model: Option<String>,
@@ -242,6 +360,17 @@ pub(crate) enum ChatItem {
         output: u64,
         reasoning: u64,
         cached: u64,
+        ctx_tokens: usize,
+        max_context: usize,
+        context_usage: ContextUsage,
+    },
+    /// Persistent timeline marker emitted whenever the model context is
+    /// rewritten. `strategy == "auto"` distinguishes the default 80%
+    /// threshold path from an explicit `/compact`.
+    Compaction {
+        before: usize,
+        after: usize,
+        strategy: String,
     },
     /// A visible handoff between the main agent and the independent reviewer.
     ReviewTransition {
@@ -284,6 +413,25 @@ pub(crate) enum ReviewTransitionPhase {
     Passed,
 }
 
+/// Hashes a string in O(1): short strings hash whole, long ones hash their
+/// length plus a head/tail sample. Full-text hashing made every streaming
+/// flush re-hash megabytes of transcript in long sessions, saturating the
+/// WebView main thread. Streaming appends always change the tail sample, so
+/// row keys still track content; a same-length edit confined to the middle of
+/// a long message could miss a rebuild, which we accept for the O(1) cost.
+fn hash_text_sampled<H: std::hash::Hasher>(h: &mut H, s: &str) {
+    use std::hash::Hash;
+    const SAMPLE: usize = 128;
+    let bytes = s.as_bytes();
+    bytes.len().hash(h);
+    if bytes.len() <= 2 * SAMPLE {
+        bytes.hash(h);
+    } else {
+        bytes[..SAMPLE].hash(h);
+        bytes[bytes.len() - SAMPLE..].hash(h);
+    }
+}
+
 impl ChatItem {
     /// Content hash used as the keyed-list key in the chat thread: a row is
     /// rebuilt only when this changes, so streaming updates to one message
@@ -292,14 +440,26 @@ impl ChatItem {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         match self {
-            Self::User(s) => (0u8, s).hash(&mut h),
-            Self::QueuedUser { id, text } => (1u8, id, text).hash(&mut h),
+            Self::User(s) => {
+                0u8.hash(&mut h);
+                hash_text_sampled(&mut h, s);
+            }
+            Self::QueuedUser { id, text } => {
+                (1u8, id).hash(&mut h);
+                hash_text_sampled(&mut h, text);
+            }
             Self::Assistant {
                 text,
                 model,
                 resources,
-            } => (2u8, text, model, resources).hash(&mut h),
-            Self::Reasoning(s) => (3u8, s).hash(&mut h),
+            } => {
+                (2u8, model, resources).hash(&mut h);
+                hash_text_sampled(&mut h, text);
+            }
+            Self::Reasoning(s) => {
+                3u8.hash(&mut h);
+                hash_text_sampled(&mut h, s);
+            }
             Self::Tool {
                 name,
                 ok,
@@ -307,12 +467,20 @@ impl ChatItem {
                 output,
                 duration_ms,
                 ..
-            } => (4u8, name, ok, input, output, duration_ms).hash(&mut h),
+            } => {
+                (4u8, name, ok, duration_ms).hash(&mut h);
+                hash_text_sampled(&mut h, input);
+                hash_text_sampled(&mut h, output);
+            }
             Self::ApprovalPending {
                 tool,
                 preview,
                 message,
-            } => (6u8, tool, preview, message).hash(&mut h),
+            } => {
+                (6u8, tool).hash(&mut h);
+                hash_text_sampled(&mut h, preview);
+                hash_text_sampled(&mut h, message);
+            }
             Self::AcpPermission {
                 request_id,
                 tool,
@@ -325,19 +493,113 @@ impl ChatItem {
                 status,
                 content,
                 locations,
-            } => (10u8, call_id, title, kind, status, content, locations).hash(&mut h),
+            } => {
+                (10u8, call_id, title, kind, status).hash(&mut h);
+                hash_text_sampled(&mut h, content);
+                hash_text_sampled(&mut h, locations);
+            }
             Self::Usage {
                 input,
                 output,
                 reasoning,
                 cached,
-            } => (8u8, input, output, reasoning, cached).hash(&mut h),
+                ctx_tokens,
+                max_context,
+                context_usage,
+            } => (
+                8u8,
+                input,
+                output,
+                reasoning,
+                cached,
+                ctx_tokens,
+                max_context,
+                context_usage,
+            )
+                .hash(&mut h),
+            Self::Compaction {
+                before,
+                after,
+                strategy,
+            } => (13u8, before, after, strategy).hash(&mut h),
             Self::ReviewTransition { phase, model } => (11u8, phase, model).hash(&mut h),
             Self::Review(report) => (5u8, report).hash(&mut h),
             Self::Plan(plan) => (7u8, plan).hash(&mut h),
             Self::Question(question) => (12u8, question).hash(&mut h),
         }
         h.finish()
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    fn assistant(text: String) -> ChatItem {
+        ChatItem::Assistant {
+            text,
+            model: None,
+            resources: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn same_content_same_fingerprint() {
+        let text = "a".repeat(1000);
+        assert_eq!(
+            assistant(text.clone()).fingerprint(),
+            assistant(text).fingerprint()
+        );
+    }
+
+    #[test]
+    fn streaming_append_changes_fingerprint() {
+        let base = "partial answer ".repeat(100);
+        let mut appended = base.clone();
+        appended.push_str("next delta");
+        assert_ne!(
+            assistant(base).fingerprint(),
+            assistant(appended).fingerprint()
+        );
+    }
+
+    #[test]
+    fn short_text_edit_changes_fingerprint() {
+        assert_ne!(
+            ChatItem::User("run the analysis".into()).fingerprint(),
+            ChatItem::User("run the other analysis".into()).fingerprint()
+        );
+    }
+
+    #[test]
+    fn long_text_head_or_tail_edit_changes_fingerprint() {
+        let middle = "x".repeat(1000);
+        let head_edit = format!("EDIT{middle}");
+        let tail_edit = format!("{middle}EDIT");
+        assert_ne!(
+            ChatItem::Reasoning(middle.clone()).fingerprint(),
+            ChatItem::Reasoning(head_edit).fingerprint()
+        );
+        assert_ne!(
+            ChatItem::Reasoning(middle.clone()).fingerprint(),
+            ChatItem::Reasoning(tail_edit).fingerprint()
+        );
+    }
+
+    /// Accepted tradeoff of sampled hashing: a same-length edit confined to
+    /// the middle of a long message keeps the old fingerprint, so a keyed row
+    /// would not rebuild. Streaming appends and typical edits always touch the
+    /// length, head, or tail, so this does not occur in practice.
+    #[test]
+    fn middle_only_same_length_edit_is_not_detected() {
+        let mut a = "y".repeat(1000);
+        let mut b = a.clone();
+        a.replace_range(500..503, "foo");
+        b.replace_range(500..503, "bar");
+        assert_eq!(
+            ChatItem::User(a).fingerprint(),
+            ChatItem::User(b).fingerprint()
+        );
     }
 }
 
@@ -574,9 +836,7 @@ pub(crate) fn parse_question_card(payload: &serde_json::Value) -> QuestionCard {
             .get("allow_freeform")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(true),
-        source: str_at("source")
-            .map(PlanSource::from)
-            .unwrap_or_default(),
+        source: str_at("source").map(PlanSource::from).unwrap_or_default(),
         request_id: str_at("request_id").filter(|id| !id.is_empty()),
         state: match str_at("status").as_deref() {
             Some("answered") => QuestionState::Answered,
@@ -885,6 +1145,9 @@ pub(crate) enum ComposerReferenceArg {
     Skill {
         name: String,
     },
+    Workflow {
+        id: String,
+    },
     Context {
         id: String,
     },
@@ -929,17 +1192,38 @@ pub(crate) struct StorageEntry {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ProjectStorageUsage {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) path: String,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct StorageUsage {
     pub(crate) data_dir: String,
     #[serde(default)]
-    pub(crate) workspace_dirs: Vec<String>,
+    pub(crate) projects: Vec<ProjectStorageUsage>,
     #[serde(default)]
     pub(crate) entries: Vec<StorageEntry>,
     pub(crate) total_bytes: u64,
 }
 
-/// Mirrors `SessionTokenUsage` in crates/wisp-store/src/sessions.rs — align
-/// field by field on both sides.
+/// Mirrors the token-usage payloads in crates/wisp-store/src/sessions.rs and
+/// src-tauri/src/settings_commands.rs — align field by field on both sides.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ProjectTokenUsage {
+    pub(crate) project_id: String,
+    pub(crate) name: String,
+    pub(crate) workspace_dir: String,
+    pub(crate) updated_at: i64,
+    pub(crate) session_count: i64,
+    pub(crate) input: i64,
+    pub(crate) output: i64,
+    pub(crate) reasoning: i64,
+    pub(crate) cached: i64,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub(crate) struct SessionTokenUsage {
     pub(crate) id: String,
@@ -949,6 +1233,37 @@ pub(crate) struct SessionTokenUsage {
     pub(crate) output: i64,
     pub(crate) reasoning: i64,
     pub(crate) cached: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct SessionTokenUsagePage {
+    #[serde(default)]
+    pub(crate) items: Vec<SessionTokenUsage>,
+    pub(crate) total: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct TokenUsageDay {
+    pub(crate) date: String,
+    pub(crate) tokens: i64,
+    #[serde(default)]
+    pub(crate) future: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct ModelTokenUsage {
+    pub(crate) model: String,
+    pub(crate) tokens: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct TokenUsageOverview {
+    #[serde(default)]
+    pub(crate) workspaces: Vec<ProjectTokenUsage>,
+    #[serde(default)]
+    pub(crate) days: Vec<TokenUsageDay>,
+    #[serde(default)]
+    pub(crate) models: Vec<ModelTokenUsage>,
 }
 
 /// Mirrors `SshTrustEdge` in src-tauri/src/run_context/transfer.rs — align
@@ -1013,6 +1328,12 @@ pub(crate) struct Settings {
     pub(crate) workspace_dir: String,
     #[serde(default = "default_max_iter")]
     pub(crate) max_iter: i64,
+    #[serde(default = "default_auto_compact")]
+    pub(crate) auto_compact: bool,
+    #[serde(default = "default_follow_up_questions")]
+    pub(crate) follow_up_questions: bool,
+    #[serde(default = "default_resume_last_session")]
+    pub(crate) resume_last_session: bool,
     #[serde(default)]
     pub(crate) max_tokens: u64,
     #[serde(default)]
@@ -1044,6 +1365,18 @@ fn default_sync_backend() -> String {
 }
 
 fn default_notifications_enabled() -> bool {
+    true
+}
+
+fn default_auto_compact() -> bool {
+    true
+}
+
+fn default_follow_up_questions() -> bool {
+    true
+}
+
+fn default_resume_last_session() -> bool {
     true
 }
 
@@ -1158,6 +1491,9 @@ impl Default for Settings {
             locale: Locale::En.code().into(),
             workspace_dir: String::new(),
             max_iter: default_max_iter(),
+            auto_compact: true,
+            follow_up_questions: true,
+            resume_last_session: true,
             max_tokens: 8192,
             reasoning_effort: String::new(),
             proxy_url: String::new(),
@@ -1209,13 +1545,14 @@ pub(crate) struct DemoInfo {
     pub(crate) title: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Deserialize, Clone)]
 pub(crate) struct Demo {
-    pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) request: String,
     pub(crate) response: String,
     pub(crate) thinking: Option<String>,
+    #[serde(default)]
+    pub(crate) items: Vec<LoadedItem>,
 }
 
 #[derive(Serialize)]
@@ -1552,6 +1889,31 @@ impl LoadedItem {
                     output: n("output"),
                     reasoning: n("reasoning"),
                     cached: n("cached"),
+                    ctx_tokens: n("ctx_tokens") as usize,
+                    max_context: n("max_context") as usize,
+                    context_usage: v
+                        .get("context_usage")
+                        .cloned()
+                        .and_then(|value| serde_json::from_value(value).ok())
+                        .unwrap_or_default(),
+                }
+            }
+            "compaction" => {
+                let value: serde_json::Value = serde_json::from_str(&self.text).unwrap_or_default();
+                ChatItem::Compaction {
+                    before: value
+                        .get("before")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default() as usize,
+                    after: value
+                        .get("after")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default() as usize,
+                    strategy: value
+                        .get("strategy")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("manual")
+                        .to_string(),
                 }
             }
             _ => ChatItem::Assistant {
@@ -1598,6 +1960,12 @@ pub(crate) struct FileContent {
     pub(crate) mime: String,
     pub(crate) text: Option<String>,
     pub(crate) base64: Option<String>,
+    /// Set when the backend returned only a leading prefix of a large text file.
+    #[serde(default)]
+    pub(crate) truncated: bool,
+    /// Full on-disk size (bytes), present when known.
+    #[serde(default)]
+    pub(crate) total_bytes: Option<u64>,
 }
 
 #[derive(Deserialize, Clone)]
@@ -1619,6 +1987,15 @@ pub(crate) struct FileSearchHit {
     pub(crate) name: String,
     pub(crate) is_dir: bool,
     pub(crate) size: u64,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct ScratchChatInfo {
+    #[serde(rename = "sessionId")]
+    pub(crate) session_id: String,
+    #[serde(rename = "projectId")]
+    #[allow(dead_code)]
+    pub(crate) project_id: String,
 }
 
 #[derive(Deserialize, Clone)]
@@ -1824,13 +2201,14 @@ pub(crate) struct SkillRow {
     pub(crate) description: String,
     #[serde(default)]
     pub(crate) tags: Vec<String>,
+    #[serde(default)]
+    pub(crate) scope: String,
     pub(crate) enabled: bool,
     pub(crate) builtin: bool,
     #[serde(default)]
     pub(crate) managed: bool,
     #[serde(default)]
     pub(crate) managed_by: Option<String>,
-    #[allow(dead_code)]
     pub(crate) dir: String,
 }
 
@@ -1975,13 +2353,16 @@ fn default_model_context_window() -> u64 {
 #[derive(Deserialize, Clone)]
 pub(crate) struct MemoryFile {
     pub(crate) name: String,
-    pub(crate) preview: String,
     pub(crate) bytes: u64,
 }
 
 #[derive(Deserialize, Clone)]
 pub(crate) struct MemoryView {
     pub(crate) enabled: bool,
+    #[serde(default)]
+    pub(crate) project_id: String,
+    #[serde(default)]
+    pub(crate) project_name: String,
     pub(crate) today_file: String,
     pub(crate) files: Vec<MemoryFile>,
 }
@@ -2000,7 +2381,14 @@ pub(crate) struct BootstrapStatus {
     pub(crate) sci_ok: bool,
     pub(crate) pixi_ok: bool,
     pub(crate) app_version: String,
+    #[serde(default)]
+    pub(crate) os: String,
+    #[serde(default)]
+    pub(crate) arch: String,
     pub(crate) workspace: String,
+    /// Launch timings (`total=…ms … window_ready=…ms`) for bug reports.
+    #[serde(default)]
+    pub(crate) startup: String,
     pub(crate) errors: Vec<String>,
 }
 
@@ -2014,6 +2402,8 @@ pub(crate) struct UpdateCheck {
     pub(crate) notes: String,
     #[serde(default)]
     pub(crate) install_supported: bool,
+    #[serde(default)]
+    pub(crate) install_disabled_reason: Option<String>,
     #[serde(default)]
     pub(crate) downloaded: bool,
     #[serde(default)]
@@ -2030,9 +2420,17 @@ pub(crate) enum UpdateDownloadEvent {
 
 #[derive(Deserialize, Clone)]
 pub(crate) struct Capabilities {
-    pub(crate) mcp_servers: Vec<String>,
     pub(crate) memory_files: Vec<MemoryFile>,
-    pub(crate) project: ProjectInfo,
+    #[serde(default)]
+    pub(crate) skill_counts: CapabilitySourceCounts,
+    #[serde(default)]
+    pub(crate) mcp_counts: CapabilitySourceCounts,
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+pub(crate) struct CapabilitySourceCounts {
+    pub(crate) bundled: usize,
+    pub(crate) project: usize,
 }
 
 #[derive(Deserialize, Clone)]
@@ -2070,6 +2468,225 @@ pub(crate) struct ResearchGraph {
     pub(crate) edges: Vec<ResearchEdge>,
 }
 
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationInfo {
+    pub(crate) id: String,
+    pub(crate) project_id: String,
+    pub(crate) title: String,
+    pub(crate) description: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationRevisionInfo {
+    pub(crate) id: String,
+    pub(crate) publication_id: String,
+    pub(crate) parent_revision_id: Option<String>,
+    pub(crate) revision_number: i64,
+    pub(crate) label: String,
+    pub(crate) state: String,
+    pub(crate) capability_level: String,
+    pub(crate) manifest_sha256: Option<String>,
+    pub(crate) frozen_at: Option<i64>,
+    pub(crate) published_at: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationItemInfo {
+    pub(crate) id: String,
+    pub(crate) revision_id: String,
+    pub(crate) parent_item_id: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) title: String,
+    pub(crate) content: String,
+    pub(crate) ordinal: i64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationItemLinkInfo {
+    pub(crate) source_item_id: String,
+    pub(crate) target_item_id: String,
+    pub(crate) relation: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationEvidenceBinding {
+    pub(crate) id: String,
+    pub(crate) revision_id: String,
+    pub(crate) item_id: Option<String>,
+    pub(crate) source_kind: String,
+    pub(crate) source_id: String,
+    pub(crate) purpose: String,
+    pub(crate) supported_claim_item_id: Option<String>,
+    pub(crate) selection_state: String,
+    pub(crate) review_state: String,
+    pub(crate) reproduction_state: String,
+    pub(crate) visibility: String,
+    pub(crate) source_snapshot_json: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct PublicationEvidenceReview {
+    pub(crate) binding_id: String,
+    pub(crate) reviewer: String,
+    pub(crate) method: String,
+    pub(crate) verified_at: i64,
+    pub(crate) result: String,
+    pub(crate) report_json: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationEvidenceSupersession {
+    pub(crate) old_binding_id: String,
+    pub(crate) new_binding_id: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationWaiverInfo {
+    pub(crate) finding_code: String,
+    pub(crate) author: String,
+    pub(crate) reason: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct PublicationReadinessFinding {
+    pub(crate) code: String,
+    pub(crate) message: String,
+    pub(crate) binding_id: Option<String>,
+    pub(crate) source_id: Option<String>,
+    pub(crate) waivable: bool,
+    pub(crate) waived: bool,
+    pub(crate) waiver: Option<PublicationWaiverInfo>,
+    pub(crate) details: serde_json::Value,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct PublicationReadinessInfo {
+    pub(crate) revision_id: String,
+    pub(crate) target_visibility: String,
+    pub(crate) capability_level: String,
+    #[serde(default)]
+    pub(crate) blockers: Vec<PublicationReadinessFinding>,
+    #[serde(default)]
+    pub(crate) warnings: Vec<PublicationReadinessFinding>,
+    #[serde(default)]
+    pub(crate) omissions: Vec<PublicationReadinessFinding>,
+    pub(crate) manifest_sha256: String,
+    pub(crate) can_freeze: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationEvidenceDriftInfo {
+    pub(crate) binding_id: String,
+    pub(crate) bound_version_id: String,
+    pub(crate) bound_version_number: i64,
+    pub(crate) latest_version_id: String,
+    pub(crate) latest_version_number: i64,
+    pub(crate) has_drift: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PublicationLineageInfo {
+    pub(crate) binding_id: String,
+    pub(crate) source_label: String,
+    pub(crate) quality: String,
+    #[serde(default)]
+    pub(crate) bases: Vec<String>,
+    pub(crate) exact_version_id: Option<String>,
+    pub(crate) version_number: Option<i64>,
+    pub(crate) checksum: Option<String>,
+    pub(crate) capture_timing: Option<String>,
+    pub(crate) producing_run_id: Option<String>,
+    pub(crate) run_input_count: usize,
+    pub(crate) run_output_count: usize,
+    pub(crate) code_snapshot_count: usize,
+    pub(crate) environment_captured: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CapsuleBuildInfo {
+    pub(crate) id: String,
+    pub(crate) revision_id: String,
+    pub(crate) format: String,
+    pub(crate) visibility: String,
+    pub(crate) status: String,
+    pub(crate) output_path: Option<String>,
+    pub(crate) revision_manifest_sha256: String,
+    pub(crate) archive_sha256: Option<String>,
+    pub(crate) error: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) completed_at: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReproductionRunInfo {
+    pub(crate) id: String,
+    pub(crate) source_run_id: String,
+    pub(crate) status: String,
+    pub(crate) capability_level: String,
+    pub(crate) expected_environment_hash: Option<String>,
+    pub(crate) actual_environment_hash: String,
+    pub(crate) environment_matched: bool,
+    pub(crate) stdout_tail: Option<String>,
+    pub(crate) stderr_tail: Option<String>,
+    pub(crate) exit_code: Option<i64>,
+    pub(crate) error: Option<String>,
+    pub(crate) created_at: i64,
+    pub(crate) completed_at: Option<i64>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReproductionResultInfo {
+    pub(crate) reproduction_run_id: String,
+    pub(crate) output_id: String,
+    pub(crate) output_path: String,
+    pub(crate) comparator_kind: String,
+    pub(crate) required: bool,
+    pub(crate) passed: bool,
+    pub(crate) report_json: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct PublicationWorkspaceInfo {
+    #[serde(default)]
+    pub(crate) publications: Vec<PublicationInfo>,
+    pub(crate) publication: Option<PublicationInfo>,
+    #[serde(default)]
+    pub(crate) revisions: Vec<PublicationRevisionInfo>,
+    pub(crate) revision: Option<PublicationRevisionInfo>,
+    #[serde(default)]
+    pub(crate) items: Vec<PublicationItemInfo>,
+    #[serde(default)]
+    pub(crate) item_links: Vec<PublicationItemLinkInfo>,
+    #[serde(default)]
+    pub(crate) bindings: Vec<PublicationEvidenceBinding>,
+    #[serde(default)]
+    pub(crate) reviews: Vec<PublicationEvidenceReview>,
+    #[serde(default)]
+    pub(crate) supersessions: Vec<PublicationEvidenceSupersession>,
+    #[serde(default)]
+    pub(crate) waivers: Vec<PublicationWaiverInfo>,
+    pub(crate) readiness: Option<PublicationReadinessInfo>,
+    #[serde(default)]
+    pub(crate) drift: Vec<PublicationEvidenceDriftInfo>,
+    #[serde(default)]
+    pub(crate) lineage: Vec<PublicationLineageInfo>,
+    #[serde(default)]
+    pub(crate) capsule_builds: Vec<CapsuleBuildInfo>,
+    pub(crate) effective_capability_level: Option<String>,
+    #[serde(default)]
+    pub(crate) reproduction_runs: Vec<ReproductionRunInfo>,
+    #[serde(default)]
+    pub(crate) reproduction_results: Vec<ReproductionResultInfo>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct PublicationFreezeOutcome {
+    pub(crate) frozen: bool,
+    pub(crate) revision: PublicationRevisionInfo,
+    pub(crate) readiness: PublicationReadinessInfo,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RightTab {
     Artifacts,
@@ -2080,6 +2697,38 @@ pub(crate) enum RightTab {
     Provenance,
     Hosts,
     SideChat,
+    AskAgentOnce,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuickAction {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) icon: String,
+    pub(crate) context: String,
+    pub(crate) workflow_template_id: String,
+    pub(crate) enabled: bool,
+    pub(crate) sort_order: i64,
+    pub(crate) builtin: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub(crate) struct WorkflowTemplate {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) description: String,
+    pub(crate) proposal: DynamicAgentWorkflowProposal,
+    pub(crate) builtin: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct QuickActionRun {
+    pub(crate) action: QuickAction,
+    pub(crate) session_id: String,
+    pub(crate) display_message: String,
+    pub(crate) workflow: AgentWorkflowSnapshot,
+    pub(crate) started: bool,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2243,6 +2892,13 @@ pub(crate) struct AgentCapabilityOption {
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentSkillOption {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) scope: String,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentModelOption {
     pub(crate) id: String,
     pub(crate) external: bool,
@@ -2261,6 +2917,8 @@ pub(crate) struct ExecutorProfileSummary {
 #[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DynamicAgentEditorOptions {
     pub(crate) capabilities: Vec<AgentCapabilityOption>,
+    #[serde(default)]
+    pub(crate) skills: Vec<AgentSkillOption>,
     pub(crate) models: Vec<AgentModelOption>,
     pub(crate) executors: Vec<ExecutorProfileSummary>,
 }
@@ -2272,12 +2930,56 @@ pub(crate) struct AgentBudgetProposal {
     pub(crate) max_cost_microunits: Option<u64>,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WorkflowTaskKind {
+    #[default]
+    Agent,
+    RunActivity,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunActivityProposal {
+    pub(crate) activity: String,
+    pub(crate) context_id: String,
+    pub(crate) input_task_id: String,
+    pub(crate) spec_output_pointer: String,
+    pub(crate) max_candidates: u32,
+    pub(crate) max_wall_seconds: u64,
+    pub(crate) max_evaluator_seconds: u64,
+    pub(crate) max_cost_microunits: u64,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RunActivitySpec {
+    pub(crate) activity: String,
+    pub(crate) context_id: String,
+    pub(crate) context_revision: String,
+    pub(crate) input_task_id: String,
+    pub(crate) spec_output_pointer: String,
+    pub(crate) max_candidates: u32,
+    pub(crate) max_wall_seconds: u64,
+    pub(crate) max_evaluator_seconds: u64,
+    pub(crate) max_cost_microunits: u64,
+    pub(crate) provider_profile_id: Option<String>,
+    pub(crate) model_profile_id: Option<String>,
+    pub(crate) approval_reasons: Vec<String>,
+    pub(crate) integrity_hash: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DynamicAgentTaskProposal {
     pub(crate) id: String,
     pub(crate) instruction: String,
     pub(crate) depends_on: Vec<String>,
+    #[serde(default)]
+    pub(crate) task_kind: WorkflowTaskKind,
+    #[serde(default)]
+    pub(crate) run_activity: Option<RunActivityProposal>,
+    #[serde(default)]
     pub(crate) capabilities: Vec<String>,
+    #[serde(default)]
+    pub(crate) skill_ids: Vec<String>,
     pub(crate) specialist_id: Option<String>,
     pub(crate) output_schema: Option<serde_json::Value>,
     pub(crate) isolated: bool,
@@ -2292,6 +2994,28 @@ pub(crate) struct DynamicAgentWorkflowProposal {
     pub(crate) context: String,
     pub(crate) approval_policy: AgentApprovalPolicy,
     pub(crate) tasks: Vec<DynamicAgentTaskProposal>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SkillPortfolioTaskSummary {
+    pub(crate) id: String,
+    pub(crate) rationale: String,
+    pub(crate) skill_ids: Vec<String>,
+    pub(crate) depends_on: Vec<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PortfolioPlanSummary {
+    pub(crate) planner_model_id: String,
+    pub(crate) planner_model_label: String,
+    pub(crate) rationale: String,
+    pub(crate) tasks: Vec<SkillPortfolioTaskSummary>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SkillPortfolioDraft {
+    pub(crate) plan: PortfolioPlanSummary,
+    pub(crate) proposal: DynamicAgentWorkflowProposal,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2312,7 +3036,8 @@ pub(crate) struct AgentResultSummary {
     pub(crate) status: String,
     pub(crate) summary: Option<String>,
     pub(crate) error: Option<String>,
-    pub(crate) child_frame_id: Option<String>,
+    #[serde(default)]
+    pub(crate) run_id: Option<String>,
     pub(crate) input_tokens: i64,
     pub(crate) output_tokens: i64,
     pub(crate) tool_calls: i64,
@@ -2327,7 +3052,14 @@ pub(crate) struct ResolvedAgentTaskSummary {
     pub(crate) stored_step_id: String,
     pub(crate) instruction: String,
     pub(crate) depends_on: Vec<String>,
+    #[serde(default)]
+    pub(crate) task_kind: WorkflowTaskKind,
+    #[serde(default)]
+    pub(crate) run_activity: Option<RunActivitySpec>,
+    #[serde(default)]
     pub(crate) capabilities: Vec<String>,
+    #[serde(default)]
+    pub(crate) skill_bindings: Vec<AgentSkillBinding>,
     pub(crate) specialist_id: Option<String>,
     pub(crate) specialist_name: Option<String>,
     pub(crate) executor: AgentExecutorSummary,
@@ -2346,32 +3078,25 @@ pub(crate) struct ResolvedAgentTaskSummary {
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentSkillBinding {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) scope: String,
+    pub(crate) path: String,
+    pub(crate) declared_version: Option<String>,
+    pub(crate) skill_md_sha256: String,
+    pub(crate) package_id: Option<String>,
+    pub(crate) package_version: Option<String>,
+    pub(crate) package_source: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DynamicAgentWorkflowSummary {
     pub(crate) schema_version: u32,
     pub(crate) approval_policy: AgentApprovalPolicy,
     pub(crate) editable_proposal: DynamicAgentWorkflowProposal,
     pub(crate) tasks: Vec<ResolvedAgentTaskSummary>,
     pub(crate) approval_reasons: Vec<AgentApprovalReasonSummary>,
-}
-
-#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AgentWorkflowVersionConflict {
-    #[allow(dead_code)]
-    pub(crate) workflow_id: String,
-    pub(crate) expected_version: i64,
-    pub(crate) actual_version: i64,
-}
-
-#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
-pub(crate) struct DynamicWorkflowCommandError {
-    pub(crate) code: String,
-    pub(crate) message: String,
-    /// The backend skips this key entirely for non-conflict errors
-    /// (`skip_serializing_if = "Option::is_none"`), so it needs a default or
-    /// every other error fails to parse.
-    #[serde(default)]
-    pub(crate) version_conflict: Option<AgentWorkflowVersionConflict>,
 }
 
 #[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2423,6 +3148,7 @@ pub(crate) struct ExecutionContext {
 pub(crate) struct RuntimeInterpreterForm {
     pub(crate) context_id: String,
     pub(crate) context_label: String,
+    pub(crate) context_kind: String,
     pub(crate) python_executable: String,
     pub(crate) rscript_executable: String,
 }
@@ -2431,11 +3157,22 @@ impl RuntimeInterpreterForm {
     pub(crate) fn from_context(context: &ExecutionContext) -> Self {
         let config =
             serde_json::from_str::<serde_json::Value>(&context.config_json).unwrap_or_default();
-        let value = |keys: &[&str]| {
+        // When no interpreter is configured explicitly, prefill from the latest
+        // probe results so the dialog shows the interpreter actually in use
+        // instead of an empty field (issue #651).
+        let capabilities = serde_json::from_str::<serde_json::Value>(&context.capabilities_json)
+            .unwrap_or_default();
+        let string_value = |value: &serde_json::Value, keys: &[&str]| {
             keys.iter()
-                .find_map(|key| config.get(*key).and_then(serde_json::Value::as_str))
+                .find_map(|key| value.get(*key).and_then(serde_json::Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let value = |config_keys: &[&str], capability_keys: &[&str]| {
+            string_value(&config, config_keys)
+                .or_else(|| string_value(&capabilities, capability_keys))
                 .unwrap_or_default()
-                .to_string()
         };
         Self {
             context_id: context.id.clone(),
@@ -2444,9 +3181,65 @@ impl RuntimeInterpreterForm {
             } else {
                 context.label.clone()
             },
-            python_executable: value(&["python_executable", "python_path"]),
-            rscript_executable: value(&["rscript_executable", "rscript_path"]),
+            context_kind: context.kind.clone(),
+            python_executable: value(
+                &["python_executable", "python_path"],
+                &["python_executable"],
+            ),
+            rscript_executable: value(
+                &["rscript_executable", "rscript_path"],
+                &["rscript_executable"],
+            ),
         }
+    }
+}
+
+#[cfg(test)]
+mod runtime_interpreter_form_tests {
+    use super::{ExecutionContext, RuntimeInterpreterForm};
+
+    fn context(config_json: &str, capabilities_json: &str) -> ExecutionContext {
+        ExecutionContext {
+            id: "local".into(),
+            kind: "local".into(),
+            label: "Local".into(),
+            config_json: config_json.into(),
+            capabilities_json: capabilities_json.into(),
+            last_probe_at: None,
+            last_probe_status: None,
+            last_probe_error: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn prefills_probed_interpreters_when_nothing_is_configured() {
+        let form = RuntimeInterpreterForm::from_context(&context(
+            "{}",
+            r#"{"python_executable":"/opt/conda/bin/python","rscript_executable":"D:\\R-4.5.2\\bin\\Rscript.exe"}"#,
+        ));
+        assert_eq!(form.python_executable, "/opt/conda/bin/python");
+        assert_eq!(form.rscript_executable, r"D:\R-4.5.2\bin\Rscript.exe");
+        assert_eq!(form.context_kind, "local");
+    }
+
+    #[test]
+    fn explicit_configuration_wins_over_probe_results() {
+        let form = RuntimeInterpreterForm::from_context(&context(
+            r#"{"rscript_executable":"/custom/Rscript"}"#,
+            r#"{"rscript_executable":"/probed/Rscript"}"#,
+        ));
+        assert_eq!(form.rscript_executable, "/custom/Rscript");
+    }
+
+    #[test]
+    fn blank_configured_values_fall_back_to_probe_results() {
+        let form = RuntimeInterpreterForm::from_context(&context(
+            r#"{"python_executable":"  "}"#,
+            r#"{"python_executable":"/probed/python"}"#,
+        ));
+        assert_eq!(form.python_executable, "/probed/python");
     }
 }
 
@@ -2526,10 +3319,10 @@ pub(crate) struct RuntimeSlot {
 
 /// Mirrors `wisp_store::Run`, minus the columns only the backend acts on
 /// (`input_refs_json` / `output_specs_json` / `remote_handle_json` /
-/// `last_polled_at` / the always-NULL `script_path`). No blanket
-/// `allow(dead_code)`: an unread field here means the UI is dropping data
-/// again, and the warning is the whole point.
-#[derive(Deserialize, Clone)]
+/// the always-NULL `script_path`). No blanket `allow(dead_code)`: an unread
+/// field here means the UI is dropping data again, and the warning is the
+/// whole point.
+#[derive(Deserialize, Clone, PartialEq)]
 pub(crate) struct RunRecord {
     pub(crate) id: String,
     pub(crate) frame_id: Option<String>,
@@ -2547,11 +3340,153 @@ pub(crate) struct RunRecord {
     #[serde(rename = "remote_workdir", alias = "remoteWorkdir")]
     pub(crate) remote_workdir: Option<String>,
     pub(crate) timeout_secs: Option<i64>,
+    pub(crate) last_polled_at: Option<i64>,
     #[serde(rename = "last_poll_error", alias = "lastPollError")]
     pub(crate) last_poll_error: Option<String>,
     #[serde(default)]
     pub(crate) progress_json: String,
     pub(crate) env_snapshot_json: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchRunState {
+    pub(crate) spec_artifact_version_id: String,
+    pub(crate) spec_sha256: String,
+    pub(crate) control_state: String,
+    pub(crate) result_status: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchTargetView {
+    pub(crate) source_artifact_version_id: String,
+    pub(crate) source_path: String,
+    pub(crate) symbol: String,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchEvaluatorView {
+    pub(crate) artifact_version_id: String,
+    pub(crate) entry_path: String,
+    pub(crate) repetitions: u32,
+    pub(crate) timeout_seconds: u64,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchGuardrailView {
+    pub(crate) metric: String,
+    pub(crate) op: String,
+    pub(crate) value: f64,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchMetricsView {
+    pub(crate) primary: String,
+    pub(crate) direction: String,
+    pub(crate) guardrails: Vec<MethodSearchGuardrailView>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchBudgetView {
+    pub(crate) max_candidates: u32,
+    pub(crate) max_wall_seconds: u64,
+    pub(crate) max_evaluator_seconds: u64,
+    pub(crate) max_cost_microunits: u64,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchSpecView {
+    pub(crate) objective: String,
+    pub(crate) target: MethodSearchTargetView,
+    pub(crate) evaluator: MethodSearchEvaluatorView,
+    pub(crate) metrics: MethodSearchMetricsView,
+    pub(crate) protected_paths: Vec<String>,
+    pub(crate) constraints: Vec<String>,
+    pub(crate) budget: MethodSearchBudgetView,
+    pub(crate) final_verification: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct BaselineAuditView {
+    pub(crate) repetitions: u32,
+    pub(crate) successful_repetitions: u32,
+    pub(crate) failure_rate: f64,
+    pub(crate) median_primary: f64,
+    pub(crate) spread: f64,
+    pub(crate) noise_floor: f64,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MethodSearchAuditView {
+    pub(crate) baseline: BaselineAuditView,
+    pub(crate) sentinel_reachable: bool,
+    pub(crate) protected_files: Vec<serde_json::Value>,
+    pub(crate) target_source_sha256: String,
+    pub(crate) findings: Vec<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodCandidateView {
+    pub(crate) id: String,
+    pub(crate) parent_candidate_id: Option<String>,
+    pub(crate) sequence: i64,
+    pub(crate) strategy_key: String,
+    pub(crate) family: String,
+    pub(crate) status: String,
+    pub(crate) primary_score: Option<f64>,
+    pub(crate) runtime_ms: Option<i64>,
+    pub(crate) changed_lines: Option<i64>,
+    pub(crate) rationale: Option<String>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodStrategyView {
+    pub(crate) strategy_key: String,
+    pub(crate) category: String,
+    pub(crate) weight: f64,
+    pub(crate) attempts: i64,
+    pub(crate) improvements: i64,
+}
+
+#[derive(Deserialize, Clone)]
+pub(crate) struct MethodSearchRunOutput {
+    pub(crate) artifact_version_id: String,
+    pub(crate) role: String,
+    pub(crate) logical_output_key: String,
+    pub(crate) source_path: String,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct MethodSearchRunDetails {
+    pub(crate) run: RunRecord,
+    pub(crate) state: MethodSearchRunState,
+    pub(crate) spec: MethodSearchSpecView,
+    pub(crate) audit: MethodSearchAuditView,
+    pub(crate) audit_artifact_version_id: String,
+    pub(crate) candidates: Vec<MethodCandidateView>,
+    pub(crate) strategies: Vec<MethodStrategyView>,
+    pub(crate) outputs: Vec<MethodSearchRunOutput>,
+}
+
+#[derive(Deserialize, Clone, Default)]
+pub(crate) struct MethodSearchProgressView {
+    #[serde(default)]
+    pub(crate) phase: String,
+    pub(crate) baseline_primary: Option<f64>,
+    pub(crate) best_primary: Option<f64>,
+    #[serde(default)]
+    pub(crate) candidate_count: usize,
+    #[serde(default)]
+    pub(crate) successful_count: usize,
+    #[serde(default)]
+    pub(crate) failed_count: usize,
+    #[serde(default)]
+    pub(crate) cost_microunits: u64,
+    pub(crate) current_strategy: Option<String>,
+    pub(crate) last_checkpoint_at: Option<i64>,
+    pub(crate) best_candidate_id: Option<String>,
 }
 
 #[derive(Deserialize, Clone)]

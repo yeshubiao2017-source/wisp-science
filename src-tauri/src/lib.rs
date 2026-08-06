@@ -12,9 +12,9 @@ use tauri::menu::{
 };
 use tauri::{ipc::Response, AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
-use wisp_core::{Agent, MemoryManager, Output};
+use wisp_core::{Agent, MemoryManager, Output, OutputFuture};
 use wisp_llm::{Message, ProviderConfig};
-use wisp_skills::SkillIndex;
+use wisp_skills::{SkillIndex, SkillSource};
 use wisp_store::{LibraryStore, Store};
 
 mod acp;
@@ -46,6 +46,8 @@ mod mcp_bridge;
 pub use mcp_bridge::run_mcp_bridge_cli;
 mod mcp_oauth;
 mod memory_commands;
+mod method_search;
+mod method_search_coordinator;
 mod models;
 mod native_delegation;
 mod pet_commands;
@@ -55,19 +57,28 @@ mod project_commands;
 mod project_reader;
 mod project_sync;
 mod project_transfer;
+mod publication_capsule;
+mod publication_commands;
+mod publication_freeze;
+mod publication_reproduction;
+mod quick_actions;
 mod research_graph;
+mod resource_leases;
 mod resource_refs;
 mod review;
 mod run_context;
 mod runtime_commands;
 mod runtime_config_tool;
 mod runtime_launcher;
+mod scratch_commands;
 mod seed;
 mod session_commands;
 mod session_context_tool;
 mod session_export;
 mod settings_commands;
 mod skill_commands;
+mod skill_portfolio;
+mod snapshot_store;
 mod specialist_tool;
 mod specialists;
 mod ssh_guard;
@@ -135,12 +146,18 @@ enum AgentEvent {
     Usage {
         frame_id: String,
         round: u64,
+        #[serde(default)]
+        model: String,
+        #[serde(default)]
+        created_at: i64,
         input: u64,
         output: u64,
         reasoning: u64,
         cached: u64,
         ctx_tokens: usize,
         max_context: usize,
+        #[serde(default)]
+        context_usage: wisp_core::ContextUsage,
     },
     Compaction {
         frame_id: String,
@@ -148,8 +165,11 @@ enum AgentEvent {
         after: usize,
         strategy: String,
     },
-    /// The context estimate crossed the warning threshold. The agent never
-    /// compacts on its own — the user decides (send "/compact").
+    CompactionStarted {
+        frame_id: String,
+        strategy: String,
+    },
+    /// The context estimate crossed the warning threshold and remains high.
     ContextWarning {
         frame_id: String,
         ctx_tokens: usize,
@@ -219,7 +239,52 @@ struct ConfirmRequest {
     preview: String,
 }
 
-type ConfirmSender = std::sync::mpsc::Sender<wisp_tools::ConfirmDecision>;
+type ConfirmSender = tokio::sync::oneshot::Sender<wisp_tools::ConfirmDecision>;
+type ConfirmReceiver = tokio::sync::oneshot::Receiver<wisp_tools::ConfirmDecision>;
+
+async fn receive_confirm_decision(receiver: ConfirmReceiver) -> wisp_tools::ConfirmDecision {
+    receiver
+        .await
+        .unwrap_or(wisp_tools::ConfirmDecision::Denied { feedback: None })
+}
+
+async fn request_image_resize_confirmation(
+    state: &AppState,
+    app: &AppHandle,
+    frame_id: &str,
+    project_id: &str,
+    message: String,
+) -> bool {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state.confirms.lock().unwrap().insert(
+        frame_id.to_string(),
+        PendingConfirm {
+            tx,
+            grant: None,
+            project_id: project_id.to_string(),
+        },
+    );
+    state
+        .awaiting_confirm
+        .lock()
+        .unwrap()
+        .insert(frame_id.to_string());
+    state.device_hub.mark_needs_user(frame_id, Some(project_id));
+    let _ = app.emit(
+        "confirm-request",
+        ConfirmRequest {
+            frame_id: frame_id.to_string(),
+            message,
+            tool: "image_resize".into(),
+            preview: String::new(),
+        },
+    );
+    let approved = receive_confirm_decision(rx).await.approved();
+    state.confirms.lock().unwrap().remove(frame_id);
+    state.awaiting_confirm.lock().unwrap().remove(frame_id);
+    state.device_hub.resolve_needs_user(frame_id);
+    approved
+}
 
 struct PendingConfirm {
     tx: ConfirmSender,
@@ -337,7 +402,7 @@ impl ApprovalGrants {
 
 fn approval_grant_key(message: &str) -> Option<ApprovalGrantKey> {
     let (tool, preview) = parse_confirm_payload(message);
-    if tool.is_empty() || tool == "update_plan" {
+    if tool.is_empty() || matches!(tool.as_str(), "update_plan" | resource_leases::CONFIRM_TOOL) {
         return None;
     }
     let target = if tool == "shell" {
@@ -368,6 +433,12 @@ fn parse_confirm_payload(message: &str) -> (String, String) {
     if let Some(rest) = message.strip_prefix(wisp_tools::plan::PLAN_APPROVAL_PREFIX) {
         return ("update_plan".to_string(), rest.to_string());
     }
+    if let Some(rest) = message.strip_prefix(resource_leases::CONFIRM_PREFIX) {
+        return (resource_leases::CONFIRM_TOOL.to_string(), rest.to_string());
+    }
+    if let Some(rest) = message.strip_prefix(wisp_tools::image::RESIZE_CONFIRM_PREFIX) {
+        return ("image_resize".to_string(), rest.to_string());
+    }
     if let Some(rest) = message.strip_prefix("Run tool '") {
         if let Some((tool, _)) = rest.split_once("'?") {
             return (tool.to_string(), String::new());
@@ -386,6 +457,7 @@ struct SkillInfo {
     name: String,
     description: String,
     tags: Vec<String>,
+    scope: String,
     enabled: bool,
     builtin: bool,
     managed: bool,
@@ -443,6 +515,9 @@ enum ComposerReferenceArg {
     },
     Skill {
         name: String,
+    },
+    Workflow {
+        id: String,
     },
     Context {
         id: String,
@@ -698,6 +773,23 @@ struct Capabilities {
     mcp_servers: Vec<String>,
     memory_files: Vec<MemoryFile>,
     project: ProjectInfo,
+    skill_counts: CapabilitySourceCounts,
+    mcp_counts: CapabilitySourceCounts,
+}
+
+/// Current enabled capability inventory. `project` intentionally groups every
+/// non-bundled source available to this project (project/global/extra/plugin)
+/// so the read-only summary has a stable two-way bundled vs added split.
+#[derive(Serialize, Clone, Copy, Default)]
+struct CapabilitySourceCounts {
+    bundled: usize,
+    project: usize,
+}
+
+impl CapabilitySourceCounts {
+    fn total(self) -> usize {
+        self.bundled + self.project
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -1145,12 +1237,12 @@ fn events_to_items(events: &[AgentEvent]) -> (Vec<UiItem>, HashMap<i64, usize>) 
     // Per-round usage folds into one row per turn, floated to the turn's tail —
     // same shape the live UI produces via `upsert_turn_usage`. Flushed when the
     // next user turn starts and again at the end of the stream.
-    let mut turn_usage: Option<(u64, u64, u64, u64)> = None;
+    let mut turn_usage: Option<(u64, u64, u64, u64, usize, usize, wisp_core::ContextUsage)> = None;
     for event in events {
         match event {
             AgentEvent::User { text, .. } => {
-                if let Some((i, o, r, c)) = turn_usage.take() {
-                    items.push(usage_item(i, o, r, c));
+                if let Some((i, o, r, c, used, max, context)) = turn_usage.take() {
+                    items.push(usage_item(i, o, r, c, used, max, context));
                 }
                 items.push(UiItem {
                     role: "user".into(),
@@ -1172,14 +1264,52 @@ fn events_to_items(events: &[AgentEvent]) -> (Vec<UiItem>, HashMap<i64, usize>) 
                 output,
                 reasoning,
                 cached,
+                ctx_tokens,
+                max_context,
+                context_usage,
                 ..
             } => {
-                let acc = turn_usage.get_or_insert((0, 0, 0, 0));
+                let acc = turn_usage.get_or_insert((
+                    0,
+                    0,
+                    0,
+                    0,
+                    *ctx_tokens,
+                    *max_context,
+                    *context_usage,
+                ));
                 acc.0 += input;
                 acc.1 += output;
                 acc.2 += reasoning;
                 acc.3 += cached;
+                acc.4 = *ctx_tokens;
+                acc.5 = *max_context;
+                acc.6 = *context_usage;
             }
+            AgentEvent::Compaction {
+                before,
+                after,
+                strategy,
+                ..
+            } => items.push(UiItem {
+                role: "compaction".into(),
+                text: serde_json::json!({
+                    "before": before,
+                    "after": after,
+                    "strategy": strategy,
+                })
+                .to_string(),
+                tool_name: None,
+                ok: None,
+                duration_ms: None,
+                input: None,
+                model_name: None,
+                call_id: None,
+                kind: None,
+                status: None,
+                locations: None,
+                resources: Vec::new(),
+            }),
             AgentEvent::Text { delta, .. } | AgentEvent::Reasoning { delta, .. } => {
                 let role = if matches!(event, AgentEvent::Text { .. }) {
                     "assistant"
@@ -1226,6 +1356,39 @@ fn events_to_items(events: &[AgentEvent]) -> (Vec<UiItem>, HashMap<i64, usize>) 
                 duration_ms,
                 ..
             } => {
+                // These successful tool results are complete UI cards. Live
+                // rendering suppresses their call rows and does the same
+                // conversion; replay must mirror that path or a refresh turns
+                // the card back into a raw tool row (and loses its actions).
+                let card_role = match name.as_str() {
+                    wisp_tools::plan::PROPOSE_PLAN if *ok => Some("plan"),
+                    wisp_tools::ask_user::ASK_USER if *ok => Some("question"),
+                    _ => None,
+                };
+                if let Some(role) = card_role {
+                    if let Some(index) = items.iter().rposition(|item| {
+                        item.role == "tool"
+                            && item.tool_name.as_deref() == Some(name)
+                            && item.ok.is_none()
+                    }) {
+                        items.remove(index);
+                    }
+                    items.push(UiItem {
+                        role: role.into(),
+                        text: content.clone(),
+                        tool_name: None,
+                        ok: None,
+                        duration_ms: None,
+                        input: None,
+                        model_name: None,
+                        call_id: None,
+                        kind: None,
+                        status: None,
+                        locations: None,
+                        resources: Vec::new(),
+                    });
+                    continue;
+                }
                 if let Some(item) = items.iter_mut().rev().find(|item| {
                     item.role == "tool"
                         && item.tool_name.as_deref() == Some(name)
@@ -1291,15 +1454,23 @@ fn events_to_items(events: &[AgentEvent]) -> (Vec<UiItem>, HashMap<i64, usize>) 
             _ => {}
         }
     }
-    if let Some((i, o, r, c)) = turn_usage.take() {
-        items.push(usage_item(i, o, r, c));
+    if let Some((i, o, r, c, used, max, context)) = turn_usage.take() {
+        items.push(usage_item(i, o, r, c, used, max, context));
     }
     (items, boundaries)
 }
 
 /// Encode a folded per-turn usage total as a transcript row the UI decodes back
 /// into `ChatItem::Usage` (numbers packed as JSON in `text`).
-fn usage_item(input: u64, output: u64, reasoning: u64, cached: u64) -> UiItem {
+fn usage_item(
+    input: u64,
+    output: u64,
+    reasoning: u64,
+    cached: u64,
+    ctx_tokens: usize,
+    max_context: usize,
+    context_usage: wisp_core::ContextUsage,
+) -> UiItem {
     UiItem {
         role: "usage".into(),
         text: serde_json::json!({
@@ -1307,6 +1478,9 @@ fn usage_item(input: u64, output: u64, reasoning: u64, cached: u64) -> UiItem {
             "output": output,
             "reasoning": reasoning,
             "cached": cached,
+            "ctx_tokens": ctx_tokens,
+            "max_context": max_context,
+            "context_usage": context_usage,
         })
         .to_string(),
         tool_name: None,
@@ -1393,6 +1567,59 @@ async fn persist_ui_events(
     }
 }
 
+/// Live streaming deltas merge for at most this long before crossing the
+/// WebView IPC boundary. LLM tokens and shell/runtime stdout arrive per
+/// network/pipe chunk — hundreds of events per second during long tasks —
+/// and emitting each one individually saturates the WebView main thread
+/// (IPC + deserialize + listeners), freezing every button in the UI (#65).
+const LIVE_EVENT_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(33);
+
+fn is_streaming_delta_event(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::Text { .. } | AgentEvent::Reasoning { .. } | AgentEvent::Stdout { .. }
+    )
+}
+
+/// Coalesce live `agent` events: consecutive same-kind streaming deltas merge
+/// and flush on the ticker; any other event flushes the pending delta first
+/// and is forwarded immediately, so arrival order is preserved and tool/done
+/// boundaries never lag behind their output.
+async fn coalesce_live_agent_events(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    flush_interval: std::time::Duration,
+    mut emit: impl FnMut(AgentEvent),
+) {
+    let mut pending: Option<AgentEvent> = None;
+    let mut ticker = tokio::time::interval(flush_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            event = rx.recv() => match event {
+                Some(event) if is_streaming_delta_event(&event) => {
+                    if let Some(evicted) = merge_pending_ui_event(&mut pending, event) {
+                        emit(evicted);
+                    }
+                }
+                Some(event) => {
+                    if let Some(pending) = pending.take() {
+                        emit(pending);
+                    }
+                    emit(event);
+                }
+                None => break,
+            },
+            _ = ticker.tick(), if pending.is_some() => {
+                emit(pending.take().unwrap());
+            }
+        }
+    }
+    if let Some(pending) = pending {
+        emit(pending);
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 struct Settings {
     provider: String,
@@ -1411,6 +1638,16 @@ struct Settings {
     /// Maximum LLM/tool iterations in one agent turn.
     #[serde(default = "default_max_iter_setting")]
     max_iter: i64,
+    /// Compact long native-model conversations automatically at 80% of the
+    /// configured context budget. ACP agents own their remote context.
+    #[serde(default = "default_auto_compact")]
+    auto_compact: bool,
+    /// Generate three suggested next questions after a completed turn.
+    #[serde(default = "default_follow_up_questions")]
+    follow_up_questions: bool,
+    /// Restore the most recent conversation when a workspace opens.
+    #[serde(default = "default_resume_last_session")]
+    resume_last_session: bool,
     /// Max output tokens per LLM turn. 0 = provider default.
     #[serde(default)]
     max_tokens: u64,
@@ -1451,6 +1688,18 @@ const MAX_MCP_APP_NAME_CHARS: usize = 160;
 
 const fn default_max_iter_setting() -> i64 {
     DEFAULT_MAX_ITER as i64
+}
+
+const fn default_auto_compact() -> bool {
+    true
+}
+
+const fn default_follow_up_questions() -> bool {
+    true
+}
+
+const fn default_resume_last_session() -> bool {
+    true
 }
 
 /// Drop cached per-session agents so the next turn picks up new model settings.
@@ -1524,6 +1773,17 @@ fn log_dev_llm_dispatch(
     );
 }
 
+/// Push settings that must stay live on a reused session agent.
+///
+/// Session runtimes cache one `Agent` across turns. Construction-time knobs
+/// (especially `max_iter`) are re-read from Settings before every turn so a
+/// mid-session change — e.g. 100 → 0 for unlimited monitoring — takes effect
+/// without waiting for an unrelated agent rebuild.
+fn apply_live_agent_settings(agent: &mut wisp_core::Agent, max_iter: usize, auto_compact: bool) {
+    agent.max_iter = max_iter;
+    agent.set_auto_compact(auto_compact);
+}
+
 fn default_locale() -> String {
     "en".into()
 }
@@ -1548,7 +1808,11 @@ struct BootstrapStatus {
     sci_ok: bool,
     pixi_ok: bool,
     app_version: String,
+    os: String,
+    arch: String,
     workspace: String,
+    /// Launch timings for bug reports; see `StartupReport`.
+    startup: String,
     errors: Vec<String>,
 }
 
@@ -1769,6 +2033,9 @@ struct AppState {
     /// Read-locked for the lifetime of project tasks; manual sync takes the
     /// write lock so task start and snapshot creation cannot race.
     project_activity: StdMutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
+    /// Advisory leases for local project resources used by parallel built-in
+    /// conversations. External editors remain outside this in-process boundary.
+    resource_leases: resource_leases::ProjectResourceCoordinator,
     /// The frame id the UI is currently viewing. Drives artifact attachment
     /// (`upload_file`/`register_artifact`) and `list_artifacts` fallback.
     /// Written only by view-navigation commands (`load_session`/`new_session`/
@@ -1777,6 +2044,11 @@ struct AppState {
     /// window's uploads at the wrong frame (#194) — turns carry their own
     /// frame id explicitly (`TauriOutput.frame_id`).
     active_frame: std::sync::RwLock<HashMap<String, String>>,
+    /// Window that most recently submitted a user-routed turn for each session.
+    /// Agent events are process-wide, so every frontend window asks for the
+    /// same desktop notification. This origin lets the backend choose exactly
+    /// one window without conflating two conversations in the same project.
+    notification_window: std::sync::RwLock<HashMap<String, String>>,
     /// Per-session confirm channels, keyed by frame id.
     confirms: ConfirmMap,
     /// Sessions blocked on an inline approval card (Projects dashboard → Needs you).
@@ -1785,10 +2057,19 @@ struct AppState {
     approvals: Arc<StdRwLock<ApprovalPolicy>>,
     /// Scoped approvals granted from the inline confirmation card.
     approval_grants: Arc<StdMutex<ApprovalGrants>>,
+    /// Conversations whose approval prompts are bypassed for this app run.
+    /// Deliberately not persisted: a restart always returns to the safe default.
+    full_permission_sessions: Arc<StdRwLock<HashSet<String>>>,
     bootstrap: StdMutex<BootstrapStatus>,
+    /// Last plugin MCP startup errors observed while building a normal Agent,
+    /// grouped by project and plugin id so Settings can explain why an enabled
+    /// plugin contributed no tools to a new session.
+    plugin_runtime_errors: StdMutex<HashMap<String, HashMap<String, Vec<String>>>>,
     /// Session ids with an in-flight manual or automatic review. Reviews in
     /// unrelated conversations remain independent.
     reviewing: Arc<StdMutex<HashSet<String>>>,
+    /// Per-window ephemeral scratch chat (restored on close).
+    scratch: std::sync::RwLock<HashMap<String, scratch_commands::ScratchWindow>>,
 }
 
 impl AppState {
@@ -1837,6 +2118,123 @@ impl AppState {
             }
         }
     }
+    fn set_notification_window(&self, frame_id: &str, label: &str) {
+        self.notification_window
+            .write()
+            .unwrap()
+            .insert(frame_id.to_string(), label.to_string());
+    }
+    fn remove_notification_window(&self, frame_id: &str) {
+        self.notification_window.write().unwrap().remove(frame_id);
+    }
+    fn preferred_notification_window(
+        &self,
+        frame_id: &str,
+        project_id: Option<&str>,
+    ) -> Option<NotificationWindowSelection> {
+        let active = self.active.read().unwrap();
+        let active_projects = active
+            .iter()
+            .map(|(label, project)| (label.clone(), project.id.clone()))
+            .collect::<HashMap<_, _>>();
+        let active_frames = self.active_frame.read().unwrap();
+        let origin = self.notification_window.read().unwrap();
+        select_notification_window(
+            origin.get(frame_id).map(String::as_str),
+            frame_id,
+            project_id,
+            &active_projects,
+            &active_frames,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NotificationWindowSelection {
+    label: String,
+    /// Whether merely focusing this window may consume the queued target.
+    ///
+    /// A window that has switched to another project can still host the native
+    /// notification, but it must navigate only after an explicit notification
+    /// click. Otherwise the next ordinary focus would replace that unrelated
+    /// project's view with the completed session.
+    arm_focus_navigation: bool,
+}
+
+/// Pick one frontend window to own a session notification.
+///
+/// The originating window wins while it still belongs to the session's project.
+/// If it has switched projects, prefer a surviving window already showing the
+/// session, then one window from the owning project. A foreign-project fallback
+/// may show the native notification, but focusing it must not navigate until the
+/// user explicitly clicks that notification. Sorting makes all concurrent
+/// `notify_user` calls reach the same answer.
+fn select_notification_window(
+    origin: Option<&str>,
+    frame_id: &str,
+    project_id: Option<&str>,
+    active_projects: &HashMap<String, String>,
+    active_frames: &HashMap<String, String>,
+) -> Option<NotificationWindowSelection> {
+    let belongs_to_project = |label: &str| {
+        label != "pet"
+            && active_projects.get(label).is_some_and(|active_project| {
+                project_id.is_none_or(|project_id| active_project == project_id)
+            })
+    };
+    let selection = |label: String, arm_focus_navigation| NotificationWindowSelection {
+        label,
+        arm_focus_navigation,
+    };
+
+    if let Some(origin) = origin.filter(|label| belongs_to_project(label)) {
+        return Some(selection(origin.to_string(), true));
+    }
+
+    let mut viewing = active_frames
+        .iter()
+        .filter(|(label, viewed)| viewed.as_str() == frame_id && belongs_to_project(label.as_str()))
+        .map(|(label, _)| label.clone())
+        .collect::<Vec<_>>();
+    viewing.sort();
+    if let Some(label) = viewing.into_iter().next() {
+        return Some(selection(label, true));
+    }
+
+    let mut project_windows = active_projects
+        .iter()
+        .filter(|(label, active_project)| {
+            label.as_str() != "pet"
+                && project_id.is_some_and(|project_id| active_project.as_str() == project_id)
+        })
+        .map(|(label, _)| label.clone())
+        .collect::<Vec<_>>();
+    project_windows.sort_by_key(|label| (label != "main", label.clone()));
+    if let Some(label) = project_windows.into_iter().next() {
+        return Some(selection(label, true));
+    }
+
+    // Keep desktop notifications available when the owning project has no open
+    // window, but never arm a focus-triggered project switch on this fallback.
+    let fallback_origin = origin
+        .filter(|label| *label != "pet" && active_projects.contains_key(*label))
+        .map(str::to_string);
+    let fallback_main = active_projects
+        .contains_key("main")
+        .then(|| "main".to_string());
+    let fallback_any = {
+        let mut labels = active_projects
+            .keys()
+            .filter(|label| label.as_str() != "pet")
+            .cloned()
+            .collect::<Vec<_>>();
+        labels.sort();
+        labels.into_iter().next()
+    };
+    fallback_origin
+        .or(fallback_main)
+        .or(fallback_any)
+        .map(|label| selection(label, false))
 }
 
 #[tauri::command]
@@ -1890,13 +2288,19 @@ fn ensure_writable(dir: PathBuf, app_data: &std::path::Path) -> PathBuf {
     }
 }
 
-/// `wisp_core::Output` backed by Tauri events. `confirm` blocks on a std
-/// channel satisfied by the `confirm_response` command. `frame_id` is the
-/// session frame id (carried on every event so the UI can route by session).
+/// `wisp_core::Output` backed by Tauri events. Confirmation awaits a Tokio
+/// oneshot satisfied by the `confirm_response` command, yielding the runtime
+/// so that command remains clickable. `frame_id` is the session frame id
+/// (carried on every event so the UI can route by session).
 struct TauriOutput {
     app: AppHandle,
     frame_id: String,
+    model: String,
     project_id: String,
+    project_root: PathBuf,
+    store: Store,
+    resource_leases: resource_leases::ProjectResourceCoordinator,
+    cancel: Arc<AtomicBool>,
     device_hub: Arc<device_hub::DeviceHub>,
     confirms: ConfirmMap,
     awaiting_confirm: Arc<StdMutex<HashSet<String>>>,
@@ -1906,12 +2310,19 @@ struct TauriOutput {
     /// frames never set it — their plan mode lives on the agent side.
     plan_mode: bool,
     approval_grants: Arc<StdMutex<ApprovalGrants>>,
+    /// Shared live set so enabling Full Permission can take effect during a
+    /// running turn, including while it is approaching an approval boundary.
+    full_permission_sessions: Arc<StdRwLock<HashSet<String>>>,
     /// Incremental-persistence sink: each message the turn produces is sent here
     /// and written to SQLite by a background task, so a crash or mid-turn "new
     /// session" no longer discards the whole turn. `None` disables it.
     persist: Option<tokio::sync::mpsc::UnboundedSender<Message>>,
     /// Ordered UI events used to rebuild the same transcript layout after a restart.
     ui_events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
+    /// Live-surface sink: events pass through `coalesce_live_agent_events` so a
+    /// token/stdout flood cannot saturate the WebView IPC channel. `None`
+    /// emits directly (tests).
+    live_events: Option<tokio::sync::mpsc::UnboundedSender<AgentEvent>>,
     message_seq: std::sync::atomic::AtomicI64,
     /// Provenance sink: each tool-execution record the turn produces is sent here
     /// and persisted as an `execution_log` row by a background drain task.
@@ -1920,6 +2331,13 @@ struct TauriOutput {
 }
 
 impl TauriOutput {
+    fn full_permission(&self) -> bool {
+        self.full_permission_sessions
+            .read()
+            .map(|sessions| sessions.contains(&self.frame_id))
+            .unwrap_or(false)
+    }
+
     fn emit(&self, event: AgentEvent) {
         self.device_hub
             .apply_agent_event(&event, Some(&self.project_id));
@@ -1928,7 +2346,105 @@ impl TauriOutput {
                 let _ = tx.send(event.clone());
             }
         }
-        emit_agent_event_to_surfaces(&self.app, event);
+        match &self.live_events {
+            Some(tx) => {
+                if let Err(send_error) = tx.send(event) {
+                    emit_agent_event_to_surfaces(&self.app, send_error.0);
+                }
+            }
+            None => emit_agent_event_to_surfaces(&self.app, event),
+        }
+    }
+
+    async fn request_confirmation(
+        &self,
+        message: &str,
+        allow_full_permission: bool,
+    ) -> wisp_tools::ConfirmDecision {
+        if allow_full_permission && self.full_permission() {
+            return wisp_tools::ConfirmDecision::Approved;
+        }
+        let (tool, preview) = parse_confirm_payload(message);
+        let grant = approval_grant_key(message);
+        if allow_full_permission
+            && grant.as_ref().is_some_and(|key| {
+                self.approval_grants
+                    .lock()
+                    .map(|grants| grants.allows(&self.frame_id, &self.project_id, key))
+                    .unwrap_or(false)
+            })
+        {
+            return wisp_tools::ConfirmDecision::Approved;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.confirms.lock().unwrap().insert(
+            self.frame_id.clone(),
+            PendingConfirm {
+                tx,
+                grant,
+                project_id: self.project_id.clone(),
+            },
+        );
+        self.awaiting_confirm
+            .lock()
+            .unwrap()
+            .insert(self.frame_id.clone());
+        self.device_hub
+            .mark_needs_user(&self.frame_id, Some(&self.project_id));
+        let _ = self.app.emit(
+            "confirm-request",
+            ConfirmRequest {
+                frame_id: self.frame_id.clone(),
+                message: message.into(),
+                tool,
+                preview,
+            },
+        );
+
+        // There is deliberately no timeout: lack of approval must never be
+        // converted into a denial that lets the same agent turn continue.
+        let decision = receive_confirm_decision(rx).await;
+        self.confirms.lock().unwrap().remove(&self.frame_id);
+        self.awaiting_confirm.lock().unwrap().remove(&self.frame_id);
+        self.device_hub.resolve_needs_user(&self.frame_id);
+        decision
+    }
+
+    async fn resource_owner_label(&self, frame_id: &str) -> String {
+        let title = self
+            .store
+            .get_session_reference(frame_id)
+            .await
+            .ok()
+            .flatten()
+            .map(|session| session.title)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "Untitled conversation".into());
+        let short: String = frame_id.chars().take(8).collect();
+        format!("{title} · {short}")
+    }
+
+    fn resource_conflict_message(
+        &self,
+        owner: &str,
+        conflict: &resource_leases::ResourceConflict,
+        tool: &str,
+        request: &resource_leases::ResourceRequest,
+    ) -> String {
+        let active_preview = if conflict.preview.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" Active call: `{}`.", conflict.preview.replace('\n', " "))
+        };
+        format!(
+            "{}{owner} has been using {} with `{}` for {}s. `{tool}` needs {}.{} Approve to wait for that call to finish, then continue; deny to cancel this operation.",
+            resource_leases::CONFIRM_PREFIX,
+            conflict.request.description(),
+            conflict.tool,
+            conflict.elapsed_secs,
+            request.description(),
+            active_preview,
+        )
     }
 }
 
@@ -1958,6 +2474,7 @@ fn should_persist_ui_event(event: &AgentEvent) -> bool {
             | AgentEvent::ToolPresentation { .. }
             | AgentEvent::Stdout { .. }
             | AgentEvent::Usage { .. }
+            | AgentEvent::Compaction { .. }
     )
 }
 
@@ -2018,16 +2535,20 @@ impl Output for TauriOutput {
         cached: u64,
         ctx_tokens: usize,
         max_context: usize,
+        context_usage: wisp_core::ContextUsage,
     ) {
         self.emit(AgentEvent::Usage {
             frame_id: self.frame_id.clone(),
             round: round as u64,
+            model: self.model.clone(),
+            created_at: chrono::Utc::now().timestamp(),
             input,
             output,
             reasoning,
             cached,
             ctx_tokens,
             max_context,
+            context_usage,
         });
     }
     fn compaction(&self, before: usize, after: usize, strategy: &str) {
@@ -2035,6 +2556,12 @@ impl Output for TauriOutput {
             frame_id: self.frame_id.clone(),
             before,
             after,
+            strategy: strategy.into(),
+        });
+    }
+    fn compaction_started(&self, strategy: &str) {
+        self.emit(AgentEvent::CompactionStarted {
+            frame_id: self.frame_id.clone(),
             strategy: strategy.into(),
         });
     }
@@ -2063,51 +2590,27 @@ impl Output for TauriOutput {
             chunk: chunk.into(),
         });
     }
-    fn confirm(&self, message: &str) -> bool {
-        self.confirm_decision(message).approved()
+    // Desktop approval must use the async hooks below. Fail closed if a future
+    // caller accidentally reaches the legacy synchronous compatibility path.
+    fn confirm(&self, _message: &str) -> bool {
+        false
     }
-    fn confirm_decision(&self, message: &str) -> wisp_tools::ConfirmDecision {
-        let (tool, preview) = parse_confirm_payload(message);
-        let grant = approval_grant_key(message);
-        if grant.as_ref().is_some_and(|key| {
-            self.approval_grants
-                .lock()
-                .map(|grants| grants.allows(&self.frame_id, &self.project_id, key))
-                .unwrap_or(false)
-        }) {
-            return wisp_tools::ConfirmDecision::Approved;
-        }
-        let (tx, rx) = std::sync::mpsc::channel::<wisp_tools::ConfirmDecision>();
-        self.confirms.lock().unwrap().insert(
-            self.frame_id.clone(),
-            PendingConfirm {
-                tx,
-                grant,
-                project_id: self.project_id.clone(),
-            },
-        );
-        self.awaiting_confirm
-            .lock()
-            .unwrap()
-            .insert(self.frame_id.clone());
-        self.device_hub
-            .mark_needs_user(&self.frame_id, Some(&self.project_id));
-        let _ = self.app.emit(
-            "confirm-request",
-            ConfirmRequest {
-                frame_id: self.frame_id.clone(),
-                message: message.into(),
-                tool,
-                preview,
-            },
-        );
-        let decision = rx
-            .recv_timeout(std::time::Duration::from_secs(180))
-            .unwrap_or(wisp_tools::ConfirmDecision::Denied { feedback: None });
-        self.confirms.lock().unwrap().remove(&self.frame_id);
-        self.awaiting_confirm.lock().unwrap().remove(&self.frame_id);
-        self.device_hub.resolve_needs_user(&self.frame_id);
-        decision
+    fn confirm_decision(&self, _message: &str) -> wisp_tools::ConfirmDecision {
+        wisp_tools::ConfirmDecision::Denied { feedback: None }
+    }
+    fn confirm_async<'a>(&'a self, message: &'a str) -> OutputFuture<'a, bool> {
+        Box::pin(async move { self.confirm_decision_async(message).await.approved() })
+    }
+    fn confirm_decision_async<'a>(
+        &'a self,
+        message: &'a str,
+    ) -> OutputFuture<'a, wisp_tools::ConfirmDecision> {
+        Box::pin(async move {
+            let allow_full_permission =
+                !message.starts_with(wisp_tools::image::RESIZE_CONFIRM_PREFIX);
+            self.request_confirmation(message, allow_full_permission)
+                .await
+        })
     }
     fn approval_mode(&self, tool: &str) -> wisp_tools::Approval {
         self.approvals
@@ -2115,8 +2618,64 @@ impl Output for TauriOutput {
             .map(|p| p.mode_for(tool))
             .unwrap_or(wisp_tools::Approval::Allow)
     }
+    fn acquire_tool_resources<'a>(
+        &'a self,
+        tool: &'a str,
+        args: &'a serde_json::Value,
+    ) -> OutputFuture<'a, Result<Option<wisp_tools::ToolResourceLease>, String>> {
+        Box::pin(async move {
+            let Some(request) = resource_leases::request_for_call(&self.project_root, tool, args)
+            else {
+                return Ok(None);
+            };
+            let preview = resource_leases::preview_for_call(tool, args);
+            let mut wait_approved = false;
+            loop {
+                match self.resource_leases.try_acquire(
+                    &self.project_id,
+                    &self.frame_id,
+                    tool,
+                    &preview,
+                    request.clone(),
+                ) {
+                    resource_leases::AcquireResult::Acquired(lease) => {
+                        return Ok(Some(lease));
+                    }
+                    resource_leases::AcquireResult::Conflict(mut conflict) => {
+                        if !wait_approved {
+                            let owner = self.resource_owner_label(&conflict.frame_id).await;
+                            let message =
+                                self.resource_conflict_message(&owner, &conflict, tool, &request);
+                            let decision = self.request_confirmation(&message, false).await;
+                            if !decision.approved() {
+                                let feedback = decision
+                                    .feedback()
+                                    .map(|feedback| format!(" User feedback: {feedback}"))
+                                    .unwrap_or_default();
+                                return Err(format!(
+                                    "resource conflict: user cancelled `{tool}` instead of waiting for {owner}.{feedback}"
+                                ));
+                            }
+                            wait_approved = true;
+                        }
+                        tokio::select! {
+                            _ = conflict.wait_until_released() => {}
+                            _ = async {
+                                while !self.cancel.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                                }
+                            } => return Err("resource wait interrupted by user".into()),
+                        }
+                    }
+                }
+            }
+        })
+    }
+    fn approval_bypass(&self) -> bool {
+        self.full_permission()
+    }
     fn danger_auto_approve(&self) -> bool {
-        self.approvals.read().map(|p| p.full()).unwrap_or(false)
+        self.full_permission() || self.approvals.read().map(|p| p.full()).unwrap_or(false)
     }
     fn plan_mode(&self) -> bool {
         self.plan_mode
@@ -2863,7 +3422,12 @@ fn skill_infos(
             SkillInfo {
                 name: s.name.clone(),
                 description: s.description.clone(),
-                tags: tags.get(&s.name).cloned().unwrap_or_default(),
+                tags: tags.get(&s.name).cloned().unwrap_or_else(|| s.tags.clone()),
+                scope: skills
+                    .source(&s.name)
+                    .unwrap_or(SkillSource::Custom)
+                    .as_str()
+                    .to_string(),
                 enabled: enabled.is_none_or(|names| names.contains(&s.name)),
                 builtin,
                 managed: false,
@@ -2874,7 +3438,10 @@ fn skill_infos(
         .collect()
 }
 
-async fn active_skill_index(store: &Store, ap: &ActiveProject) -> Arc<SkillIndex> {
+async fn project_skill_catalog(
+    store: &Store,
+    ap: &ActiveProject,
+) -> (SkillIndex, Option<HashSet<String>>) {
     let mut enabled = effective_enabled_skill_names(store, ap).await;
     let plugin_paths: Vec<PathBuf> = plugins::enabled_plugin_manifests(store, &ap.id)
         .await
@@ -2883,7 +3450,11 @@ async fn active_skill_index(store: &Store, ap: &ActiveProject) -> Arc<SkillIndex
             manifest.skill_paths(Path::new(&installation.install_root))
         })
         .collect();
-    let plugin = SkillIndex::load(&plugin_paths);
+    let plugin_sources = plugin_paths
+        .into_iter()
+        .map(|path| (path, SkillSource::Plugin))
+        .collect::<Vec<_>>();
+    let plugin = SkillIndex::load_scoped(&plugin_sources);
     if let Some(names) = &mut enabled {
         names.extend(
             plugin
@@ -2893,11 +3464,17 @@ async fn active_skill_index(store: &Store, ap: &ActiveProject) -> Arc<SkillIndex
                 .map(|skill| skill.name.clone()),
         );
     }
-    Arc::new(
+    (
         ap.skills
             .merged_preserving_self(&plugin)
-            .filtered_by_names(enabled.as_ref()),
+            .with_tag_overrides(&load_skill_tags(store).await),
+        enabled,
     )
+}
+
+async fn active_skill_index(store: &Store, ap: &ActiveProject) -> Arc<SkillIndex> {
+    let (catalog, enabled) = project_skill_catalog(store, ap).await;
+    Arc::new(catalog.filtered_by_names(enabled.as_ref()))
 }
 
 /// Identity section appended after the base system prompt when a session has
@@ -3094,6 +3671,16 @@ async fn load_notifications_enabled(store: &Store) -> bool {
         .unwrap_or(true)
 }
 
+async fn load_auto_compact_enabled(store: &Store) -> bool {
+    store
+        .get_setting("auto_compact")
+        .await
+        .ok()
+        .flatten()
+        .map(|value| value != "false")
+        .unwrap_or(true)
+}
+
 /// Labels of app windows currently holding OS focus. A set (not a bool) so the
 /// unordered Focused(false)/Focused(true) pair fired when focus moves between
 /// two app windows cannot leave us wrongly marked unfocused.
@@ -3185,6 +3772,7 @@ async fn connect_mcp(conn: &McpConnection) -> anyhow::Result<wisp_mcp::McpClient
                     cmd.current_dir(dir);
                 }
             }
+            wisp_tools::process::hide_console_async(&mut cmd);
             wisp_mcp::McpClient::launch_with_command(cmd).await
         }
         McpTransport::Http { url, headers, auth } => match auth {
@@ -3288,18 +3876,56 @@ async fn build_vision_provider_config(store: &Store) -> Option<ProviderConfig> {
     }
 }
 
-fn load_image_attachments(
+async fn load_image_attachments(
+    state: &AppState,
+    app: &AppHandle,
+    frame_id: &str,
+    project_id: &str,
     root: &Path,
     attachments: &[String],
 ) -> Result<Vec<wisp_tools::ImageData>, String> {
-    attachments
+    let paths = attachments
         .iter()
         .filter(|attachment| wisp_tools::image::is_supported_image(Path::new(attachment)))
         .map(|attachment| {
             let path = wisp_tools::safety::validate_file_path(root, attachment)?;
-            let result = wisp_tools::image::view_image(&path.to_string_lossy());
+            Ok((attachment, path))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let oversized = paths
+        .iter()
+        .filter_map(|(attachment, path)| {
+            wisp_tools::image::needs_resize(path)
+                .ok()
+                .filter(|needed| *needed)
+                .map(|_| (*attachment).clone())
+        })
+        .collect::<Vec<_>>();
+    if !oversized.is_empty()
+        && !request_image_resize_confirmation(
+            state,
+            app,
+            frame_id,
+            project_id,
+            format!(
+                "These images exceed 5 MiB and must be resized before they can be sent to the model: {}. The original files will not be changed. Fine details may be lost.",
+                oversized.join(", ")
+            ),
+        )
+        .await
+    {
+        return Err("Image resize was cancelled; no model request was sent.".into());
+    }
+    paths
+        .into_iter()
+        .map(|(attachment, path)| {
+            let result = if wisp_tools::image::needs_resize(&path)? {
+                wisp_tools::image::view_image_resized(&path.to_string_lossy())
+            } else {
+                wisp_tools::image::view_image(&path.to_string_lossy())
+            };
             let mut image = result.image.ok_or(result.content)?;
-            image.label = format!("Attached image: {attachment}");
+            image.label = format!("Attached image: {attachment}. {}", image.label);
             Ok(image)
         })
         .collect()
@@ -3314,21 +3940,25 @@ fn effective_api_key(new_key: Option<String>, stored_key: String) -> String {
     }
 }
 
-fn skill_paths(root: &std::path::Path) -> Vec<PathBuf> {
+fn skill_sources(root: &std::path::Path) -> Vec<(PathBuf, SkillSource)> {
     let mut paths = vec![];
     if let Some(b) = wisp_skills::bundled_dir() {
-        paths.push(b);
+        paths.push((b, SkillSource::Bundled));
     }
-    paths.push(root.join(".wisp").join("skills"));
+    paths.push((root.join(".wisp").join("skills"), SkillSource::Project));
     if let Some(home) = dirs::home_dir() {
-        paths.push(home.join(".wisp").join("skills"));
+        paths.push((home.join(".wisp").join("skills"), SkillSource::Global));
     }
     if let Ok(extra) = std::env::var("WISP_SKILLS_PATH") {
         for p in extra.split([':', ';']).filter(|s| !s.is_empty()) {
-            paths.push(PathBuf::from(p));
+            paths.push((PathBuf::from(p), SkillSource::Extra));
         }
     }
     paths
+}
+
+fn load_skill_index(root: &std::path::Path) -> SkillIndex {
+    SkillIndex::load_scoped(&skill_sources(root))
 }
 
 fn kernel_worker_path() -> PathBuf {
@@ -3353,6 +3983,10 @@ fn r_kernel_worker_path() -> PathBuf {
 struct ToolWiringResult {
     errors: Vec<String>,
     added_tools: Vec<String>,
+    /// Plugin ids attempted while building this Agent and any startup or
+    /// tools/list errors observed for each one. An empty list means the latest
+    /// attempt succeeded and clears an older diagnostic.
+    plugin_runtime_checks: HashMap<String, Vec<String>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3541,6 +4175,7 @@ async fn connect_plugin_mcp(
         .envs(&launch.env)
         .env("WISP_PLUGIN_ROOT", &launch.install_root)
         .env("CLAUDE_PLUGIN_ROOT", &launch.install_root);
+    wisp_tools::process::hide_console_async(&mut command);
     wisp_mcp::McpClient::launch_with_command(command).await
 }
 
@@ -3564,25 +4199,37 @@ async fn finish_custom_mcp_wiring(
     let mut set = tokio::task::JoinSet::new();
     let (plugin_launches, plugin_errors) =
         plugins::enabled_plugin_mcp_launches(store, project_id).await;
-    result.errors.extend(plugin_errors);
+    for error in plugin_errors {
+        result
+            .plugin_runtime_checks
+            .entry(error.plugin_id)
+            .or_default()
+            .push(error.message.clone());
+        result.errors.push(error.message);
+    }
     let mut next_index = 0usize;
     for launch in plugin_launches
         .into_iter()
         .filter(|launch| connector_allow.is_none_or(|allow| allow.contains(&launch.connector_id)))
     {
+        let plugin_id = launch.plugin_id.clone();
+        result
+            .plugin_runtime_checks
+            .entry(plugin_id.clone())
+            .or_default();
         let index = next_index;
         next_index += 1;
         set.spawn(async move {
             let name = launch.display_name.clone();
             let res = connect_plugin_mcp(&launch).await;
-            (index, name, true, res)
+            (index, name, Some(plugin_id), true, res)
         });
     }
     for (i, conn) in conns.into_iter().enumerate() {
         let index = next_index + i;
         set.spawn(async move {
             let res = connect_mcp(&conn).await;
-            (index, conn.name, false, res)
+            (index, conn.name, None, false, res)
         });
     }
     let mut results = Vec::new();
@@ -3591,8 +4238,8 @@ async fn finish_custom_mcp_wiring(
             results.push(r);
         }
     }
-    results.sort_by_key(|(i, _, _, _)| *i);
-    for (_, name, require_approval, res) in results {
+    results.sort_by_key(|(i, _, _, _, _)| *i);
+    for (_, name, plugin_id, require_approval, res) in results {
         match res {
             Ok(client) => match register_mcp_with_approval(
                 registry,
@@ -3602,9 +4249,29 @@ async fn finish_custom_mcp_wiring(
             .await
             {
                 Ok(names) => result.added_tools.extend(names),
-                Err(error) => result.errors.push(format!("MCP '{name}': {error}")),
+                Err(error) => {
+                    let message = format!("MCP '{name}': {error}");
+                    if let Some(plugin_id) = plugin_id {
+                        result
+                            .plugin_runtime_checks
+                            .entry(plugin_id)
+                            .or_default()
+                            .push(message.clone());
+                    }
+                    result.errors.push(message);
+                }
             },
-            Err(e) => result.errors.push(format!("MCP '{name}': {e}")),
+            Err(error) => {
+                let message = format!("MCP '{name}': {error}");
+                if let Some(plugin_id) = plugin_id {
+                    result
+                        .plugin_runtime_checks
+                        .entry(plugin_id)
+                        .or_default()
+                        .push(message.clone());
+                }
+                result.errors.push(message);
+            }
         }
     }
     result
@@ -3748,6 +4415,7 @@ async fn resolve_composer_references(
     let mut seen = HashSet::new();
     let mut artifact_lines = Vec::new();
     let mut skill_blocks = Vec::new();
+    let mut workflow_blocks = Vec::new();
     let mut context_lines = Vec::new();
     let mut runtime_lines = Vec::new();
 
@@ -3799,6 +4467,12 @@ async fn resolve_composer_references(
                     format!("Selected skill '{name}' is unavailable or disabled.")
                 })?;
                 skill_blocks.push(wisp_skills::render_skill(skill));
+            }
+            ComposerReferenceArg::Workflow { id } => {
+                if !seen.insert(format!("workflow:{id}")) {
+                    continue;
+                }
+                workflow_blocks.push(quick_actions::render_workflow_reference(store, id).await?);
             }
             ComposerReferenceArg::Context { id } => {
                 if !seen.insert(format!("context:{id}")) {
@@ -3865,6 +4539,7 @@ async fn resolve_composer_references(
             skill_blocks.join("\n\n")
         ));
     }
+    injections.extend(workflow_blocks);
     Ok(injections)
 }
 
@@ -4046,6 +4721,10 @@ async fn send_message_inner(
     mut workflow_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 ) -> Result<String, String> {
     let resume = resume.unwrap_or(false);
+    // Automatic delegation resume carries an owned workflow guard and uses the
+    // synthetic "main" route. It must preserve the window that launched the
+    // parent task; every direct/queued user turn may claim its actual window.
+    let user_routed_turn = !resume || workflow_guard.is_none();
     if !resume && message.trim().is_empty() {
         return Err("message is empty".into());
     }
@@ -4113,6 +4792,9 @@ async fn send_message_inner(
             }
             None => create_session_frame(&state.store, &ap.id).await?,
         };
+        if user_routed_turn {
+            state.set_notification_window(&frame_id, window_label);
+        }
         // Register cancellation before Reader fan-out so Stop can interrupt the
         // retrieval phase as well as the ACP turn that follows it.
         let runtime = {
@@ -4251,7 +4933,7 @@ async fn send_message_inner(
     }
     let vision_cfg = build_vision_provider_config(&state.store).await;
 
-    let max_context = state
+    let fallback_max_context = state
         .store
         .get_setting("max_context")
         .await
@@ -4288,12 +4970,31 @@ async fn send_message_inner(
         }
         None => create_session_frame(&state.store, &ap.id).await?,
     };
+    if user_routed_turn {
+        state.set_notification_window(&frame_id, window_label);
+    }
     // Deliberately no set_active_frame here: see the `AppState::active_frame`
     // doc — a turn writing view state races the user's session/project switch.
 
     let session_profile_id = models::session_profile_id(&state.store, &frame_id).await;
     let model_label = models::session_label(&state.store, &frame_id).await;
     let specialist = specialists::session_specialist(&state.store, &frame_id).await;
+    let max_context = match &specialist {
+        Some(specialist) => specialists::specialist_context_window(&state.store, specialist).await,
+        None => models::profile_context_window(&state.store, &session_profile_id)
+            .await
+            .unwrap_or(fallback_max_context as u64),
+    }
+    .try_into()
+    .unwrap_or(fallback_max_context);
+    if references.as_ref().is_some_and(|references| {
+        references
+            .iter()
+            .any(|reference| matches!(reference, ComposerReferenceArg::Workflow { .. }))
+    }) {
+        delegation_runtime::save_session_delegation_enabled(&state.store, &ap.id, &frame_id, true)
+            .await?;
+    }
     let delegation_enabled =
         delegation_runtime::session_delegation_enabled(&state.store, &frame_id).await;
     let plan_mode_enabled = plan_mode::session_plan_mode(&state.store, &frame_id).await;
@@ -4323,7 +5024,15 @@ async fn send_message_inner(
     let attached_images = if resume {
         Vec::new()
     } else {
-        load_image_attachments(&ap.root, attachments.as_deref().unwrap_or_default())?
+        load_image_attachments(
+            state,
+            &app,
+            &frame_id,
+            &ap.id,
+            &ap.root,
+            attachments.as_deref().unwrap_or_default(),
+        )
+        .await?
     };
 
     // Route on accepted send, not on eventual execution. In particular, a
@@ -4429,6 +5138,7 @@ async fn send_message_inner(
             load_memory_enabled(&state.store).await,
             vision_cfg.clone(),
         );
+        agent.set_auto_compact(load_auto_compact_enabled(&state.store).await);
         if specialist
             .as_ref()
             .is_some_and(|specialist| specialist.id == "scientific_illustrator")
@@ -4486,9 +5196,21 @@ async fn send_message_inner(
             state.run_manager.clone(),
             ap.id.clone(),
         )));
+        agent.add_tool(Box::new(method_search::PrepareMethodSearchTool::new(
+            state.store.clone(),
+            ap.id.clone(),
+            frame_id.clone(),
+        )));
         agent.add_tool(Box::new(research_graph::ResearchGraphTool::new(
             state.store.clone(),
             ap.id.clone(),
+        )));
+        agent.add_tool(Box::new(quick_actions::ExplainWorkflowTool::new(
+            state.store.clone(),
+        )));
+        agent.add_tool(Box::new(quick_actions::CreateWorkflowTool::new(
+            state.store.clone(),
+            skills.clone(),
         )));
         agent.add_tool(Box::new(specialist_tool::SaveSpecialistTool {
             store: state.store.clone(),
@@ -4568,12 +5290,28 @@ async fn send_message_inner(
             connector_allow.as_ref(),
         )
         .await;
+        {
+            let mut observed = state.plugin_runtime_errors.lock().unwrap();
+            let project_errors = observed.entry(ap.id.clone()).or_default();
+            for (plugin_id, errors) in &wiring.plugin_runtime_checks {
+                if errors.is_empty() {
+                    project_errors.remove(plugin_id);
+                } else {
+                    project_errors.insert(plugin_id.clone(), errors.clone());
+                }
+            }
+        }
         if !wiring.errors.is_empty() {
             state.bootstrap.lock().unwrap().errors.extend(wiring.errors);
         }
         *guard = Some(agent);
     }
     let agent = guard.as_mut().unwrap();
+    apply_live_agent_settings(
+        agent,
+        max_iter,
+        load_auto_compact_enabled(&state.store).await,
+    );
     // InterruptReplace (#410): the user stopped the previous turn because it
     // went the wrong way — drop that turn (its user message included) from the
     // model context before running the replacement. Mirrors /compact: only the
@@ -4614,15 +5352,19 @@ async fn send_message_inner(
                         format!("compact: persisting the rewritten context failed: {e}")
                     })?;
                 rt.set_last_seq(agent.ctx.messages.len() as i64);
-                emit_agent_event(
-                    &app,
-                    AgentEvent::Compaction {
-                        frame_id: frame_id.clone(),
-                        before,
-                        after,
-                        strategy: "manual".into(),
-                    },
-                );
+                let event = AgentEvent::Compaction {
+                    frame_id: frame_id.clone(),
+                    before,
+                    after,
+                    strategy: "manual".into(),
+                };
+                let mut event_seq = state
+                    .store
+                    .next_session_ui_event_seq(&frame_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                append_ui_event(&state.store, &frame_id, &mut event_seq, event.clone()).await;
+                emit_agent_event(&app, event);
                 emit_agent_event(
                     &app,
                     AgentEvent::Done {
@@ -4848,29 +5590,48 @@ async fn send_message_inner(
         (handle, tx)
     };
 
+    let (live_event_handle, live_event_tx) = {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
+        let app = app.clone();
+        let handle = tokio::spawn(coalesce_live_agent_events(
+            rx,
+            LIVE_EVENT_FLUSH_INTERVAL,
+            move |event| emit_agent_event_to_surfaces(&app, event),
+        ));
+        (handle, tx)
+    };
+
     let output = TauriOutput {
         app: app.clone(),
         frame_id: frame_id.clone(),
+        model: model.clone(),
         project_id: ap.id.clone(),
+        project_root: ap.root.clone(),
+        store: state.store.clone(),
+        resource_leases: state.resource_leases.clone(),
+        cancel: rt.cancel.clone(),
         device_hub: state.device_hub.clone(),
         confirms: state.confirms.clone(),
         awaiting_confirm: state.awaiting_confirm.clone(),
         approvals: state.approvals.clone(),
         plan_mode: plan_mode_enabled,
         approval_grants: state.approval_grants.clone(),
+        full_permission_sessions: state.full_permission_sessions.clone(),
         persist: Some(persist_tx),
         ui_events: Some(ui_event_tx),
+        live_events: Some(live_event_tx),
         message_seq: std::sync::atomic::AtomicI64::new(start_seq),
         prov: Some(prov_tx),
     };
 
     let turn_start = agent.ctx.messages.len();
+    let compaction_revision = agent.ctx.compaction_revision();
     // Re-stated every turn: the session may have been switched to a different
     // model since the last one, and images already in history must follow the
     // model that is about to receive them, not the one that accepted them.
     agent.ctx.supports_vision = primary_supports_vision;
     state.running_turns.lock().await.insert(frame_id.clone());
-    let result = if resume {
+    let mut result = if resume {
         agent
             .run_resume(&output, Some(&rt.cancel), Some(&rt.pending_guidance))
             .await
@@ -4920,6 +5681,14 @@ async fn send_message_inner(
     // Close the persist channel and wait for the task to flush; its final seq is
     // the authoritative persisted count.
     drop(output);
+    // Drain the live coalescer before the direct Done/Error emit below so the
+    // final buffered deltas cannot arrive after the turn boundary.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), live_event_handle)
+        .await
+        .is_err()
+    {
+        tracing::warn!("live event coalescer did not finish cleanly");
+    }
     if tokio::time::timeout(std::time::Duration::from_secs(5), ui_event_handle)
         .await
         .is_err()
@@ -4934,6 +5703,19 @@ async fn send_message_inner(
         }
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(10), prov_handle).await;
+    if agent.ctx.compaction_revision() != compaction_revision {
+        if let Err(error) = state
+            .store
+            .replace_messages(&frame_id, &agent.ctx.messages)
+            .await
+        {
+            result = Err(anyhow::anyhow!(
+                "automatic compact: persisting the rewritten context failed: {error}"
+            ));
+        } else {
+            rt.set_last_seq(agent.ctx.messages.len() as i64);
+        }
+    }
     drop(guard);
     // After the persist flush so the seen snapshot covers the final messages.
     mark_seen_if_viewed(&state, &frame_id).await;
@@ -5131,19 +5913,31 @@ fn message_uses_resource_bindings(message: &Message) -> bool {
 #[tauri::command]
 async fn stop_agent(state: State<'_, AppState>, session_id: Option<String>) -> Result<(), String> {
     // Cancel only the named session's turn; other conversations keep running.
-    let targets: Vec<Arc<SessionRuntime>> = match session_id.as_deref().filter(|s| !s.is_empty()) {
-        Some(id) => state
-            .sessions
-            .lock()
-            .await
-            .get(id)
-            .cloned()
-            .into_iter()
-            .collect(),
-        None => state.sessions.lock().await.values().cloned().collect(),
-    };
-    for rt in targets {
+    let targets: Vec<(String, Arc<SessionRuntime>)> =
+        match session_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(id) => state
+                .sessions
+                .lock()
+                .await
+                .get(id)
+                .cloned()
+                .map(|runtime| (id.to_string(), runtime))
+                .into_iter()
+                .collect(),
+            None => state
+                .sessions
+                .lock()
+                .await
+                .iter()
+                .map(|(id, runtime)| (id.clone(), runtime.clone()))
+                .collect(),
+        };
+    for (id, rt) in targets {
         rt.cancel.store(true, Ordering::Relaxed);
+        // Wake an agent suspended on the async approval receiver. The loop
+        // observes the cancel flag after the denied tool result and exits
+        // instead of leaving the Stop button waiting forever.
+        approval_commands::cancel_pending_confirmation(&state, &id);
     }
     if let Some(id) = session_id.as_deref().filter(|id| !id.is_empty()) {
         for child_frame_id in state
@@ -5670,6 +6464,78 @@ async fn review_session(
     out
 }
 
+fn parse_follow_up_questions(raw: &str) -> Result<Vec<String>, String> {
+    let start = raw.find('[').ok_or("Model did not return a JSON array.")?;
+    let end = raw.rfind(']').ok_or("Model did not return a JSON array.")?;
+    let values: Vec<String> = serde_json::from_str(&raw[start..=end])
+        .map_err(|error| format!("Invalid follow-up question response: {error}"))?;
+    let mut questions = Vec::with_capacity(3);
+    for value in values {
+        let question = value.trim();
+        if !question.is_empty() && !questions.iter().any(|item| item == question) {
+            questions.push(question.to_string());
+        }
+        if questions.len() == 3 {
+            break;
+        }
+    }
+    (questions.len() == 3)
+        .then_some(questions)
+        .ok_or_else(|| "Model must return exactly three distinct follow-up questions.".into())
+}
+
+/// Suggest three next questions without modifying the session transcript.
+#[tauri::command]
+async fn generate_follow_up_questions(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Vec<String>, String> {
+    if !state
+        .store
+        .get_setting("follow_up_questions")
+        .await
+        .ok()
+        .flatten()
+        .map(|value| value == "true")
+        .unwrap_or(true)
+    {
+        return Ok(Vec::new());
+    }
+    let messages = state
+        .store
+        .load_messages(&session_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let specialist = specialists::session_specialist(&state.store, &session_id).await;
+    let (provider, api_url, model, api_key, max_tokens, reasoning_effort) = match specialist {
+        Some(ref specialist) if !specialist.model_id.trim().is_empty() => {
+            specialists::specialist_llm(&state.store, specialist).await
+        }
+        _ => load_session_settings(&state.store, &session_id).await,
+    };
+    let llm = wisp_llm::build(build_provider_config(
+        &provider,
+        &api_url,
+        &api_key,
+        &model,
+        max_tokens.min(512),
+        &reasoning_effort,
+    )?);
+    let completion = llm
+        .complete(
+            &[
+                Message::system(
+                    "Suggest exactly three concise, useful questions the user could ask next. Return only a JSON array of three strings. Do not answer them.",
+                ),
+                Message::user(review::serialize_transcript(&messages)),
+            ],
+            &[],
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    parse_follow_up_questions(&completion.content)
+}
+
 fn branch_title(raw: Option<&str>) -> Option<String> {
     let t = raw.map(str::trim).filter(|s| !s.is_empty())?;
     let short: String = t.chars().take(64).collect();
@@ -5947,14 +6813,244 @@ fn inherit_user_path() {
     }
 }
 
+/// A `setup` phase slower than this keeps the window blank long enough for a
+/// user to notice, so the breakdown is logged as a warning instead of info.
+const SLOW_STARTUP_TOTAL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn process_elapsed_ms() -> u128 {
+    PROCESS_START
+        .get()
+        .map(|start| start.elapsed().as_millis())
+        .unwrap_or_default()
+}
+
+/// What a blank-window report needs to be actionable, in plain milliseconds:
+/// how long `setup` blocked the event loop and where, when the main webview
+/// actually finished loading its page (the moment the white screen ends), and
+/// how long the deferred sweeps ran. Carries no paths, names or user data, so
+/// it can go straight into an issue draft.
+#[derive(Default, Clone)]
+struct StartupReport {
+    setup: String,
+    window_ready_ms: Option<u128>,
+    deferred_ms: Option<u128>,
+}
+
+impl StartupReport {
+    fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.setup.is_empty() {
+            parts.push(self.setup.clone());
+        }
+        if let Some(ms) = self.window_ready_ms {
+            parts.push(format!("window_ready={ms}ms"));
+        }
+        if let Some(ms) = self.deferred_ms {
+            parts.push(format!("deferred={ms}ms"));
+        }
+        parts.join(" ")
+    }
+}
+
+static STARTUP_REPORT: StdMutex<StartupReport> = StdMutex::new(StartupReport {
+    setup: String::new(),
+    window_ready_ms: None,
+    deferred_ms: None,
+});
+
+fn update_startup_report(update: impl FnOnce(&mut StartupReport)) {
+    if let Ok(mut report) = STARTUP_REPORT.lock() {
+        update(&mut report);
+    }
+}
+
+pub(crate) fn startup_report_summary() -> String {
+    STARTUP_REPORT
+        .lock()
+        .map(|report| report.summary())
+        .unwrap_or_default()
+}
+
+/// Windows creates the main WebView2 before `setup` runs but cannot service it
+/// until the event loop pumps messages, so everything `setup` does on the way
+/// to the first paint is time the user spends looking at a blank window. Record
+/// each phase that still has to happen there so a slow launch names its cause
+/// instead of being an unexplained white screen.
+#[derive(Default)]
+struct StartupTimeline {
+    phases: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl StartupTimeline {
+    fn record<T>(&mut self, phase: &'static str, work: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let value = work();
+        self.phases.push((phase, started.elapsed()));
+        value
+    }
+
+    fn total(&self) -> std::time::Duration {
+        self.phases.iter().map(|(_, elapsed)| *elapsed).sum()
+    }
+
+    /// `total=…ms phase=…ms …`, slowest phase first.
+    fn summary(&self) -> String {
+        let mut phases = self.phases.clone();
+        phases.sort_by(|left, right| right.1.cmp(&left.1));
+        std::iter::once(format!("total={}ms", self.total().as_millis()))
+            .chain(
+                phases
+                    .into_iter()
+                    .map(|(phase, elapsed)| format!("{phase}={}ms", elapsed.as_millis())),
+            )
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Log the breakdown and keep it for `get_bootstrap_status`, so a user who
+    /// cannot find a log file can still hand over the numbers from the
+    /// in-app issue report.
+    fn finish(self) {
+        let summary = self.summary();
+        if self.total() >= SLOW_STARTUP_TOTAL {
+            tracing::warn!(target: "wisp", %summary, "slow startup blocked the first paint");
+        } else {
+            tracing::info!(target: "wisp", %summary, "startup finished");
+        }
+        update_startup_report(|report| report.setup = summary);
+    }
+}
+
+/// Windows release builds have no console, so tracing output went to a sink and
+/// a launch problem on a user machine left nothing to read. Keep the latest
+/// launch in a log file next to the database instead.
+#[cfg(all(not(debug_assertions), target_os = "windows"))]
+#[derive(Clone)]
+struct SharedLogFile(Arc<StdMutex<std::fs::File>>);
+
+#[cfg(all(not(debug_assertions), target_os = "windows"))]
+impl SharedLogFile {
+    fn create() -> Option<Self> {
+        let dir = dirs::data_dir()?
+            .join("science.wisp-science")
+            .join("wisp-science")
+            .join("logs");
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("wisp.log");
+        // Someone hitting a slow launch restarts the app before asking for
+        // help, so the run that has to be explained is always the previous
+        // one. Keep it.
+        let _ = std::fs::rename(&path, dir.join("wisp.previous.log"));
+        let file = std::fs::File::create(path).ok()?;
+        Some(Self(Arc::new(StdMutex::new(file))))
+    }
+}
+
+#[cfg(all(not(debug_assertions), target_os = "windows"))]
+impl std::io::Write for SharedLogFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut file = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
+        std::io::Write::write(&mut *file, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut file = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("log file lock poisoned"))?;
+        std::io::Write::flush(&mut *file)
+    }
+}
+
+/// Startup work whose result nobody can see until the app is already usable:
+/// crash recovery sweeps, the scratch sandbox purge, and the extra windows a
+/// previous session left open. Each of these can take seconds to minutes (a
+/// sandbox purge walks a directory tree, every restored window boots its own
+/// WebView2), so they run after `setup` hands the event loop back.
+fn spawn_deferred_startup(
+    app: &tauri::AppHandle,
+    orphans: scratch_commands::OrphanScratchProjects,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let started = std::time::Instant::now();
+        let (store, run_manager) = {
+            let state = app.state::<AppState>();
+            (state.store.clone(), state.run_manager.clone())
+        };
+
+        scratch_commands::purge_orphan_scratch_projects(&store, orphans).await;
+        if let Err(error) = store.recover_stale_publication_freezes(i64::MAX).await {
+            tracing::warn!(target: "wisp", %error, "failed to recover interrupted Publication freezes");
+        }
+        match store.recover_interrupted_method_search_runs().await {
+            Ok(paused) if paused > 0 => {
+                tracing::warn!(target: "wisp", paused, "paused interrupted method searches for explicit resume");
+            }
+            Err(error) => {
+                tracing::warn!(target: "wisp", %error, "failed to checkpoint interrupted method searches");
+            }
+            _ => {}
+        }
+        if let Err(error) = run_manager.recover(&store).await {
+            tracing::warn!(target: "wisp", %error, "failed to recover incomplete runs");
+        }
+        match store.recover_interrupted_agent_workflows().await {
+            Ok((attempts, workflows)) if workflows > 0 => {
+                tracing::warn!(target: "wisp", attempts, workflows, "recovered interrupted Agent workflows");
+            }
+            Err(error) => {
+                tracing::warn!(target: "wisp", %error, "failed to recover interrupted Agent workflows");
+            }
+            _ => {}
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let pet_enabled = store
+                .get_setting("pet_enabled")
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|value| value == "true");
+            if let Err(error) = desktop_lifecycle::sync_pet_window(&app, pet_enabled) {
+                tracing::warn!(target: "wisp", %error, "failed to initialize pet window");
+            }
+        }
+
+        // Restore the project windows open when the app last quit (#52). The
+        // "main" window comes from tauri.conf; these are the extra per-project
+        // ones. A project that was since deleted simply fails to spawn.
+        for id in project_commands::persisted_windows(&store).await {
+            let state = app.state::<AppState>();
+            let _ = project_commands::spawn_project_window(&app, state.inner(), &id, None).await;
+        }
+        let ms = started.elapsed().as_millis();
+        update_startup_report(|report| report.deferred_ms = Some(ms));
+        tracing::info!(target: "wisp", ms = ms as u64, "deferred startup finished");
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = PROCESS_START.set(std::time::Instant::now());
     inherit_user_path();
     let filter = tracing_subscriber::EnvFilter::from_default_env()
         .add_directive("wisp=info".parse().unwrap());
     let subscriber = tracing_subscriber::fmt().with_env_filter(filter);
     #[cfg(all(not(debug_assertions), target_os = "windows"))]
-    subscriber.with_writer(std::io::sink).init();
+    match SharedLogFile::create() {
+        Some(log) => subscriber
+            .with_ansi(false)
+            .with_writer(move || log.clone())
+            .init(),
+        None => subscriber.with_writer(std::io::sink).init(),
+    }
     #[cfg(not(all(not(debug_assertions), target_os = "windows")))]
     subscriber.init();
 
@@ -5983,7 +7079,28 @@ pub fn run() {
             tauri::WindowEvent::Destroyed => record_window_focus(window.label(), false),
             _ => {}
         })
+        // The blank window ends when the main webview finishes loading its
+        // page, which is the number a "白屏很久" report actually needs: a small
+        // `setup` total next to a huge `window_ready` moves the search from the
+        // backend to WebView2 and asset loading.
+        .on_page_load(|webview, payload| {
+            if webview.label() != "main"
+                || !matches!(payload.event(), tauri::webview::PageLoadEvent::Finished)
+            {
+                return;
+            }
+            let ms = process_elapsed_ms();
+            let first = STARTUP_REPORT
+                .lock()
+                .map(|report| report.window_ready_ms.is_none())
+                .unwrap_or_default();
+            if first {
+                update_startup_report(|report| report.window_ready_ms = Some(ms));
+                tracing::info!(target: "wisp", ms = ms as u64, "main window finished loading");
+            }
+        })
         .setup(move |app| {
+            let mut startup = StartupTimeline::default();
             if let Ok(res) = app.path().resource_dir() {
                 wisp_paths::set_resource_root(res);
             }
@@ -5994,16 +7111,25 @@ pub fn run() {
                 .join("wisp-science");
             std::fs::create_dir_all(&app_data).expect("create app data dir");
             let db_path = app_data.join("wisp.sqlite");
-            let store = tauri::async_runtime::block_on(Store::open(&db_path)).expect("open store");
-            tauri::async_runtime::block_on(models::load_custom_credentials(&store))
-                .expect("load custom credentials");
-            let library = tauri::async_runtime::block_on(LibraryStore::open(
-                &app_data.join("library.sqlite"),
-            ))
-            .expect("open global library");
+            let store = startup.record("store", || {
+                tauri::async_runtime::block_on(Store::open(&db_path)).expect("open store")
+            });
+            let orphan_scratch = startup.record("scratch_scan", || {
+                tauri::async_runtime::block_on(scratch_commands::collect_orphan_scratch_projects(
+                    &store, &app_data,
+                ))
+            });
+            startup.record("credentials", || {
+                tauri::async_runtime::block_on(models::load_custom_credentials(&store))
+                    .expect("load custom credentials")
+            });
+            let library = startup.record("library", || {
+                tauri::async_runtime::block_on(LibraryStore::open(
+                    &app_data.join("library.sqlite"),
+                ))
+                .expect("open global library")
+            });
             let run_manager = run_context::RunManager::new();
-            tauri::async_runtime::block_on(run_manager.recover(&store))
-                .expect("recover incomplete runs");
             let runtime_manager = wisp_runtime::RuntimeManager::new(Arc::new(
                 runtime_launcher::TauriRuntimeLauncher::new(
                     store.clone(),
@@ -6019,7 +7145,7 @@ pub fn run() {
                 install_macos_app_menu(app.handle(), &locale).expect("install macOS app menu");
             }
 
-            let (active_id, ws) = tauri::async_runtime::block_on(async {
+            let (active_id, ws) = startup.record("active_project", || tauri::async_runtime::block_on(async {
                 // Legacy single-workspace installs stored one global `workspace_dir`
                 // setting. Backfill the `default` project's dir from it (or the
                 // platform default) so its existing sessions stay reachable. Env
@@ -6051,7 +7177,7 @@ pub fn run() {
                     .flatten()
                     .unwrap_or_else(|| ("Workspace".into(), legacy_ws.clone()));
                 (active_id, dir)
-            });
+            }));
 
             // Env override wins for the active root only (dev escape hatch; not persisted).
             let default_workspace = app
@@ -6073,32 +7199,30 @@ pub fn run() {
                     .unwrap_or_default(),
             );
 
-            let skills = Arc::new(SkillIndex::load(&skill_paths(&root)));
+            let skills = Arc::new(startup.record("skills", || load_skill_index(&root)));
             let memory = Arc::new(MemoryManager::new(&root));
-            let bootstrap = StdMutex::new(app_commands::initial_bootstrap(&root, skills.all().len()));
-            let approvals = Arc::new(StdRwLock::new(tauri::async_runtime::block_on(
-                build_approval_policy(&store),
-            )));
-            let approval_grants = Arc::new(StdMutex::new(tauri::async_runtime::block_on(
-                load_approval_grants(&store),
-            )));
+            let bootstrap = StdMutex::new(startup.record("tool_probe", || {
+                app_commands::initial_bootstrap(&root, skills.all().len())
+            }));
+            let approvals = Arc::new(StdRwLock::new(startup.record("approvals", || {
+                tauri::async_runtime::block_on(build_approval_policy(&store))
+            })));
+            let approval_grants = Arc::new(StdMutex::new(startup.record("approval_grants", || {
+                tauri::async_runtime::block_on(load_approval_grants(&store))
+            })));
+            let full_permission_sessions = Arc::new(StdRwLock::new(HashSet::new()));
             let browser_extension_dir = wisp_paths::browser_extension_dir()
                 .unwrap_or_else(|| wisp_paths::resource_root().join("browser-extension"));
-            let browser_bridge = tauri::async_runtime::block_on(
-                browser_bridge::BrowserBridge::start(browser_extension_dir),
-            );
+            let browser_bridge = startup.record("browser_bridge", || {
+                tauri::async_runtime::block_on(browser_bridge::BrowserBridge::start(
+                    browser_extension_dir,
+                ))
+            });
             let device_hub = Arc::new(device_hub::DeviceHub::default());
             let device_bridge = Arc::new(device_bridge::DeviceBridge::new(
                 device_hub.clone(),
                 store.clone(),
             ));
-            if let Ok((attempts, workflows)) = tauri::async_runtime::block_on(
-                store.recover_interrupted_agent_workflows(),
-            ) {
-                if workflows > 0 {
-                    tracing::warn!(target: "wisp", attempts, workflows, "recovered interrupted Agent workflows");
-                }
-            }
             let state = AppState {
                 app_data,
                 store,
@@ -6124,24 +7248,19 @@ pub fn run() {
                 running_turns: tokio::sync::Mutex::new(HashSet::new()),
                 completion_dispatches: tokio::sync::Mutex::new(HashSet::new()),
                 project_activity: StdMutex::new(HashMap::new()),
+                resource_leases: resource_leases::ProjectResourceCoordinator::default(),
                 active_frame: std::sync::RwLock::new(HashMap::new()),
+                notification_window: std::sync::RwLock::new(HashMap::new()),
                 confirms: Arc::new(StdMutex::new(HashMap::new())),
                 awaiting_confirm: Arc::new(StdMutex::new(HashSet::new())),
                 approvals,
                 approval_grants,
+                full_permission_sessions,
                 bootstrap,
+                plugin_runtime_errors: StdMutex::new(HashMap::new()),
                 reviewing: Arc::new(StdMutex::new(HashSet::new())),
+                scratch: std::sync::RwLock::new(HashMap::new()),
             };
-            #[cfg(target_os = "windows")]
-            let pet_enabled = tauri::async_runtime::block_on(async {
-                state
-                    .store
-                    .get_setting("pet_enabled")
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|value| value == "true")
-            });
             app.manage(state);
             app.manage(app_updates::PendingAppUpdate::default());
             app.manage(terminal_sessions::TerminalManager::new());
@@ -6163,10 +7282,9 @@ pub fn run() {
             set_dev_flag(app.handle());
             #[cfg(target_os = "windows")]
             {
-                desktop_lifecycle::install_windows_shell(app)?;
-                if let Err(error) = desktop_lifecycle::sync_pet_window(app.handle(), pet_enabled) {
-                    tracing::warn!(target: "wisp", %error, "failed to initialize pet window");
-                }
+                startup.record("windows_shell", || {
+                    desktop_lifecycle::install_windows_shell(app)
+                })?;
                 if let Some(window) = app.get_webview_window("main") {
                     let _ = window.set_decorations(false);
                     let _ = window.set_shadow(true);
@@ -6190,28 +7308,14 @@ pub fn run() {
                     }
                 });
             }
-            // Restore the project windows open when the app last quit (#52). The
-            // "main" window comes from tauri.conf; these are the extra per-project
-            // ones. A project that was since deleted simply fails to spawn.
-            {
-                let handle = app.handle().clone();
-                let ids = tauri::async_runtime::block_on(async {
-                    project_commands::persisted_windows(&handle.state::<AppState>().store).await
-                });
-                for id in ids {
-                    let handle = app.handle().clone();
-                    tauri::async_runtime::block_on(async {
-                        let st = handle.state::<AppState>();
-                        let _ = project_commands::spawn_project_window(&handle, st.inner(), &id, None).await;
-                    });
-                }
-            }
+            spawn_deferred_startup(app.handle(), orphan_scratch);
             // Dev runs the bare debug binary, which does not grab focus on macOS.
             // release launches from the .app bundle and activates normally.
             #[cfg(debug_assertions)]
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_focus();
             }
+            startup.finish();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -6271,7 +7375,22 @@ pub fn run() {
             ask_agent_once::cancel_ask_agent_once,
             ask_agent_once::save_ask_agent_once_artifact,
             ask_agent_once::record_ask_agent_once_decision,
+            method_search::prepare_method_search,
+            method_search::get_method_search_run,
+            method_search::pause_method_search,
+            method_search::start_method_search,
+            method_search::resume_method_search,
+            method_search::cancel_method_search,
+            quick_actions::list_quick_actions,
+            quick_actions::list_workflow_templates,
+            quick_actions::save_quick_action,
+            quick_actions::remove_quick_action,
+            quick_actions::save_workflow_template,
+            quick_actions::remove_workflow_template,
+            quick_actions::run_quick_action,
+            skill_portfolio::plan_skill_portfolio,
             review_session,
+            generate_follow_up_questions,
             side_chat,
             context_probe::probe_execution_context,
             runtime_launcher::update_execution_context_interpreters,
@@ -6291,6 +7410,8 @@ pub fn run() {
             terminal_sessions::resize_terminal,
             terminal_sessions::close_terminal,
             session_commands::new_session,
+            scratch_commands::start_scratch_chat,
+            scratch_commands::close_scratch_chat,
             session_commands::branch_session,
             session_commands::list_sessions_page,
             runtime_commands::list_execution_contexts,
@@ -6315,11 +7436,13 @@ pub fn run() {
             session_commands::list_recent_sessions,
             project_commands::list_projects,
             app_commands::pick_directory,
+            app_commands::pick_executable_file,
             app_commands::download_file,
             app_commands::export_text_file,
             app_commands::import_json_file,
             export_session,
             debug_request::export_debug_request,
+            debug_request::get_context_usage_details,
             project_transfer::export_project,
             project_transfer::import_project,
             codex_import::list_codex_sessions,
@@ -6338,11 +7461,22 @@ pub fn run() {
             project_commands::delete_project,
             project_commands::get_project_settings,
             project_commands::update_project,
+            publication_commands::get_publication_workspace,
+            publication_commands::create_publication_workspace,
+            publication_commands::save_publication_item,
+            publication_commands::bind_publication_evidence,
+            publication_commands::update_publication_evidence_binding,
+            publication_commands::clone_publication_revision,
+            publication_commands::save_publication_waiver,
+            publication_commands::verify_publication_revision,
+            publication_capsule::build_publication_capsule,
+            publication_freeze::freeze_publication_revision,
             session_commands::load_session,
             session_commands::rewind_session,
             turn_undo::preview_turn_undo,
             turn_undo::undo_turn,
             skill_commands::list_skills,
+            skill_commands::reload_skills,
             skill_commands::set_skill_tags,
             skill_commands::set_skills_enabled,
             skill_commands::set_skill_enabled,
@@ -6359,12 +7493,15 @@ pub fn run() {
             seed::load_demo_cmd,
             approval_commands::confirm_response,
             approval_commands::list_approval_grants,
+            approval_commands::get_session_full_permission,
             approval_commands::revoke_approval_grant,
             approval_commands::revoke_all_approval_grants,
+            approval_commands::set_session_full_permission,
             settings_commands::get_settings,
             settings_commands::set_settings,
             settings_commands::get_storage_usage,
             settings_commands::get_token_usage,
+            settings_commands::get_session_token_usage,
             settings_commands::credential_status,
             settings_commands::set_credential,
             settings_commands::list_custom_credentials,
@@ -6466,6 +7603,16 @@ pub fn run() {
                 macos_exit_in_progress.store(true, Ordering::SeqCst);
             }
             if matches!(_event, tauri::RunEvent::Exit) {
+                let store = _app.state::<AppState>().store.clone();
+                match tauri::async_runtime::block_on(store.pause_method_searches_for_shutdown()) {
+                    Ok(paused) if paused > 0 => {
+                        tracing::info!(target: "wisp", paused, "checkpointed method searches for shutdown");
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::error!(target: "wisp", %error, "failed to pause method searches during shutdown");
+                    }
+                }
                 let device_bridge = _app.state::<AppState>().device_bridge.clone();
                 tauri::async_runtime::block_on(device_bridge.stop());
                 let runtime_manager = _app.state::<AppState>().runtime_manager.clone();

@@ -3,18 +3,47 @@ use super::app_updates::{update_check_from_release, GithubRelease};
 use super::desktop_lifecycle::{should_activate_workspace_window, should_hide_workspace_on_close};
 use super::session_commands::transcript_page_items;
 use super::{
-    branch_title, copy_dir_recursive, enable_referenced_contexts, events_to_items,
-    merge_pending_ui_event, message_uses_resource_bindings, messages_to_items,
-    parse_disabled_skills, parse_enabled_skill_names, parse_skill_tags, persist_ui_events,
-    resolve_acp_artifact_references, resolve_composer_references, resolve_reader_references,
-    resolve_review_backend, resolve_workspace, selected_acp_participant, session_runtime_status,
+    branch_title, coalesce_live_agent_events, copy_dir_recursive, enable_referenced_contexts,
+    events_to_items, merge_pending_ui_event, message_uses_resource_bindings, messages_to_items,
+    parse_disabled_skills, parse_enabled_skill_names, parse_follow_up_questions, parse_skill_tags,
+    persist_ui_events, receive_confirm_decision, resolve_acp_artifact_references,
+    resolve_composer_references, resolve_reader_references, resolve_review_backend,
+    resolve_workspace, selected_acp_participant, session_runtime_status,
     should_hide_app_on_macos_close, should_persist_ui_event, side_chat_prompt, user_message_start,
     AgentEvent, ComposerReferenceArg, McpConnection, McpHttpAuth, McpTransport, QueuedItem,
-    SessionRuntime, MAX_PENDING_UI_EVENT_BYTES,
+    SessionRuntime, SkillInfo, StartupReport, StartupTimeline, MAX_PENDING_UI_EVENT_BYTES,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
+
+#[tokio::test]
+async fn native_confirmation_waits_for_an_explicit_response() {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let decision = receive_confirm_decision(receiver);
+    tokio::pin!(decision);
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), &mut decision)
+            .await
+            .is_err(),
+        "an unanswered permission request must remain blocked"
+    );
+    sender.send(wisp_tools::ConfirmDecision::Approved).unwrap();
+    assert_eq!(decision.await, wisp_tools::ConfirmDecision::Approved);
+}
+
+#[test]
+fn resource_conflict_confirmation_has_dedicated_ui_payload_and_no_saved_grant() {
+    let message = format!(
+        "{}Analysis · abc123 is using `plot.R`. Approve to wait.",
+        super::resource_leases::CONFIRM_PREFIX
+    );
+    let (tool, preview) = super::parse_confirm_payload(&message);
+    assert_eq!(tool, super::resource_leases::CONFIRM_TOOL);
+    assert!(preview.contains("plot.R"));
+    assert!(super::approval_grant_key(&message).is_none());
+}
 
 #[test]
 fn acp_participant_reference_accepts_one_stable_profile_id() {
@@ -114,23 +143,33 @@ fn mcp_app_instance_id_carries_its_session() {
 }
 
 #[test]
-fn image_attachments_are_loaded_for_model_input() {
+fn image_helper_loads_supported_extension_for_model_input() {
     let root = std::env::temp_dir().join(format!("wisp_message_images_{}", uuid::Uuid::new_v4()));
     let uploads = root.join("uploads");
     std::fs::create_dir_all(&uploads).unwrap();
     std::fs::write(uploads.join("plot.PNG"), b"image bytes").unwrap();
     std::fs::write(uploads.join("notes.txt"), b"notes").unwrap();
 
-    let images = super::load_image_attachments(
-        &root,
-        &["uploads/plot.PNG".into(), "uploads/notes.txt".into()],
-    )
-    .unwrap();
+    // Small images do not need the UI confirmation path; exercise the shared
+    // loader directly through its image helper here.
+    let result = wisp_tools::image::view_image(&uploads.join("plot.PNG").to_string_lossy());
+    let images = vec![result.image.unwrap()];
 
     assert_eq!(images.len(), 1);
-    assert_eq!(images[0].label, "Attached image: uploads/plot.PNG");
     assert!(images[0].data_url.starts_with("data:image/png;base64,"));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn image_resize_confirmation_has_dedicated_card_kind() {
+    assert_eq!(
+        super::parse_confirm_payload(&format!(
+            "{}Resize {}",
+            wisp_tools::image::RESIZE_CONFIRM_PREFIX,
+            "plot.png"
+        )),
+        ("image_resize".into(), "Resize plot.png".into())
+    );
 }
 
 #[test]
@@ -161,6 +200,34 @@ fn configured_image_generation_tool_is_available_without_a_specialist() {
     );
 
     assert!(agent.tools.get("generate_image").is_some());
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn live_agent_settings_refresh_max_iter_on_reused_agent() {
+    // Mid-session Settings changes must not stay stuck at construction time.
+    let root = std::env::temp_dir().join(format!("wisp_live_max_iter_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let skills = Arc::new(wisp_skills::SkillIndex::load(&[]));
+    let memory = Arc::new(wisp_core::MemoryManager::new(&root));
+    let mut agent = wisp_core::Agent::new(
+        wisp_llm::ProviderConfig::openai("http://127.0.0.1:9/v1", "sk-chat-test", "chat-model"),
+        skills,
+        memory,
+        root.clone(),
+        128_000,
+        100,
+        false,
+        None,
+    );
+    assert_eq!(agent.max_iter, 100);
+
+    super::apply_live_agent_settings(&mut agent, 0, true);
+    assert_eq!(agent.max_iter, 0);
+
+    super::apply_live_agent_settings(&mut agent, 50, false);
+    assert_eq!(agent.max_iter, 50);
+
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -439,17 +506,66 @@ fn persisted_ui_events_keep_live_step_order_and_boundaries() {
 }
 
 #[test]
+fn persisted_ui_events_restore_native_plan_and_question_cards() {
+    let frame_id = "f".to_string();
+    let events = vec![
+        AgentEvent::ToolCall {
+            frame_id: frame_id.clone(),
+            name: wisp_tools::plan::PROPOSE_PLAN.into(),
+            preview: "1 steps".into(),
+        },
+        AgentEvent::ToolResult {
+            frame_id: frame_id.clone(),
+            name: wisp_tools::plan::PROPOSE_PLAN.into(),
+            ok: true,
+            content: r#"{"v":1,"source":"native","entries":[{"content":"Fix replay","status":"pending","priority":"high"}]}"#.into(),
+            duration_ms: 1,
+        },
+        AgentEvent::ToolCall {
+            frame_id: frame_id.clone(),
+            name: wisp_tools::ask_user::ASK_USER.into(),
+            preview: "Which option?".into(),
+        },
+        AgentEvent::ToolResult {
+            frame_id,
+            name: wisp_tools::ask_user::ASK_USER.into(),
+            ok: true,
+            content: r#"{"v":1,"source":"native","question":"Which option?","options":[]}"#.into(),
+            duration_ms: 1,
+        },
+    ];
+
+    let (items, _) = events_to_items(&events);
+    assert_eq!(
+        items
+            .iter()
+            .map(|item| item.role.as_str())
+            .collect::<Vec<_>>(),
+        vec!["plan", "question"]
+    );
+    assert!(items[0].text.contains("Fix replay"));
+    assert!(items[1].text.contains("Which option?"));
+    assert!(items.iter().all(|item| item.tool_name.is_none()));
+}
+
+#[test]
 fn persisted_usage_folds_per_turn_and_floats_to_tail() {
     let frame_id = "f".to_string();
     let usage = |round, input, output, cached| AgentEvent::Usage {
         frame_id: frame_id.clone(),
         round,
+        model: "model".into(),
+        created_at: 1,
         input,
         output,
         reasoning: 0,
         cached,
-        ctx_tokens: 0,
-        max_context: 0,
+        ctx_tokens: input as usize,
+        max_context: 1_000,
+        context_usage: wisp_core::ContextUsage {
+            conversation: input as usize,
+            ..wisp_core::ContextUsage::default()
+        },
     };
     let events = vec![
         AgentEvent::User {
@@ -486,6 +602,9 @@ fn persisted_usage_folds_per_turn_and_floats_to_tail() {
     assert_eq!(first["input"], 300); // 100 + 200 folded
     assert_eq!(first["output"], 30);
     assert_eq!(first["cached"], 80);
+    assert_eq!(first["ctx_tokens"], 200); // latest round snapshot, not a sum
+    assert_eq!(first["max_context"], 1_000);
+    assert_eq!(first["context_usage"]["conversation"], 200);
     let second: serde_json::Value = serde_json::from_str(&items[5].text).unwrap();
     assert_eq!(second["input"], 50);
 }
@@ -505,6 +624,26 @@ fn persisted_ui_events_ignore_ephemeral_reviewer_handoffs() {
 
     let (items, _) = events_to_items(&events);
     assert!(items.is_empty());
+}
+
+#[test]
+fn persisted_ui_events_restore_context_compaction_flags() {
+    let event = AgentEvent::Compaction {
+        frame_id: "f".into(),
+        before: 812_000,
+        after: 236_000,
+        strategy: "auto".into(),
+    };
+    assert!(should_persist_ui_event(&event));
+    let events = vec![event];
+
+    let (items, _) = events_to_items(&events);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].role, "compaction");
+    let payload: serde_json::Value = serde_json::from_str(&items[0].text).unwrap();
+    assert_eq!(payload["before"], 812_000);
+    assert_eq!(payload["after"], 236_000);
+    assert_eq!(payload["strategy"], "auto");
 }
 
 #[test]
@@ -549,6 +688,47 @@ fn pending_ui_event_merge_stays_bounded() {
         matches!(flushed, AgentEvent::Text { delta, .. } if delta.len() == MAX_PENDING_UI_EVENT_BYTES)
     );
     assert!(matches!(pending, Some(AgentEvent::Text { ref delta, .. }) if delta == "c"));
+}
+
+#[tokio::test]
+async fn live_agent_events_merge_deltas_and_preserve_order() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let emitted = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = emitted.clone();
+    let handle = tokio::spawn(coalesce_live_agent_events(
+        rx,
+        std::time::Duration::from_millis(5),
+        move |event| sink.lock().unwrap().push(event),
+    ));
+
+    let frame_id = "f".to_string();
+    for delta in ["a", "b", "c"] {
+        tx.send(AgentEvent::Text {
+            frame_id: frame_id.clone(),
+            delta: delta.into(),
+        })
+        .unwrap();
+    }
+    tx.send(AgentEvent::Stdout {
+        frame_id: frame_id.clone(),
+        chunk: "out".into(),
+    })
+    .unwrap();
+    // A non-delta event must flush pending output before itself, keeping
+    // the tool boundary behind the stream it terminates.
+    tx.send(AgentEvent::Done {
+        frame_id,
+        stop_reason: None,
+    })
+    .unwrap();
+    drop(tx);
+    handle.await.unwrap();
+
+    let emitted = emitted.lock().unwrap();
+    assert_eq!(emitted.len(), 3, "token flood must be coalesced");
+    assert!(matches!(&emitted[0], AgentEvent::Text { delta, .. } if delta == "abc"));
+    assert!(matches!(&emitted[1], AgentEvent::Stdout { chunk, .. } if chunk == "out"));
+    assert!(matches!(&emitted[2], AgentEvent::Done { .. }));
 }
 
 #[tokio::test]
@@ -663,6 +843,9 @@ async fn composer_references_resolve_non_reader_context() {
         ComposerReferenceArg::Skill {
             name: "test-skill".into(),
         },
+        ComposerReferenceArg::Workflow {
+            id: "roundtable".into(),
+        },
         ComposerReferenceArg::Context {
             id: "ssh:gpu".into(),
         },
@@ -678,6 +861,8 @@ async fn composer_references_resolve_non_reader_context() {
     assert!(injected.contains("data.csv"));
     assert!(!injected.contains("prior result"));
     assert!(injected.contains("Use the test workflow"));
+    assert!(injected.contains("selected the reusable Workflow “Roundtable”"));
+    assert!(injected.contains("\"chair_synthesis\""));
     assert!(injected.contains("GPU (context_id: ssh:gpu, kind: ssh)"));
     assert!(injected.contains("r runtime on GPU (context_id: ssh:gpu)"));
     assert!(resolve_composer_references(
@@ -1252,6 +1437,34 @@ fn python_bootstrap_failure_is_reported_after_initialization() {
 }
 
 #[test]
+fn capability_skill_counts_use_enabled_bundled_vs_project_added_inventory() {
+    let skill = |name: &str, scope: &str, enabled: bool| SkillInfo {
+        name: name.into(),
+        description: String::new(),
+        tags: vec![],
+        scope: scope.into(),
+        enabled,
+        builtin: scope == "bundled",
+        managed: false,
+        managed_by: None,
+        dir: format!("/{scope}/{name}"),
+    };
+    let skills = vec![
+        skill("bundled-on", "bundled", true),
+        skill("bundled-off", "bundled", false),
+        skill("project", "project", true),
+        skill("global", "global", true),
+        skill("plugin", "plugin", true),
+    ];
+
+    let counts = crate::app_commands::capability_skill_counts(&skills);
+
+    assert_eq!(counts.bundled, 1);
+    assert_eq!(counts.project, 3);
+    assert_eq!(counts.total(), 4);
+}
+
+#[test]
 fn macos_close_hides_only_main_window_when_not_quitting() {
     assert!(should_hide_app_on_macos_close("main", false));
     assert!(!should_hide_app_on_macos_close("proj-default", false));
@@ -1288,6 +1501,33 @@ fn project_window_url_carries_the_target_session() {
     );
 }
 
+#[tokio::test]
+async fn project_workspace_data_deletion_removes_only_the_resolved_project_directory() {
+    let root = std::env::temp_dir().join(format!("wisp_project_delete_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    std::fs::write(root.join("data").join("results.csv"), b"value\n1\n").unwrap();
+
+    let target =
+        super::project_commands::project_workspace_delete_target(root.to_string_lossy().as_ref())
+            .unwrap()
+            .unwrap();
+    super::project_commands::delete_project_workspace_data(target)
+        .await
+        .unwrap();
+
+    assert!(!root.exists());
+}
+
+#[test]
+fn project_workspace_data_deletion_rejects_filesystem_root() {
+    let temp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    let root = temp.ancestors().last().unwrap();
+    let error =
+        super::project_commands::project_workspace_delete_target(root.to_string_lossy().as_ref())
+            .unwrap_err();
+    assert_eq!(error, "Refusing to delete a filesystem root.");
+}
+
 #[test]
 fn app_activation_restores_workspace_windows_but_not_the_pet() {
     assert!(should_activate_workspace_window("main"));
@@ -1322,6 +1562,96 @@ fn pending_notify_target_fires_once_per_window() {
     assert!(super::claim_notify_activation("proj-434", true));
     assert!(!super::claim_notify_activation("proj-434", true));
     assert!(super::claim_notify_activation("unresolved-project", false));
+}
+
+#[test]
+fn session_notification_stays_in_its_origin_window_with_same_project_peers() {
+    let active_projects = HashMap::from([
+        ("main".to_string(), "workspace".to_string()),
+        ("proj-workspace".to_string(), "workspace".to_string()),
+    ]);
+    let active_frames = HashMap::from([
+        ("main".to_string(), "session-a".to_string()),
+        ("proj-workspace".to_string(), "session-b".to_string()),
+    ]);
+
+    assert_eq!(
+        super::select_notification_window(
+            Some("proj-workspace"),
+            "session-b",
+            Some("workspace"),
+            &active_projects,
+            &active_frames,
+        )
+        .map(|selection| (selection.label, selection.arm_focus_navigation)),
+        Some(("proj-workspace".to_string(), true)),
+    );
+}
+
+#[test]
+fn session_notification_falls_back_to_the_window_viewing_the_session() {
+    let active_projects = HashMap::from([
+        ("main".to_string(), "workspace".to_string()),
+        ("proj-workspace".to_string(), "workspace".to_string()),
+    ]);
+    let active_frames = HashMap::from([
+        ("main".to_string(), "session-a".to_string()),
+        ("proj-workspace".to_string(), "session-b".to_string()),
+    ]);
+
+    assert_eq!(
+        super::select_notification_window(
+            Some("closed-window"),
+            "session-b",
+            Some("workspace"),
+            &active_projects,
+            &active_frames,
+        )
+        .map(|selection| (selection.label, selection.arm_focus_navigation)),
+        Some(("proj-workspace".to_string(), true)),
+    );
+}
+
+#[test]
+fn session_notification_ignores_an_origin_window_that_switched_projects() {
+    let active_projects = HashMap::from([
+        ("main".to_string(), "project-b".to_string()),
+        ("proj-a".to_string(), "project-a".to_string()),
+    ]);
+    let active_frames = HashMap::from([
+        ("main".to_string(), "session-b".to_string()),
+        ("proj-a".to_string(), "session-a".to_string()),
+    ]);
+
+    assert_eq!(
+        super::select_notification_window(
+            Some("main"),
+            "session-a",
+            Some("project-a"),
+            &active_projects,
+            &active_frames,
+        )
+        .map(|selection| (selection.label, selection.arm_focus_navigation)),
+        Some(("proj-a".to_string(), true)),
+    );
+}
+
+#[test]
+fn foreign_project_notification_fallback_never_arms_focus_navigation() {
+    let active_projects = HashMap::from([("main".to_string(), "project-b".to_string())]);
+    let active_frames = HashMap::from([("main".to_string(), "session-b".to_string())]);
+
+    assert_eq!(
+        super::select_notification_window(
+            Some("main"),
+            "session-a",
+            Some("project-a"),
+            &active_projects,
+            &active_frames,
+        )
+        .map(|selection| (selection.label, selection.arm_focus_navigation)),
+        Some(("main".to_string(), false)),
+    );
 }
 
 // Queue (#433): the enqueue/driver protocol must (a) claim exactly one driver,
@@ -1402,4 +1732,60 @@ fn queue_reorder_swaps_and_clamps() {
     assert_eq!(ids(&q), [3, 1, 2]);
     swap_toward(&mut q, 2, false); // B already last → no-op
     assert_eq!(ids(&q), [3, 1, 2]);
+}
+
+#[test]
+fn follow_up_questions_parse_exactly_three_distinct_options() {
+    assert_eq!(
+        parse_follow_up_questions("```json\n[\"One?\", \"Two?\", \"Three?\"]\n```").unwrap(),
+        ["One?", "Two?", "Three?"]
+    );
+    assert!(parse_follow_up_questions("[\"Same?\", \"Same?\", \"Third?\"]").is_err());
+}
+
+#[test]
+fn startup_timeline_returns_phase_results_and_names_the_slowest_phase() {
+    let mut timeline = StartupTimeline::default();
+    let fast = timeline.record("fast", || 1_u32);
+    let slow = timeline.record("slow", || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        "store"
+    });
+
+    assert_eq!(fast, 1);
+    assert_eq!(slow, "store");
+    let summary = timeline.summary();
+    assert!(summary.starts_with("total="), "{summary}");
+    let slow_at = summary.find("slow=").expect("slow phase reported");
+    let fast_at = summary.find("fast=").expect("fast phase reported");
+    assert!(
+        slow_at < fast_at,
+        "slowest phase must come first: {summary}"
+    );
+    assert!(timeline.total() >= std::time::Duration::from_millis(20));
+}
+
+#[test]
+fn startup_timeline_summary_holds_without_any_phase() {
+    let timeline = StartupTimeline::default();
+    assert_eq!(timeline.summary(), "total=0ms");
+    assert_eq!(timeline.total(), std::time::Duration::ZERO);
+}
+
+#[test]
+fn startup_report_grows_as_the_launch_progresses() {
+    let mut report = StartupReport::default();
+    assert_eq!(report.summary(), "");
+
+    report.setup = "total=120ms store=90ms".into();
+    assert_eq!(report.summary(), "total=120ms store=90ms");
+
+    // A blank window that outlives `setup` by minutes points away from the
+    // backend, so the report must keep both numbers side by side.
+    report.window_ready_ms = Some(600_000);
+    report.deferred_ms = Some(4_200);
+    assert_eq!(
+        report.summary(),
+        "total=120ms store=90ms window_ready=600000ms deferred=4200ms"
+    );
 }

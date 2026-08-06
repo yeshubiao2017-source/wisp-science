@@ -9,6 +9,27 @@ use std::sync::Mutex as StdMutex;
 use tauri::{ipc::Channel, AppHandle, State};
 
 const RELEASES_URL: &str = "https://github.com/xuzhougeng/wisp-science/releases";
+const PERSONAL_BUILD_REASON: &str = "personal_build";
+const PERSONAL_BUILD_INSTALL_ERROR: &str =
+    "Official updater download and installation are disabled for this personal build.";
+
+fn install_disabled_reason() -> Option<&'static str> {
+    if !cfg!(feature = "official-updater-install") {
+        Some(PERSONAL_BUILD_REASON)
+    } else if !cfg!(target_os = "macos") {
+        Some("platform_unsupported")
+    } else {
+        None
+    }
+}
+
+fn ensure_install_supported() -> Result<(), String> {
+    match install_disabled_reason() {
+        None => Ok(()),
+        Some(PERSONAL_BUILD_REASON) => Err(PERSONAL_BUILD_INSTALL_ERROR.into()),
+        Some(_) => Err("In-app update installation is currently available on macOS only.".into()),
+    }
+}
 
 #[derive(Deserialize)]
 pub(super) struct GithubRelease {
@@ -28,6 +49,8 @@ pub(super) struct UpdateCheck {
     pub(super) notes: String,
     /// Only macOS supports the signed in-app download/install flow for now.
     pub(super) install_supported: bool,
+    /// Stable machine-readable reason when install is unavailable.
+    pub(super) install_disabled_reason: Option<String>,
     /// A verified package is already waiting for the second confirmation.
     pub(super) downloaded: bool,
     /// Another window is currently downloading this package.
@@ -54,7 +77,8 @@ pub(super) fn update_check_from_release(
         update_available: latest > current,
         release_url: release.html_url,
         notes: release.body,
-        install_supported: false,
+        install_supported: install_disabled_reason().is_none(),
+        install_disabled_reason: install_disabled_reason().map(str::to_string),
         downloaded: false,
         downloading: false,
     })
@@ -77,7 +101,8 @@ impl PendingUpdate {
             update_available: true,
             release_url: release_url(&self.update.version),
             notes: self.update.body.clone().unwrap_or_default(),
-            install_supported: true,
+            install_supported: install_disabled_reason().is_none(),
+            install_disabled_reason: install_disabled_reason().map(str::to_string),
             downloaded: self.bytes.is_some(),
             downloading: self.downloading,
         }
@@ -102,7 +127,10 @@ pub(super) async fn check_for_updates(
     app: AppHandle,
     pending: State<'_, PendingAppUpdate>,
 ) -> Result<UpdateCheck, String> {
-    if cfg!(target_os = "macos") {
+    if cfg!(all(
+        target_os = "macos",
+        feature = "official-updater-install"
+    )) {
         use tauri_plugin_updater::UpdaterExt;
 
         // Do not replace a package while another window downloads it, or after
@@ -133,6 +161,7 @@ pub(super) async fn check_for_updates(
                 release_url: release_url(&update.version),
                 notes: update.body.clone().unwrap_or_default(),
                 install_supported: true,
+                install_disabled_reason: None,
                 downloaded: false,
                 downloading: false,
             };
@@ -152,6 +181,7 @@ pub(super) async fn check_for_updates(
                 release_url: RELEASES_URL.to_string(),
                 notes: String::new(),
                 install_supported: true,
+                install_disabled_reason: None,
                 downloaded: false,
                 downloading: false,
             });
@@ -197,9 +227,7 @@ pub(super) async fn download_update(
     pending: State<'_, PendingAppUpdate>,
     on_event: Channel<UpdateDownloadEvent>,
 ) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("In-app update installation is currently available on macOS only.".into());
-    }
+    ensure_install_supported()?;
 
     let update = {
         let mut pending = pending.0.lock().unwrap();
@@ -260,9 +288,7 @@ pub(super) async fn install_update(
     state: State<'_, AppState>,
     pending: State<'_, PendingAppUpdate>,
 ) -> Result<(), String> {
-    if !cfg!(target_os = "macos") {
-        return Err("In-app update installation is currently available on macOS only.".into());
-    }
+    ensure_install_supported()?;
 
     let running_turn = !state.running_turns.lock().await.is_empty();
     let awaiting_confirmation = !state.awaiting_confirm.lock().unwrap().is_empty();
@@ -302,6 +328,31 @@ pub(super) async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(feature = "official-updater-install"))]
+    #[test]
+    fn personal_build_is_check_only_and_fails_closed() {
+        let check = update_check_from_release(
+            "0.34.0",
+            GithubRelease {
+                tag_name: "v0.35.0".into(),
+                html_url: "https://example.invalid/releases/v0.35.0".into(),
+                body: "Release notes".into(),
+            },
+        )
+        .unwrap();
+
+        assert!(check.update_available);
+        assert!(!check.install_supported);
+        assert_eq!(
+            check.install_disabled_reason.as_deref(),
+            Some(PERSONAL_BUILD_REASON)
+        );
+        assert_eq!(
+            ensure_install_supported().unwrap_err(),
+            PERSONAL_BUILD_INSTALL_ERROR
+        );
+    }
 
     #[test]
     fn install_waits_for_every_kind_of_active_work() {

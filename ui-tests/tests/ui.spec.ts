@@ -30,6 +30,19 @@ async function openSettingsSection(page: Page, name: string) {
   await page.getByRole("button", { name, exact: true }).click();
 }
 
+async function openNewWorkflowStudio(page: Page, name: string, goal: string) {
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+  await studio.getByTestId("workflow-new").click();
+  const config = studio.getByTestId("workflow-studio-config");
+  if (!(await config.getAttribute("open"))) {
+    await config.locator(":scope > summary").click();
+  }
+  await studio.getByTestId("workflow-name").fill(name);
+  await studio.getByTestId("workflow-goal").fill(goal);
+  return studio;
+}
+
 // The app now boots to the Projects landing screen; open a real project (not
 // the "Example project" card) to reach the chat UI the tests assert against.
 async function enterApp(page: Page, path = "/") {
@@ -230,12 +243,21 @@ test("Example project shows bundled demos as read-only transcripts", async ({ pa
   // The synthetic "Example project" opens a demo view whose sidebar lists the
   // bundled demos (no per-project "Open demo" button any more).
   await page.getByText("Example project").click();
-  await page.getByText("Design a genome-wide CRISPR").click();
+  await expect(page.getByText("Help me find RNA-seq knockdown datasets")).toBeVisible();
+  await expect(page.getByText("What specific samples are included in GSE153250")).toBeVisible();
+  await expect(page.getByText("Based on the upstream Counts data from GSE153250")).toBeVisible();
+  await expect(page.getByText("Based on the Counts data from our study")).toBeVisible();
+  await page.getByText("Connect to the remote compute host, locate the FASTQ data").click();
 
   // The demo request renders as the user turn…
-  await expect(page.getByText("Design a genome-wide CRISPR knockout screen targeting all kinases.")).toBeVisible();
+  await expect(
+    page.getByText("Connect to the remote compute host, locate the FASTQ data for GSE153250, keep only the siESR1 and siNT groups."),
+  ).toBeVisible();
   // …and the agent's final report renders as the assistant turn.
-  await expect(page.getByText("Human Kinome CRISPR-KO Screen")).toBeVisible();
+  await expect(page.getByText("GSE153250 RNA-seq Upstream Analysis")).toBeVisible();
+  // Full transcript includes SSH/run operation cards, not just the summary.
+  await expect(page.getByText("Re-run pipeline with fixed STAR index")).toBeVisible();
+  await expect(page.getByTestId("run-monitor-card")).toBeVisible();
 });
 
 test("send streams a mocked assistant reply", async ({ page, context }) => {
@@ -245,6 +267,16 @@ test("send streams a mocked assistant reply", async ({ page, context }) => {
   await page.getByRole("button", { name: "Send" }).click();
   // Deltas "Hello " + "from mock wisp-science." accumulate into one assistant bubble.
   await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+  const followUps = page.getByTestId("follow-up-questions");
+  await expect(followUps.getByRole("button")).toHaveCount(4);
+  await followUps.getByRole("button", { name: "Expand the search for underrepresented species" }).click();
+  await expect(composer(page)).toHaveValue("Expand the search for underrepresented species");
+  await followUps.getByRole("button", { name: "Hide follow-up questions" }).click();
+  await expect(followUps).toHaveCount(0);
+  await page.locator(".msg.assistant").getByRole("button", { name: "Review" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "review_session")).toMatchObject({
+    sessionId: expect.stringMatching(/^s-/),
+  });
   await page.locator(".msg.assistant").getByRole("button", { name: "Copy" }).click();
   await expect(page.locator(".copy-toast")).toHaveText("Copied");
 });
@@ -316,6 +348,236 @@ test("general settings can use Ctrl+Enter to send and Enter for newline", async 
   });
 });
 
+test("Usage groups workspaces, charts activity and models, and paginates sessions", async ({ page }) => {
+  await page.goto("/");
+  await openSettingsSection(page, "Usage");
+
+  const usage = page.getByTestId("usage-pane");
+  await expect(usage).toBeVisible();
+  await expect(usage.locator(".usage-tile")).toHaveCount(4);
+  const activity = page.getByTestId("usage-activity");
+  await expect(activity.locator(".usage-activity-cell")).toHaveCount(371);
+
+  const daily = activity.getByRole("button", { name: "Daily", exact: true });
+  const weekly = activity.getByRole("button", { name: "Weekly", exact: true });
+  const cumulative = activity.getByRole("button", { name: "Cumulative", exact: true });
+  await expect(daily).toHaveAttribute("aria-pressed", "true");
+  await weekly.click();
+  await expect(weekly).toHaveAttribute("aria-pressed", "true");
+  await cumulative.click();
+  await expect(cumulative).toHaveAttribute("aria-pressed", "true");
+
+  const modelShare = page.getByTestId("usage-model-share");
+  await expect(modelShare.getByText("deepseek-v4-pro", { exact: true })).toBeVisible();
+  await expect(modelShare.getByText("opus-4.8", { exact: true })).toBeVisible();
+  await expect(modelShare.locator(".usage-model-pie")).toHaveCSS(
+    "background-image",
+    /conic-gradient/,
+  );
+
+  const workspaces = page.getByTestId("usage-workspace-row");
+  await expect(workspaces).toHaveCount(2);
+  await workspaces.first().click();
+  await expect(page.getByTestId("usage-session-row")).toHaveCount(20);
+  await expect(page.getByTestId("usage-pagination")).toContainText("Page 1 of 2");
+
+  await page.getByTestId("usage-pagination").getByRole("button", { name: "Next" }).click();
+  await expect(page.getByTestId("usage-session-row")).toHaveCount(3);
+  await expect(page.getByText("Workspace session 21", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("usage-pagination")).toContainText("Page 2 of 2");
+
+  await page.getByTestId("usage-back").click();
+  await expect(page.getByTestId("usage-workspace-row")).toHaveCount(2);
+});
+
+test("language select shows the saved locale so Chinese can switch to English directly (#431)", async ({ page }) => {
+  await page.goto("/?mockLocale=zh");
+  await page.locator(".proj-card-main").first().click();
+  await expect(page.locator(".sidebar").getByRole("button", { name: "新建会话" })).toBeVisible();
+
+  await page.getByRole("button", { name: "设置", exact: true }).click();
+  await page.getByRole("button", { name: "常规", exact: true }).click();
+  const language = page.getByTestId("settings-language");
+  // Regression: the select's value binding was applied before its options
+  // existed, so it fell back to the first option ("en") while the saved locale
+  // was Chinese — picking English then fired no change event and never saved.
+  await expect(language).toHaveValue("zh");
+
+  await language.selectOption("en");
+  // Selecting a language re-renders the UI in that language immediately.
+  await page.locator(".settings-footer").getByRole("button", { name: "Save" }).click();
+  await expect.poll(() =>
+    page.evaluate(() => (window as any).__lastSetSettings?.locale)
+  ).toBe("en");
+
+  // The app stays in English and the select stays on English after reopening.
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(page.getByTestId("settings-language")).toHaveValue("en");
+});
+
+test("storage separates project paths and filters usage when a project is clicked", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Storage");
+
+  const projects = page.getByTestId("storage-project-list");
+  const paths = projects.locator(".storage-project-path");
+  await expect(paths).toHaveCount(2);
+  await expect(paths.nth(0)).toHaveText("/mock/root");
+  await expect(paths.nth(1)).toHaveText("/mock/other");
+
+  const other = projects.locator('[data-project-id="other"]');
+  await other.click();
+  await expect(other).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator(".storage-path")).toHaveText("/mock/other");
+  await expect(page.locator(".storage-legend-row").filter({ hasText: "Workspace files" }))
+    .toContainText("24.0 MB");
+  await expect(page.locator(".storage-legend-row").filter({ hasText: "Python environment" }))
+    .toHaveCount(0);
+
+  await projects.locator(".storage-project-row").first().click();
+  await expect(page.locator(".storage-path")).toHaveText("C:\\mock\\AppData\\wisp-science");
+  await expect(page.locator(".storage-legend-row").filter({ hasText: "Workspace files" }))
+    .toContainText("120.0 MB");
+});
+
+test("sidebar Feedback leaves a workspace file and starts an AI-guided issue chat (#596)", async ({ page }) => {
+  await enterApp(page);
+  await page.setInputFiles("#composer-file-input", {
+    name: "counts.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("a,b\n1,2"),
+  });
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible();
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  const tile = page.locator('.rp-tile[data-artifact-name="counts.csv"]');
+  await tile.click({ button: "right" });
+  await page.locator(".ctx-menu").getByRole("button", { name: "Open in center" }).click();
+  await expect(page.locator(".center-tab.active")).toContainText("counts.csv");
+
+  await page.getByTestId("report-problem-entry").click();
+  await expect(page.locator(".center-tabs > .center-tab")).toHaveClass(/active/);
+  await expect(page.locator(".center-file-preview")).toHaveCount(0);
+  await expect.poll(() => lastInvokeArgs(page, "new_session")).not.toBeNull();
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
+    message: expect.stringContaining("GitHub issue"),
+  });
+  const sent = await lastInvokeArgs(page, "send_message");
+  expect(sent?.message).toMatch(/Wisp version: 0\.29\.0/);
+  expect(sent?.message).toMatch(/OS \/ architecture: windows \/ x86_64/);
+  expect(sent?.message).toMatch(/Model profile: deepseek-v4-pro/);
+  expect(sent?.message).not.toMatch(/\/mock\/root/);
+  await expect.poll(() => invokeArgsList(page, "rename_session")).toContainEqual(
+    expect.objectContaining({ title: "Bug report" }),
+  );
+});
+
+test("Memory settings show the active project name", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Memory");
+  const project = page.getByTestId("memory-project");
+  await expect(page.getByTestId("memory-project-select")).toHaveAttribute("data-project-id", "default");
+  await expect(page.getByTestId("memory-project-select")).toContainText("wisp-science");
+  await expect(project).toContainText("(1)");
+  await expect(page.locator(".conn-group-label")).toContainText("Project memory");
+  await expect(page.getByRole("button", { name: "Clear all" })).toHaveClass("memory-clear-btn");
+});
+
+test("Memory settings can browse another project's notes without switching workspace", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Memory");
+  await expect(page.getByText("2026-07-01.md", { exact: true })).toBeVisible();
+  const openProjectCalls = await invokeArgsList(page, "open_project");
+
+  await page.getByTestId("memory-project-select").click();
+  await expect(page.getByTestId("memory-project-menu")).toBeVisible();
+  await page.getByTestId("memory-project-option-other").click();
+  await expect(page.getByTestId("memory-project-menu")).toHaveCount(0);
+  await expect(page.getByTestId("memory-project-select")).toHaveAttribute("data-project-id", "other");
+  await expect(page.getByTestId("memory-project-select")).toContainText("Other project");
+  await expect(page.getByText("other-2026-07-02.md", { exact: true })).toBeVisible();
+  await expect(page.getByText("2026-07-01.md", { exact: true })).toHaveCount(0);
+  await expect.poll(() => lastInvokeArgs(page, "get_memory_view")).toMatchObject({
+    projectId: "other",
+  });
+  // Browsing memory must not switch the active chat project.
+  await expect.poll(() => invokeArgsList(page, "open_project")).toHaveLength(openProjectCalls.length);
+});
+
+test("Memory settings edit and delete notes in the browsed project", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Memory");
+  await page.getByTestId("memory-project-select").click();
+  await page.getByTestId("memory-project-option-other").click();
+  await expect(page.getByText("other-2026-07-02.md", { exact: true })).toBeVisible();
+
+  await page.getByText("other-2026-07-02.md", { exact: true }).click();
+  const editor = page.locator(".memory-editor-text");
+  await expect(editor).toHaveValue("Notes for other workspace.");
+  await expect.poll(() => lastInvokeArgs(page, "read_memory_file")).toMatchObject({
+    name: "other-2026-07-02.md",
+    projectId: "other",
+  });
+
+  await editor.fill("Edited from the picker.");
+  await page.getByRole("button", { name: "Save note" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "write_memory_file")).toMatchObject({
+    name: "other-2026-07-02.md",
+    content: "Edited from the picker.",
+    projectId: "other",
+  });
+
+  await page.getByRole("button", { name: "Delete file" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "delete_memory_file")).toMatchObject({
+    name: "other-2026-07-02.md",
+    projectId: "other",
+  });
+  await expect(page.getByText("other-2026-07-02.md", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("No notes yet.")).toBeVisible();
+});
+
+test("Memory project picker consumes Escape before leaving Settings", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Memory");
+  await page.getByTestId("memory-project-select").click();
+  await expect(page.getByTestId("memory-project-menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("memory-project-menu")).toHaveCount(0);
+  await expect(page.locator(".settings-page")).toBeVisible();
+  await expect(page.locator(".settings-nav button.active")).toHaveText("Memory");
+});
+
+test("settings subpages consume Escape before leaving Settings", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Memory");
+  await page.getByText("2026-07-01.md", { exact: true }).click();
+  await expect(page.locator(".memory-editor-text")).toBeVisible();
+  await expect(page.locator(".settings-breadcrumb")).toContainText("2026-07-01.md");
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".memory-editor-text")).toHaveCount(0);
+  await expect(page.locator(".settings-page")).toBeVisible();
+  await expect(page.locator(".settings-nav button.active")).toHaveText("Memory");
+  await expect(page.getByText("2026-07-01.md", { exact: true })).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".settings-page")).toHaveCount(0);
+});
+
+test("Workflow Studio Escape returns to Quick Actions before leaving Settings", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Workflows");
+  await expect(page.getByTestId("workflow-studio")).toBeVisible();
+
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("workflow-studio")).toHaveCount(0);
+  await expect(page.locator(".settings-page")).toBeVisible();
+  await expect(page.locator(".settings-nav button.active")).toHaveText("Quick Actions");
+
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".settings-page")).toHaveCount(0);
+});
+
 test("background Agent completion appears in its owning conversation", async ({ page }) => {
   await enterApp(page);
   await composer(page).fill("start background analysis");
@@ -336,7 +598,9 @@ test("background Agent completion appears in its owning conversation", async ({ 
     });
   }, sent.sessionId);
 
-  const card = page.locator(".step", { hasText: "delegate_tasks" }).last();
+  const activity = page.locator(".steps.activity-summary").last();
+  await activity.getByRole("button", { name: /Processed/ }).click();
+  const card = activity.locator(".step", { hasText: "delegate_tasks" }).last();
   await expect(card).toContainText("Background Agent batch completed");
   await expect(card).toContainText("· workflow");
 });
@@ -720,7 +984,9 @@ test("ACP turn maps config, overlapping tools, plan, usage, and exact permission
   await page.getByRole("button", { name: "Send" }).click();
 
   await expect(page.getByText("Hello from ACP.")).toBeVisible();
-  await expect(page.getByTestId("acp-tool")).toHaveCount(2);
+  const activity = page.locator(".steps.activity-summary").last();
+  await activity.getByRole("button", { name: /Processed/ }).click();
+  await expect(activity.getByTestId("acp-tool")).toHaveCount(2);
   await expect(page.getByText("Inspect")).toBeVisible();
   await expect(page.getByTestId("acp-session-config")).toHaveCount(0);
   await expect(page.locator(".model-picker-btn")).toContainText("Test ACP Agent");
@@ -754,7 +1020,15 @@ test("ACP turn maps config, overlapping tools, plan, usage, and exact permission
     requestId: "permission-1", optionId: "allow",
   });
   await expect(permission).toHaveCount(0);
-  await expect(page.getByText("ACP context: 1200 / 8000 tokens")).toBeVisible();
+  const contextTrigger = page.getByTestId("context-usage-trigger");
+  await expect(contextTrigger).toContainText("15%");
+  await expect(page.locator(".topbar .hint")).toHaveCount(0);
+  await contextTrigger.click();
+  const contextPanel = page.getByTestId("context-usage-panel");
+  await expect(contextPanel).toContainText("1.2K / 8K Tokens");
+  await expect(contextPanel).toContainText("Agent-reported total");
+  await page.keyboard.press("Escape");
+  await expect(contextPanel).toHaveCount(0);
 
   await page.locator(".model-picker-btn").click();
   await expect(page.getByRole("button", { name: /deepseek-v4-pro/ })).toBeEnabled();
@@ -1002,6 +1276,43 @@ test("composer plan toggle routes ACP and built-in sessions separately", async (
     enabled: false,
   });
   await expect(toggle).not.toBeChecked();
+});
+
+test("Full Permission requires a warning and stays scoped to the conversation", async ({ page }) => {
+  await enterApp(page);
+  const menu = await openAgentMenu(page);
+  const row = menu.locator("label.agent-menu-row", { hasText: "Full Permission" });
+  const toggle = row.getByTestId("full-permission-toggle");
+  await expect(toggle).not.toBeChecked();
+
+  await row.click();
+  await expect(page.getByRole("heading", { name: "Enable Full Permission?" })).toBeVisible();
+  expect(await invokeArgsList(page, "set_session_full_permission")).toHaveLength(0);
+
+  // The warning is the topmost surface: one immediate Escape closes only it,
+  // leaving its Agent options parent open.
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("heading", { name: "Enable Full Permission?" })).toHaveCount(0);
+  await expect(menu).toBeVisible();
+  await expect(toggle).not.toBeChecked();
+
+  await row.click();
+  await page.getByRole("button", { name: "Enable Full Permission" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "set_session_full_permission")).toMatchObject({
+    sessionId: expect.stringMatching(/^s-/),
+    enabled: true,
+  });
+  await expect(toggle).toBeChecked();
+  await expect(page.locator(".copy-toast")).toContainText(
+    "Full Permission enabled for this conversation",
+  );
+
+  await row.click();
+  await expect.poll(() => lastInvokeArgs(page, "set_session_full_permission")).toMatchObject({
+    enabled: false,
+  });
+  await expect(toggle).not.toBeChecked();
+  await expect(page.getByRole("heading", { name: "Enable Full Permission?" })).toHaveCount(0);
 });
 
 test("ACP turns retain explicitly selected Wisp skills", async ({ page }) => {
@@ -1269,6 +1580,24 @@ test("composer @ # and / add typed context references", async ({ page }) => {
   await expect(page.locator(".mention-menu")).toContainText("alphafold2");
   await page.locator(".mention-menu .mention-item").first().click();
 
+  await composerInput.pressSequentially("/round");
+  const workflowItem = page.locator(".mention-menu .mention-item")
+    .filter({ hasText: "Roundtable" });
+  await expect(workflowItem).toContainText("neutral chair synthesis");
+  await workflowItem.click();
+
+  await composerInput.pressSequentially("@gpu");
+  const environmentItem = page.locator(".mention-menu .mention-item").filter({
+    has: page.locator(".mention-item-name", { hasText: /^gpu-server$/ }),
+  });
+  await expect(environmentItem).toContainText("ssh:gpu-server");
+  await environmentItem.click();
+  const composerEnvironment = page.locator(
+    '.composer-reference-card[data-reference-kind="context"]',
+  );
+  await expect(composerEnvironment).toContainText("gpu-server");
+  await expect(composerEnvironment).toContainText("Environment");
+
   await composerInput.fill("use the attached context");
   await page.getByRole("button", { name: "Send" }).click();
   await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
@@ -1277,15 +1606,23 @@ test("composer @ # and / add typed context references", async ({ page }) => {
       { kind: "session", id: "s-current" },
       { kind: "project", id: "default" },
       { kind: "skill", name: "alphafold2" },
+      { kind: "workflow", id: "roundtable" },
+      { kind: "context", id: "ssh:gpu-server" },
     ],
   });
   const sentContext = page.locator(".msg.user .user-context-card");
-  await expect(sentContext).toHaveCount(4);
+  await expect(sentContext).toHaveCount(6);
   await expect(page.locator('.msg.user [data-reference-kind="artifact"]')).toContainText("nif3.treefile");
   await expect(page.locator('.msg.user [data-reference-kind="session"]')).toContainText("Current analysis");
   await expect(page.locator('.msg.user [data-reference-kind="project"]')).toContainText("wisp-science");
   await expect(page.locator('.msg.user [data-reference-kind="skill"]')).toContainText("alphafold2");
+  await expect(page.locator('.msg.user [data-reference-kind="workflow"]')).toContainText("Roundtable");
+  const sentEnvironment = page.locator('.msg.user [data-reference-kind="context"]');
+  await expect(sentEnvironment).toContainText("gpu-server");
+  await expect(sentEnvironment).toContainText("Environment");
+  await expect(sentEnvironment.locator("svg")).toBeVisible();
   await expect(page.locator(".msg.user .body")).not.toContainText("Selected skills:");
+  await expect(page.locator(".msg.user .body")).not.toContainText("Target environments:");
 });
 
 test("composer @ routes one turn to a configured ACP participant", async ({ page }) => {
@@ -1445,6 +1782,101 @@ test("the needs-you inbox opens cross-project sessions in their own window", asy
   await expect(page.locator(".inbox-drop")).not.toBeVisible();
 });
 
+test("topbar groups chrome actions and hides an empty status hint", async ({ page }) => {
+  await enterApp(page);
+  const actions = page.locator(".topbar-actions");
+  await expect(actions).toBeVisible();
+  await expect(actions.locator(".inbox-wrap")).toHaveCount(1);
+  await expect(actions.getByRole("button", { name: "Open terminal" })).toHaveCount(1);
+  await expect(actions.getByRole("button", { name: "Toggle panel" })).toHaveCount(1);
+  // Idle sessions leave the status slot empty so tabs keep the width.
+  await expect(page.locator(".topbar .hint")).toHaveCount(0);
+});
+
+test("context usage moves out of the topbar and opens a categorized detail panel", async ({ page }) => {
+  await page.setViewportSize({ width: 1516, height: 671 });
+  await enterApp(page);
+  await page.locator("#composer-input").fill("CONTEXTUSAGE");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+
+  const trigger = page.getByTestId("context-usage-trigger");
+  await expect(trigger).toContainText("27%");
+  await expect(page.locator(".topbar .hint")).toHaveCount(0);
+
+  await trigger.click();
+  const panel = page.getByTestId("context-usage-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel.getByRole("heading", { name: "Context Usage" })).toBeVisible();
+  await expect(panel).toContainText("27% Full");
+  await expect(panel).toContainText("~79.9K / 300K Tokens");
+  await expect(panel.locator(".context-usage-row")).toHaveCount(7);
+  await expect(panel.locator(".context-usage-segment")).toHaveCount(7);
+  await expect(panel.getByText("Conversation", { exact: true })).toBeVisible();
+  await expect(panel.getByText("36.3K", { exact: true })).toBeVisible();
+  await expect(panel.locator(".context-usage-row.expandable")).toHaveCount(6);
+
+  await panel.getByText("System prompt", { exact: true }).click();
+  await expect(panel.locator(".context-usage-detail")).toContainText("You are wisp-science");
+  await panel.getByText("Tool definitions", { exact: true }).click();
+  await expect(panel.locator(".context-usage-detail")).toContainText("read");
+  await expect(panel.locator(".context-usage-detail")).toContainText("Read a file from disk");
+  await expect(panel.getByText("Conversation", { exact: true }).locator("xpath=..")).toBeDisabled();
+
+  // offsetWidth ignores the enter animation's scale transform; clientWidth is
+  // the absolute containing block (composer padding box).
+  const widths = await page.evaluate(() => {
+    const panelEl = document.querySelector(
+      "[data-testid='context-usage-panel']",
+    ) as HTMLElement | null;
+    const composerEl = document.querySelector(".composer-inner") as HTMLElement | null;
+    return {
+      panel: panelEl?.offsetWidth ?? 0,
+      composerClient: composerEl?.clientWidth ?? 0,
+    };
+  });
+  expect(Math.abs(widths.panel - widths.composerClient)).toBeLessThan(4);
+
+  // Window-level Escape must work immediately; focus never moves into the panel.
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(page.locator(".composer-inner")).toBeVisible();
+  await expect(trigger).toBeVisible();
+});
+
+test("legacy native usage totals fall back to Conversation, not Agent-managed", async ({ page }) => {
+  await enterApp(page);
+  await page.locator("#composer-input").fill("CONTEXTUSAGELEGACY");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+
+  const trigger = page.getByTestId("context-usage-trigger");
+  await expect(trigger).toContainText("3%");
+  await trigger.click();
+  const panel = page.getByTestId("context-usage-panel");
+  await expect(panel).toBeVisible();
+  await expect(panel).toContainText("~25.4K / 1M Tokens");
+  await expect(panel.locator(".context-usage-row")).toHaveCount(7);
+  await expect(panel.getByText("Conversation", { exact: true })).toBeVisible();
+  await expect(panel.getByText("25.4K", { exact: true })).toBeVisible();
+  await expect(panel.getByText("Agent-managed context")).toHaveCount(0);
+});
+
+test("artifact type badges stay neutral instead of rainbow pills", async ({ page }) => {
+  await enterApp(page);
+  await page
+    .locator("#composer-input")
+    .fill("show `figures/panel_I_heatmap_4genes_median.png/.pdf`");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+
+  const badge = page.locator('.rp-tile[data-artifact-name="panel_I_heatmap_4genes_median.png"] .rp-badge');
+  await expect(badge).toHaveText("image");
+  await expect(badge).toHaveCSS("border-radius", "8px");
+  // Neutral label: muted text on elevated surface, not a saturated type color.
+  const color = await badge.evaluate((el) => getComputedStyle(el).color);
+  expect(color).not.toMatch(/hsl\(\s*160/i);
+});
+
 test("Cmd+K opens search and the composer shows the macOS shortcut", async ({ page }) => {
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "userAgent", {
@@ -1515,7 +1947,11 @@ test("Ctrl+P command palette runs commands and switches themes", async ({ page }
   await expect(palette.locator(".project-search-row.active")).toBeVisible();
   await input.fill("");
 
-  await input.press("ArrowDown");
+  // Filter by command name so inserting a new action does not change which row Enter runs.
+  await input.fill("search projects");
+  await expect(palette.locator(".project-search-row.active")).toContainText(
+    "Search projects, artifacts, and sessions",
+  );
   await input.press("Enter");
   await expect(page.getByPlaceholder("Search this project…")).toBeVisible();
   await page.keyboard.press("Escape");
@@ -1691,6 +2127,116 @@ test("conversation action button renames, transfers, and deletes sessions (#557)
   )).toBe(true);
 });
 
+test("session context menu near the window bottom stays fully visible (#650)", async ({ page }) => {
+  // Narrow + short window: labels wrap, so real item heights exceed the 38px
+  // estimate the initial placement uses — the menu must re-clamp after measuring.
+  await page.setViewportSize({ width: 180, height: 420 });
+  await page.addInitScript(parallelMock);
+  await page.goto("/");
+  await page.locator(".proj-card-main").first().click();
+  await expect(newSessionButton(page)).toBeVisible();
+
+  await composer(page).fill("ctx-bottom-edge");
+  await page.getByRole("button", { name: "Send" }).click();
+  const session = page.locator(".side-item.ses", { hasText: "ctx-bottom-edge" });
+  await expect(session).toBeVisible({ timeout: 10_000 });
+
+  // Right-click with the pointer at the very bottom edge of the window.
+  await session.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    el.dispatchEvent(new MouseEvent("contextmenu", {
+      bubbles: true,
+      cancelable: true,
+      button: 2,
+      clientX: Math.round(rect.left + 20),
+      clientY: window.innerHeight - 12,
+    }));
+  });
+
+  const menu = page.locator(".ctx-menu");
+  await expect(menu).toBeVisible();
+  await expect.poll(() => menu.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    return rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight;
+  })).toBe(true);
+  // The last (bottom-most) menu item must remain clickable.
+  await expect(menu.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+});
+
+test("conversations can be selected and moved or deleted together", async ({ page }) => {
+  await page.addInitScript(parallelMock);
+  await page.goto("/");
+  await page.locator(".proj-card-main").first().click();
+
+  await page.getByRole("button", { name: "New group" }).click();
+  const folderInput = page.locator("#folder-modal-input");
+  await folderInput.fill("Bulk destination");
+  await page.locator(".modal", { has: folderInput }).getByRole("button", { name: "Save" }).click();
+
+  const titles = ["actions-bulk-one", "actions-bulk-two", "actions-bulk-keep"];
+  for (const title of titles) {
+    await newSessionButton(page).click();
+    await composer(page).fill(title);
+    await page.getByRole("button", { name: "Send" }).click();
+    await expect(page.locator(".side-item.ses", { hasText: title })).toBeVisible({ timeout: 10_000 });
+  }
+
+  const sidebar = page.locator(".sidebar");
+  let first = sidebar.locator(".side-item.ses", { hasText: titles[0] });
+  let second = sidebar.locator(".side-item.ses", { hasText: titles[1] });
+  const keep = sidebar.locator(".side-item.ses", { hasText: titles[2] });
+  const firstId = await first.getAttribute("data-session-id");
+  const secondId = await second.getAttribute("data-session-id");
+
+  await sidebar.getByRole("button", { name: "Select", exact: true }).click();
+  await first.click();
+  await second.click();
+  await expect(first).toHaveAttribute("aria-pressed", "true");
+  await expect(second).toHaveAttribute("aria-pressed", "true");
+  await expect(sidebar.getByText("2 selected", { exact: true })).toBeVisible();
+
+  await sidebar.getByTestId("bulk-move-sessions").selectOption("folder-1");
+  await expect.poll(() => page.evaluate(({ firstId, secondId }) => {
+    const calls = ((window as any).__sendInvokeLog ?? [])
+      .filter((call: any) => call.cmd === "move_session")
+      .slice(-2)
+      .map((call: any) => call.args instanceof Map ? Object.fromEntries(call.args) : call.args)
+      .sort((a: any, b: any) => String(a.id).localeCompare(String(b.id)));
+    return calls;
+  }, { firstId, secondId })).toEqual([
+    { id: firstId, folderId: "folder-1" },
+    { id: secondId, folderId: "folder-1" },
+  ].sort((a, b) => String(a.id).localeCompare(String(b.id))));
+  await expect(sidebar.getByRole("button", { name: "Select", exact: true })).toBeVisible();
+
+  first = sidebar.locator(".side-item.ses", { hasText: titles[0] });
+  second = sidebar.locator(".side-item.ses", { hasText: titles[1] });
+  await sidebar.getByRole("button", { name: "Select", exact: true }).click();
+  await first.click();
+  await second.click();
+  await sidebar.getByTestId("bulk-delete-sessions").click();
+
+  const confirm = page.locator(".confirm-modal");
+  await expect(confirm).toContainText("Delete 2 conversations? This cannot be undone.");
+  await page.keyboard.press("Escape");
+  await expect(confirm).toHaveCount(0);
+  await expect(sidebar.getByTestId("bulk-delete-sessions")).toBeVisible();
+  await expect(first).toHaveAttribute("aria-pressed", "true");
+
+  await sidebar.getByTestId("bulk-delete-sessions").click();
+  await confirm.getByRole("button", { name: "Delete", exact: true }).click();
+  await expect(first).toHaveCount(0);
+  await expect(second).toHaveCount(0);
+  await expect(keep).toBeVisible();
+  await expect.poll(() => page.evaluate(({ firstId, secondId }) => {
+    const ids = ((window as any).__sendInvokeLog ?? [])
+      .filter((call: any) => call.cmd === "delete_session")
+      .map((call: any) => call.args instanceof Map ? Object.fromEntries(call.args) : call.args)
+      .map((args: any) => args.id);
+    return [firstId, secondId].every((id) => ids.includes(id));
+  }, { firstId, secondId })).toBe(true);
+});
+
 test("group action button visibly renames and deletes groups", async ({ page }) => {
   await page.addInitScript(parallelMock);
   await page.goto("/");
@@ -1768,7 +2314,7 @@ test("Ask Agent once resolves Specialist plus Executor without changing the pare
 
   const panel = page.locator(".rightpane");
   await expect(panel).toBeVisible();
-  await expect(panel.locator(".sidechat-in-pane")).toBeVisible();
+  await expect(panel.locator(".ask-agent-once-in-pane")).toBeVisible();
   await expect(panel.getByText("Side answer: what did the main thread miss?")).toBeVisible();
   const firstCard = panel.getByTestId("side-answer-card")
     .filter({ hasText: "what did the main thread miss?" });
@@ -1838,7 +2384,7 @@ test("persisted Side Answers stay at the latest card after switching tabs", asyn
   await page.getByRole("button", { name: "Ask Agent once" }).click();
 
   const panel = page.locator(".rightpane");
-  const log = panel.locator(".sidechat-log");
+  const log = panel.locator(".ask-agent-once-log");
   await expect(panel.getByText("Side answer line 40")).toBeVisible();
   await expect.poll(() => log.evaluate((element) =>
     element.scrollHeight > element.clientHeight,
@@ -1911,7 +2457,7 @@ test("Side Answers require explicit adoption and explicit manual chaining", asyn
     attemptId: firstAttempt,
   });
   await firstCard.getByRole("button", { name: "Use as Agent input" }).click();
-  await expect(panel.getByTestId("sidechat-prior-result")).toBeVisible();
+  await expect(panel.getByTestId("ask-agent-once-prior-result")).toBeVisible();
   await panel.getByPlaceholder("Ask this Specialist once…").fill("second isolated question");
   await panel.getByRole("button", { name: "Ask once" }).click();
   await expect.poll(() => lastInvokeArgs(page, "ask_agent_once")).toMatchObject({
@@ -1920,7 +2466,7 @@ test("Side Answers require explicit adoption and explicit manual chaining", asyn
       priorResultAttemptIds: [firstAttempt],
     },
   });
-  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(0);
+  await expect(panel.getByTestId("ask-agent-once-prior-result")).toHaveCount(0);
 
   await composer(page).fill("");
   await firstCard.getByRole("button", { name: "Add to discussion" }).click();
@@ -2002,14 +2548,14 @@ for (const failure of [
     await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
     await selectAssistantReplyText(page);
     await page.locator(".selection-popup")
-      .getByRole("button", { name: "Quote in side chat" }).click();
-    await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+      .getByRole("button", { name: "Quote in Ask Agent once" }).click();
+    await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(1);
 
     await panel.getByText("Selected Artifacts: 0").click();
     const artifact = panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" });
     await artifact.click();
     await expect(artifact).toBeChecked();
-    await panel.locator("#side-chat-input").fill(failure.question);
+    await panel.locator("#ask-agent-once-input").fill(failure.question);
     await panel.getByRole("button", { name: "Ask once" }).click();
 
     if (failure.question === "BLOCK_CONTEXT") {
@@ -2017,9 +2563,9 @@ for (const failure of [
     } else {
       await expect(panel.getByRole("alert")).toContainText("Mock Ask Agent provider unavailable");
     }
-    await expect(panel.locator("#side-chat-input")).toHaveValue(failure.question);
-    await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
-    await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(1);
+    await expect(panel.locator("#ask-agent-once-input")).toHaveValue(failure.question);
+    await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(1);
+    await expect(panel.getByTestId("ask-agent-once-prior-result")).toHaveCount(1);
     await expect(panel.getByRole("button", { name: "Ask once" })).toBeEnabled();
     await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
     await panel.getByText("Selected Artifacts: 1").click();
@@ -2056,27 +2602,27 @@ test("Ask Agent once keeps staged inputs until durable acceptance", async ({ pag
   await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
   await selectAssistantReplyText(page);
   await page.locator(".selection-popup")
-    .getByRole("button", { name: "Quote in side chat" }).click();
+    .getByRole("button", { name: "Quote in Ask Agent once" }).click();
   await panel.getByText("Selected Artifacts: 0").click();
   await panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" }).click();
-  await panel.locator("#side-chat-input").fill("PENDING_ACCEPTANCE");
+  await panel.locator("#ask-agent-once-input").fill("PENDING_ACCEPTANCE");
   await panel.getByRole("button", { name: "Ask once" }).click();
 
   const workflowId = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
   expect(workflowId).toBeTruthy();
-  await expect(panel.locator("#side-chat-input")).toHaveValue("PENDING_ACCEPTANCE");
-  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
-  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(1);
+  await expect(panel.locator("#ask-agent-once-input")).toHaveValue("PENDING_ACCEPTANCE");
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(1);
+  await expect(panel.getByTestId("ask-agent-once-prior-result")).toHaveCount(1);
   await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
-  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(panel.locator(".ask-agent-once-cancel")).toHaveCount(0);
 
   expect(await page.evaluate((id) => {
     return (window as any).__resolveMockAskAcceptance(id);
   }, workflowId)).toBe(true);
-  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
-  await expect(panel.locator("#side-chat-input")).toHaveValue("");
-  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
-  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(0);
+  await expect(panel.locator(".ask-agent-once-cancel")).toBeVisible();
+  await expect(panel.locator("#ask-agent-once-input")).toHaveValue("");
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(0);
+  await expect(panel.getByTestId("ask-agent-once-prior-result")).toHaveCount(0);
   await expect(panel.getByText("Selected Artifacts: 0")).toBeVisible();
 });
 
@@ -2087,17 +2633,17 @@ test("a failed composer shortcut does not overwrite an existing Side Ask draft",
   await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
   await selectAssistantReplyText(page);
   await page.locator(".selection-popup")
-    .getByRole("button", { name: "Quote in side chat" }).click();
+    .getByRole("button", { name: "Quote in Ask Agent once" }).click();
   const panel = page.locator(".rightpane");
-  await panel.locator("#side-chat-input").fill("keep this existing side draft");
-  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+  await panel.locator("#ask-agent-once-input").fill("keep this existing side draft");
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(1);
 
   await composer(page).fill("PROVIDER_ERROR");
   await page.getByRole("button", { name: "Message options" }).click();
   await page.getByRole("main").getByRole("button", { name: "Ask Agent once" }).click();
   await expect(panel.getByRole("alert")).toContainText("Mock Ask Agent provider unavailable");
-  await expect(panel.locator("#side-chat-input")).toHaveValue("keep this existing side draft");
-  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
+  await expect(panel.locator("#ask-agent-once-input")).toHaveValue("keep this existing side draft");
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(1);
   await expect(panel.getByRole("button", { name: "Ask once" })).toBeEnabled();
   await expect.poll(() => lastInvokeArgs(page, "ask_agent_once"))
     .toMatchObject({ request: { question: "PROVIDER_ERROR" } });
@@ -2171,7 +2717,7 @@ test("Ask Agent once can Stop immediately after durable acceptance", async ({ pa
   await page.getByRole("button", { name: "Message options" }).click();
   await page.getByRole("button", { name: "Ask Agent once" }).click();
   const panel = page.locator(".rightpane");
-  const stop = panel.locator(".sidechat-cancel");
+  const stop = panel.locator(".ask-agent-once-cancel");
   await expect(stop).toBeVisible();
   const request = await lastInvokeArgs(page, "ask_agent_once");
   const workflowId = request?.request?.runId;
@@ -2183,7 +2729,7 @@ test("Ask Agent once can Stop immediately after durable acceptance", async ({ pa
   await expect.poll(async () => (await invokeArgsList(page, "cancel_ask_agent_once")).length)
     .toBe(1);
   await expect(stop).toHaveCount(0);
-  await panel.locator("#side-chat-input").fill("retry after stop");
+  await panel.locator("#ask-agent-once-input").fill("retry after stop");
   await expect(panel.getByRole("button", { name: "Ask once" })).toBeEnabled();
   await expect(panel.getByTestId("side-answer-card")
     .filter({ hasText: "PENDING_STOP" })).toHaveCount(0);
@@ -2194,7 +2740,7 @@ test("Ask Agent once can Stop immediately after durable acceptance", async ({ pa
   await page.getByRole("button", { name: "Message options" }).click();
   await page.getByRole("button", { name: "Ask Agent once" }).click();
   const recoveredPanel = page.locator(".rightpane");
-  await expect(recoveredPanel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(recoveredPanel.locator(".ask-agent-once-cancel")).toHaveCount(0);
   await expect(recoveredPanel.getByTestId("side-answer-card")
     .filter({ hasText: "PENDING_STOP" })).toHaveCount(0);
 });
@@ -2209,16 +2755,16 @@ test("Ask Agent once keeps concurrent workflow state isolated by session", async
   await page.getByRole("button", { name: "Message options" }).click();
   await page.getByRole("button", { name: "Ask Agent once" }).click();
   const panel = page.locator(".rightpane");
-  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  await expect(panel.locator(".ask-agent-once-cancel")).toBeVisible();
   const runA = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
   expect(runA).toBeTruthy();
 
   await sessionB.click();
   await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
-  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
-  await panel.locator("#side-chat-input").fill("PENDING_B");
+  await expect(panel.locator(".ask-agent-once-cancel")).toHaveCount(0);
+  await panel.locator("#ask-agent-once-input").fill("PENDING_B");
   await panel.getByRole("button", { name: "Ask once" }).click();
-  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  await expect(panel.locator(".ask-agent-once-cancel")).toBeVisible();
   const runB = (await lastInvokeArgs(page, "ask_agent_once"))?.request?.runId;
   expect(runB).toBeTruthy();
   expect(runB).not.toBe(runA);
@@ -2226,7 +2772,7 @@ test("Ask Agent once keeps concurrent workflow state isolated by session", async
 
   await sessionA.click();
   await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
-  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  await expect(panel.locator(".ask-agent-once-cancel")).toBeVisible();
   const listCallsBeforeB = (await invokeArgsList(page, "list_ask_agent_once_answers"))
     .filter((args) => args.sessionId === "s-model-b").length;
   await page.evaluate((id) => {
@@ -2234,13 +2780,13 @@ test("Ask Agent once keeps concurrent workflow state isolated by session", async
   }, runB);
   await expect.poll(async () => (await invokeArgsList(page, "list_ask_agent_once_answers"))
     .filter((args) => args.sessionId === "s-model-b").length).toBeGreaterThan(listCallsBeforeB);
-  await expect(panel.locator(".sidechat-cancel")).toBeVisible();
+  await expect(panel.locator(".ask-agent-once-cancel")).toBeVisible();
   await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_B" }))
     .toHaveCount(0);
 
   await sessionB.click();
   await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
-  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(panel.locator(".ask-agent-once-cancel")).toHaveCount(0);
   await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_B" }))
     .toContainText("Side answer: PENDING_B");
   const listCallsBeforeA = (await invokeArgsList(page, "list_ask_agent_once_answers"))
@@ -2255,7 +2801,7 @@ test("Ask Agent once keeps concurrent workflow state isolated by session", async
 
   await sessionA.click();
   await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
-  await expect(panel.locator(".sidechat-cancel")).toHaveCount(0);
+  await expect(panel.locator(".ask-agent-once-cancel")).toHaveCount(0);
   await expect(panel.getByTestId("side-answer-card").filter({ hasText: "PENDING_A" }))
     .toContainText("Side answer: PENDING_A");
   await expect.poll(async () => (await invokeArgsList(page, "ask_agent_once")).length).toBe(2);
@@ -2293,7 +2839,7 @@ test("Ask Agent once keeps every staged field isolated by parent session", async
       body.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
     });
     await page.locator(".selection-popup")
-      .getByRole("button", { name: "Quote in side chat" }).click();
+      .getByRole("button", { name: "Quote in Ask Agent once" }).click();
     await composer(page).fill(`prior ${session}`);
     await page.getByRole("button", { name: "Message options" }).click();
     await page.getByRole("main").getByRole("button", { name: "Ask Agent once" }).click();
@@ -2302,14 +2848,14 @@ test("Ask Agent once keeps every staged field isolated by parent session", async
     await prior.getByRole("button", { name: "Use as Agent input" }).click();
     await panel.getByText("Selected Artifacts: 0").click();
     await panel.getByRole("checkbox", { name: "Include Artifact evidence.tsv" }).click();
-    await panel.locator("#side-chat-input").fill(`draft ${session}`);
+    await panel.locator("#ask-agent-once-input").fill(`draft ${session}`);
   };
 
   const assertSession = async (session: "A" | "B") => {
     await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
-    await expect(panel.locator("#side-chat-input")).toHaveValue(`draft ${session}`);
-    await expect(panel.getByTestId("sidechat-quote")).toHaveCount(1);
-    await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(1);
+    await expect(panel.locator("#ask-agent-once-input")).toHaveValue(`draft ${session}`);
+    await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(1);
+    await expect(panel.getByTestId("ask-agent-once-prior-result")).toHaveCount(1);
     await expect(panel.getByText("Selected Artifacts: 1")).toBeVisible();
   };
 
@@ -2317,9 +2863,9 @@ test("Ask Agent once keeps every staged field isolated by parent session", async
   await stageSession("A");
   await sessionB.click();
   await panel.getByRole("button", { name: "Ask Agent once", exact: true }).click();
-  await expect(panel.locator("#side-chat-input")).toHaveValue("");
-  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
-  await expect(panel.getByTestId("sidechat-prior-result")).toHaveCount(0);
+  await expect(panel.locator("#ask-agent-once-input")).toHaveValue("");
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(0);
+  await expect(panel.getByTestId("ask-agent-once-prior-result")).toHaveCount(0);
   await expect(panel.getByText("Selected Artifacts: 0")).toBeVisible();
   await stageSession("B");
 
@@ -2432,7 +2978,7 @@ test("transcript selections add to the main composer without closing the right p
   const popup = page.locator(".selection-popup");
   await expect(popup.getByRole("button", { name: "Add to chat" })).toBeVisible();
   await expect(popup.getByRole("button", { name: "Ask AI in the conversation" })).toHaveCount(0);
-  await expect(popup.getByRole("button", { name: "Quote in side chat" })).toBeVisible();
+  await expect(popup.getByRole("button", { name: "Quote in Ask Agent once" })).toBeVisible();
   await popup.getByRole("button", { name: "Add to chat" }).click();
   await expect(page.locator(".composer-reference-chips .quote").last())
     .toContainText(selected.slice(0, 30));
@@ -2444,7 +2990,7 @@ test("transcript selections add to the main composer without closing the right p
   const menu = page.locator(".ctx-menu");
   await expect(menu.getByRole("button", { name: "Add to chat" })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Ask AI in the conversation" })).toHaveCount(0);
-  await expect(menu.getByRole("button", { name: "Quote in side chat" })).toBeVisible();
+  await expect(menu.getByRole("button", { name: "Quote in Ask Agent once" })).toBeVisible();
   await menu.getByRole("button", { name: "Add to chat" }).click();
   await expect(page.locator(".composer-reference-chips .quote")).toHaveCount(2);
   await expect(panel).toBeVisible();
@@ -2504,23 +3050,22 @@ test("selected text enters Ask-once only as an explicit reference", async ({ pag
 
   const selected = await selectAssistantReplyText(page);
   await page.locator(".selection-popup")
-    .getByRole("button", { name: "Quote in side chat" })
+    .getByRole("button", { name: "Quote in Ask Agent once" })
     .click();
 
   const panel = page.locator(".rightpane");
-  await expect(panel.locator(".sidechat-in-pane")).toBeVisible();
-  const quote = panel.getByTestId("sidechat-quote");
+  await expect(panel.locator(".ask-agent-once-in-pane")).toBeVisible();
+  const quote = panel.getByTestId("ask-agent-once-quote");
   await expect(quote).toContainText(selected.slice(0, 30));
   const input = panel.getByPlaceholder("Ask this Specialist once…");
   await expect(input).toBeFocused();
 
-  // Removing the staged quote leaves the side-chat draft untouched.
   await quote.getByRole("button", { name: "Remove attachment" }).click();
-  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(0);
 
   await selectAssistantReplyText(page);
   await page.locator(".selection-popup")
-    .getByRole("button", { name: "Quote in side chat" })
+    .getByRole("button", { name: "Quote in Ask Agent once" })
     .click();
   await input.fill("Why is this important?");
   await panel.getByRole("button", { name: "Ask once" }).click();
@@ -2536,6 +3081,462 @@ test("selected text enters Ask-once only as an explicit reference", async ({ pag
   });
   const args = (await lastInvokeArgs(page, "ask_agent_once")).request;
   expect(args.question).not.toContain(selected);
+  expect(args.question).not.toContain("AI source-edit instruction");
+  await expect(panel.getByTestId("ask-agent-once-quote")).toHaveCount(0);
+  await expect(input).toHaveValue("");
+});
+
+test("a selection Quick Action launches a parallel literature workflow", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("STEPSDEMO");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+
+  const selected = await selectAssistantReplyText(page);
+  const popup = page.locator(".selection-popup");
+  const action = popup.getByRole("button", { name: "Research literature" });
+  await expect(action).toBeVisible();
+  await action.click();
+
+  await expect.poll(() => lastInvokeArgs(page, "run_quick_action")).toMatchObject({
+    actionId: "literature_research",
+    input: { selection: selected },
+  });
+  await expect(page.locator(".selection-popup")).toHaveCount(0);
+  await expect(page.locator(".rightpane")).toBeVisible();
+  await expect(page.locator(".rightpane .agent-workflow-name"))
+    .toHaveText("Review the literature evidence for a selected passage");
+  await expect(page.locator(".msg.user")).toContainText("Run Quick Action");
+});
+
+test("selection Quick Actions are also available from the right-click menu", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("STEPSDEMO");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+
+  const selected = await selectAssistantReplyText(page, "contextmenu");
+  const menu = page.locator(".ctx-menu");
+  await menu.getByRole("button", { name: "Research literature" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "run_quick_action")).toMatchObject({
+    actionId: "literature_research",
+    input: { selection: selected },
+  });
+  await expect(page.locator(".ctx-menu")).toHaveCount(0);
+});
+
+test("Quick Actions opens its bound graph in the standalone Workflow Studio", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Quick Actions");
+
+  const row = page.getByTestId("quick-action-row")
+    .filter({ hasText: "Research literature" });
+  await expect(row).toBeVisible();
+  await expect(row).toContainText("Literature evidence review");
+  await row.getByTestId("quick-action-open-workflow").click();
+
+  await expect(page.locator(".settings-page")).toHaveClass(/workflow-studio-mode/);
+  await expect(page.locator(".settings-nav")).toBeHidden();
+  const studio = page.getByTestId("workflow-studio");
+  await expect(studio).toBeVisible();
+  const libraryLayout = await studio.locator(".workflow-studio-library").evaluate((library) => {
+    const bounds = library.getBoundingClientRect();
+    const buttons = [...library.querySelectorAll<HTMLElement>(".workflow-studio-library-actions button")]
+      .map((button) => button.getBoundingClientRect());
+    return {
+      inside: buttons.every((button) => button.left >= bounds.left
+        && button.right <= bounds.right),
+      stacked: buttons.length === 2 && buttons[1].top > buttons[0].bottom,
+    };
+  });
+  expect(libraryLayout).toEqual({ inside: true, stacked: true });
+  const studioBox = await studio.boundingBox();
+  const viewport = page.viewportSize()!;
+  expect(studioBox?.width ?? 0).toBeGreaterThan(viewport.width * 0.95);
+  expect(studioBox?.height ?? 0).toBeGreaterThan(viewport.height * 0.85);
+  await expect(studio.getByTestId("workflow-name"))
+    .toHaveValue("Literature evidence review");
+  const nodes = studio.getByTestId("workflow-graph-node");
+  await expect(nodes).toHaveCount(3);
+  await expect(nodes.nth(0)).toHaveAttribute("data-node-id", "supporting_evidence");
+  await expect(nodes.nth(1)).toHaveAttribute("data-node-id", "challenging_evidence");
+  await expect(nodes.nth(2)).toHaveAttribute("data-node-id", "synthesize");
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(2);
+  const positions = await nodes.evaluateAll((items) => items.map((item) => {
+    const box = item.getBoundingClientRect();
+    return { id: item.getAttribute("data-node-id"), x: box.x, y: box.y };
+  }));
+  const supporting = positions.find((item) => item.id === "supporting_evidence")!;
+  const challenging = positions.find((item) => item.id === "challenging_evidence")!;
+  const synthesize = positions.find((item) => item.id === "synthesize")!;
+  expect(Math.abs(supporting.x - challenging.x)).toBeLessThan(2);
+  expect(supporting.y).not.toBe(challenging.y);
+  expect(synthesize.x).toBeGreaterThan(supporting.x);
+
+  await nodes.filter({ hasText: "synthesize" })
+    .getByTestId("workflow-graph-node-select")
+    .click();
+  const inspector = studio.getByTestId("workflow-graph-inspector");
+  await expect(inspector.getByTestId("dynamic-task-id")).toHaveValue("synthesize");
+  await expect(inspector.getByTestId("workflow-graph-remove-edge")).toHaveCount(2);
+  const skillPicker = inspector.getByTestId("dynamic-task-skills");
+  await expect(skillPicker.getByTestId("dynamic-task-skill-option")).toHaveCount(0);
+  await skillPicker.getByTestId("dynamic-task-skill-search").fill("literature");
+  await expect(skillPicker.getByTestId("dynamic-task-skill-option")).toHaveCount(1);
+  await expect(skillPicker.getByTestId("dynamic-task-skill-option"))
+    .toContainText("literature-review");
+
+  const resizer = studio.getByTestId("workflow-graph-resizer");
+  await expect(resizer).toHaveAttribute("role", "separator");
+  const inspectorBeforeResize = await inspector.boundingBox();
+  await resizer.evaluate((handle) => {
+    const rect = handle.getBoundingClientRect();
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + 60;
+    handle.dispatchEvent(new PointerEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      pointerId: 17,
+      clientX: startX,
+      clientY: startY,
+    }));
+    handle.dispatchEvent(new PointerEvent("pointermove", {
+      bubbles: true,
+      buttons: 1,
+      pointerId: 17,
+      clientX: startX - 80,
+      clientY: startY,
+    }));
+    handle.dispatchEvent(new PointerEvent("pointerup", {
+      bubbles: true,
+      button: 0,
+      pointerId: 17,
+      clientX: startX - 80,
+      clientY: startY,
+    }));
+  });
+  await expect.poll(async () => {
+    const resized = await inspector.boundingBox();
+    return inspectorBeforeResize && resized
+      ? Math.round(resized.width - inspectorBeforeResize.width)
+      : 0;
+  }).toBeGreaterThan(60);
+  await expect(studio.getByTestId("workflow-graph-minimap")).toBeVisible();
+  await studio.getByTestId("workflow-graph-zoom-in").click();
+  await expect(studio.getByTestId("workflow-graph-fit")).toHaveText("110%");
+  await studio.getByTestId("workflow-graph-fit").click();
+  await expect(studio.getByTestId("workflow-graph-fit")).toHaveText("100%");
+  await expect(studio.getByTestId("workflow-save")).toHaveText("Save as copy");
+  const typography = await studio.evaluate((root) => {
+    const save = root.querySelector('[data-testid="workflow-save"]')!;
+    const nodeId = root.querySelector(".workflow-graph-node-title strong")!;
+    return {
+      studio: getComputedStyle(root).fontFamily,
+      save: getComputedStyle(save).fontFamily,
+      saveWeight: Number(getComputedStyle(save).fontWeight),
+      node: getComputedStyle(nodeId).fontFamily,
+    };
+  });
+  expect(typography.save).toBe(typography.studio);
+  expect(typography.saveWeight).toBeLessThanOrEqual(600);
+  expect(typography.node).not.toBe(typography.studio);
+});
+
+test("Workflow library includes a built-in Roundtable DAG", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+  const roundtable = studio.getByTestId("workflow-template-card")
+    .filter({ hasText: "Roundtable" });
+  await expect(roundtable).toContainText("neutral chair synthesis");
+  await roundtable.click();
+
+  const nodes = studio.getByTestId("workflow-graph-node");
+  await expect(nodes).toHaveCount(5);
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(6);
+  const positions = await nodes.evaluateAll((items) => items.map((item) => {
+    const box = item.getBoundingClientRect();
+    return { id: item.getAttribute("data-node-id"), x: box.x };
+  }));
+  const opening = positions.filter((item) => item.id?.endsWith("_opening"));
+  const reviews = positions.filter((item) => item.id?.endsWith("_review"));
+  const chair = positions.find((item) => item.id === "chair_synthesis")!;
+  expect(opening).toHaveLength(2);
+  expect(reviews).toHaveLength(2);
+  expect(Math.abs(opening[0].x - opening[1].x)).toBeLessThan(2);
+  expect(Math.abs(reviews[0].x - reviews[1].x)).toBeLessThan(2);
+  expect(reviews[0].x).toBeGreaterThan(opening[0].x);
+  expect(chair.x).toBeGreaterThan(reviews[0].x);
+});
+
+test("Workflow library includes the Wisp-native seven-node method-search DAG", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+  const template = studio.getByTestId("workflow-template-card")
+    .filter({ hasText: "Develop computational method" });
+  await expect(template).toContainText("durable method search");
+  await template.click();
+
+  const nodes = studio.getByTestId("workflow-graph-node");
+  await expect(nodes).toHaveCount(7);
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(8);
+  const rootPositions = await nodes.evaluateAll((items) => items
+    .filter((item) => ["literature_methods", "data_audit", "baseline_analysis"]
+      .includes(item.getAttribute("data-node-id") ?? ""))
+    .map((item) => item.getBoundingClientRect().x));
+  expect(rootPositions).toHaveLength(3);
+  expect(Math.max(...rootPositions) - Math.min(...rootPositions)).toBeLessThan(2);
+
+  const activityNode = studio.locator(
+    '[data-testid="workflow-graph-node"][data-node-id="method_search"]',
+  );
+  await expect(activityNode).toHaveClass(/run-activity/);
+  await activityNode.getByTestId("workflow-graph-node-select").click();
+  const inspector = studio.getByTestId("workflow-graph-inspector");
+  await expect(inspector.getByTestId("dynamic-task-type"))
+    .toHaveValue("run_activity");
+  await expect(inspector.getByTestId("run-activity-config")).toBeVisible();
+  await expect(inspector.getByTestId("run-activity-input-task"))
+    .toHaveValue("prepare_contract");
+  await expect(inspector.getByTestId("run-activity-max-candidates")).toHaveValue("20");
+  await expect(inspector.getByTestId("dynamic-task-capabilities")).toBeHidden();
+  await expect(inspector.getByTestId("dynamic-task-skills")).toBeHidden();
+  await expect(inspector.getByTestId("dynamic-task-specialist")).toBeHidden();
+  await expect(studio.getByTestId("workflow-save")).toHaveText("Save as copy");
+});
+
+test("Skill Portfolio Planner uses the selected model and opens an unbudgeted editable DAG", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+
+  await studio.getByTestId("portfolio-planner-open").click();
+  await expect(page.getByTestId("portfolio-planner-overlay")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("portfolio-planner-overlay")).toBeHidden();
+
+  await studio.getByTestId("portfolio-planner-open").click();
+  await expect(page.getByTestId("portfolio-planner-overlay")).toContainText(
+    "Ask a selected model to build an explainable workflow",
+  );
+  await expect(page.getByTestId("portfolio-tier")).toHaveCount(0);
+  await expect(page.getByTestId("portfolio-total")).toHaveCount(0);
+  await expect(page.getByTestId("portfolio-reserve")).toHaveCount(0);
+  await page.getByTestId("portfolio-model").selectOption("opus");
+  await page.getByTestId("portfolio-request").fill("Design an oncology omics study");
+  await page.getByTestId("portfolio-generate").click();
+  await expect.poll(() => lastInvokeArgs(page, "plan_skill_portfolio")).toEqual({
+    request: {
+      request: "Design an oncology omics study",
+      model_id: "opus",
+    },
+  });
+  const card = page.getByTestId("portfolio-plan-card");
+  await expect(card).toContainText("3 tasks · 2 Skills · planned by opus-4.8");
+  await expect(card).toContainText("Task budgets are unset");
+  await card.getByTestId("portfolio-edit-studio").click();
+  await expect(studio.getByTestId("workflow-graph-node")).toHaveCount(3);
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(2);
+});
+
+test("Workflow Studio reuses the roundtable generator and saves a Quick Action binding", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+  await expect(studio).toBeVisible();
+
+  await studio.getByTestId("workflow-new").click();
+  await studio.getByTestId("workflow-studio-config").locator(":scope > summary").click();
+  await studio.getByTestId("workflow-name").fill("Architecture roundtable");
+  await studio.getByTestId("workflow-goal").fill("Choose a website architecture");
+  await studio.getByTestId("roundtable-template").locator("summary").click();
+  await studio.getByTestId("roundtable-apply").click();
+  await expect(studio.getByTestId("workflow-graph-node")).toHaveCount(5);
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(6);
+  const skillPicker = studio.getByTestId("workflow-graph-inspector")
+    .getByTestId("dynamic-task-skills");
+  await skillPicker.getByTestId("dynamic-task-skill-search").fill("analysis");
+  await skillPicker.getByTestId("dynamic-task-skill-option")
+    .filter({ hasText: "analysis-workflow" })
+    .click();
+  await expect(skillPicker.getByTestId("dynamic-task-selected-skills"))
+    .toContainText("analysis-workflow · bundled");
+  await studio.getByTestId("workflow-save").click();
+
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: {
+      id: "",
+      name: "Architecture roundtable",
+      proposal: {
+        goal: "Choose a website architecture",
+        tasks: [
+          { id: "seat_1_opening", depends_on: [], skill_ids: ["analysis-workflow"] },
+          { id: "seat_2_opening", depends_on: [] },
+          {
+            id: "seat_1_review",
+            depends_on: ["seat_1_opening", "seat_2_opening"],
+          },
+          {
+            id: "seat_2_review",
+            depends_on: ["seat_1_opening", "seat_2_opening"],
+          },
+          {
+            id: "chair_synthesis",
+            depends_on: ["seat_1_review", "seat_2_review"],
+          },
+        ],
+      },
+    },
+  });
+  await expect(studio.getByTestId("workflow-template-card")).toHaveCount(4);
+
+  await studio.getByTestId("workflow-studio-back").click();
+  await expect(page.locator(".settings-nav")).toBeVisible();
+  await page.getByTestId("quick-action-new").click();
+  await page.getByTestId("quick-action-name").fill("Discuss selection");
+  await page.getByTestId("quick-action-workflow").selectOption("workflow_3");
+  await page.getByTestId("quick-action-save").click();
+  await expect.poll(() => lastInvokeArgs(page, "save_quick_action")).toMatchObject({
+    action: {
+      name: "Discuss selection",
+      workflow_template_id: "workflow_3",
+      context: "selection",
+      enabled: true,
+    },
+  });
+  await expect(page.getByTestId("quick-action-row")
+    .filter({ hasText: "Discuss selection" })).toContainText("Architecture roundtable");
+});
+
+test("Workflow graph edits nodes and dependencies directly on the canvas", async ({ page }) => {
+  await enterApp(page);
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+  await studio.getByTestId("workflow-new").click();
+  await studio.getByTestId("workflow-studio-config").locator(":scope > summary").click();
+  await studio.getByTestId("workflow-name").fill("Graph pipeline");
+  await studio.getByTestId("workflow-goal").fill("Compare two branches");
+
+  const inspector = studio.getByTestId("workflow-graph-inspector");
+  await inspector.getByTestId("dynamic-task-id").fill("fetch_a");
+  await inspector.getByTestId("dynamic-task-instruction").fill("Fetch branch A");
+  await studio.getByTestId("workflow-graph-add-node").click();
+  await inspector.getByTestId("dynamic-task-id").fill("fetch_b");
+  await inspector.getByTestId("dynamic-task-instruction").fill("Fetch branch B");
+  await studio.getByTestId("workflow-graph-add-after").click();
+  await inspector.getByTestId("dynamic-task-id").fill("merge");
+  await inspector.getByTestId("dynamic-task-instruction").fill("Merge both branches");
+
+  const byId = (id: string) =>
+    studio.locator(`[data-testid="workflow-graph-node"][data-node-id="${id}"]`);
+
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(1);
+  await expect(studio.locator(
+    '[data-testid="workflow-graph-edge"][data-source="fetch_b"][data-target="merge"]',
+  )).toHaveCount(1);
+
+  await byId("fetch_a").getByTestId("workflow-graph-connect").click();
+  await expect(studio.getByTestId("workflow-graph-connect-hint")).toContainText("fetch_a");
+  await byId("merge").getByTestId("workflow-graph-node-select").click();
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(2);
+  await expect(studio.locator(
+    '[data-testid="workflow-graph-edge"][data-source="fetch_a"][data-target="merge"]',
+  )).toHaveCount(1);
+
+  const positions = await studio.getByTestId("workflow-graph-node")
+    .evaluateAll((items) => Object.fromEntries(items.map((item) => {
+      const box = item.getBoundingClientRect();
+      return [item.getAttribute("data-node-id"), { x: box.x, y: box.y }];
+    })));
+  expect(Math.abs(positions.fetch_a.x - positions.fetch_b.x)).toBeLessThan(2);
+  expect(positions.merge.x).toBeGreaterThan(positions.fetch_a.x);
+
+  await studio.locator(
+    '[data-testid="workflow-graph-edge-group"][data-source="fetch_a"][data-target="merge"]',
+  ).getByTestId("workflow-graph-edge-delete").click({ force: true });
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(1);
+
+  await inspector.getByTestId("workflow-graph-remove-edge")
+    .filter({ hasText: "fetch_b" })
+    .click();
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(0);
+
+  await byId("fetch_b").getByTestId("workflow-graph-connect").click();
+  await byId("merge").getByTestId("workflow-graph-node-select").click();
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(1);
+
+  await byId("merge").getByTestId("workflow-graph-connect").click();
+  await byId("fetch_b").getByTestId("workflow-graph-node-select").click();
+  await expect(studio.getByTestId("workflow-studio-error")).toContainText("cycle");
+  await expect(studio.getByTestId("workflow-graph-edge")).toHaveCount(1);
+
+  await byId("fetch_a").getByTestId("workflow-graph-connect").click();
+  await expect(studio.getByTestId("workflow-graph-connect-hint")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(studio.getByTestId("workflow-graph-connect-hint")).toHaveCount(0);
+
+  const nodeCountBeforeDblclick = await studio.getByTestId("workflow-graph-node").count();
+  // Top-left padding is empty of nodes (nodes start ~58px down); use element-relative dblclick.
+  await studio.getByTestId("workflow-graph-canvas").dblclick({ position: { x: 12, y: 12 } });
+  await expect(studio.getByTestId("workflow-graph-node")).toHaveCount(nodeCountBeforeDblclick + 1);
+  await inspector.getByTestId("dynamic-task-id").fill("fetch_c");
+  await inspector.getByTestId("dynamic-task-instruction").fill("Fetch branch C");
+
+  await byId("fetch_a").getByTestId("workflow-graph-delete-node").click();
+  await expect(studio.getByTestId("workflow-graph-node")).toHaveCount(3);
+  await studio.getByTestId("workflow-save").click();
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: {
+      name: "Graph pipeline",
+      proposal: {
+        tasks: [
+          { id: "fetch_b", depends_on: [] },
+          { id: "merge", depends_on: ["fetch_b"] },
+          { id: "fetch_c", depends_on: [] },
+        ],
+      },
+    },
+  });
+  expect(await byId("fetch_a").count()).toBe(0);
+});
+
+test("selected text can be staged as a removable side-chat quote", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("STEPSDEMO");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+
+  const selected = await selectAssistantReplyText(page);
+  await page.locator(".selection-popup")
+    .getByRole("button", { name: "Quote in side chat" })
+    .click();
+
+  const panel = page.locator(".rightpane");
+  await expect(panel.locator(".sidechat-in-pane")).toBeVisible();
+  const quote = panel.getByTestId("sidechat-quote");
+  await expect(quote).toContainText(selected.slice(0, 30));
+  const input = panel.getByPlaceholder("Follow up…");
+  await expect(input).toBeFocused();
+
+  // Removing the staged quote leaves the side-chat draft untouched.
+  await quote.getByRole("button", { name: "Remove attachment" }).click();
+  await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
+
+  await selectAssistantReplyText(page);
+  await page.locator(".selection-popup")
+    .getByRole("button", { name: "Quote in side chat" })
+    .click();
+  await input.fill("Why is this important?");
+  await panel.getByRole("button", { name: "Send" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "side_chat")).toMatchObject({
+    sessionId: "s-current",
+  });
+  const args = await lastInvokeArgs(page, "side_chat");
+  expect(args.question).toContain("Why is this important?");
+  expect(args.question).toContain(selected);
   expect(args.question).not.toContain("AI source-edit instruction");
   await expect(panel.getByTestId("sidechat-quote")).toHaveCount(0);
   await expect(input).toHaveValue("");
@@ -2587,6 +3588,93 @@ test("branch on an earlier user message opens a new session from that point", as
     sessionId: expect.stringMatching(/^branch-/),
     message: "first idea, but normalize first",
   });
+});
+
+test("editing a middle message asks for confirmation before rewinding", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("first idea");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("second idea");
+  await page.getByRole("button", { name: "Send" }).click();
+  const firstUser = page.locator(".msg.user", { hasText: "first idea" });
+  await expect(page.locator(".msg.user", { hasText: "second idea" })).toBeVisible();
+  await expect(page.locator(".msg.assistant")).toHaveCount(2, { timeout: 10_000 });
+  await expect(firstUser.getByRole("button", { name: "Edit" })).toBeEnabled();
+
+  const modal = page.getByTestId("edit-confirm-modal");
+  await firstUser.getByRole("button", { name: "Edit" }).click();
+  await expect(modal).toBeVisible();
+  await expect(modal).toContainText("permanently deletes all conversation after this message");
+  // While the modal is open nothing is rewound and the transcript is intact.
+  expect(await lastInvokeArgs(page, "rewind_session")).toBeNull();
+  await expect(page.locator(".msg.user", { hasText: "second idea" })).toBeVisible();
+
+  // Confirming Edit runs the destructive rewind to the first message.
+  await modal.getByRole("button", { name: "Edit", exact: true }).click();
+  await expect(modal).toHaveCount(0);
+  await expect.poll(() => lastInvokeArgs(page, "rewind_session")).toMatchObject({
+    sessionId: expect.stringMatching(/^s-/),
+    userIndex: 0,
+  });
+  await expect(composer(page)).toHaveValue("first idea");
+  await expect(page.locator(".msg.user", { hasText: "second idea" })).toHaveCount(0);
+  await expect(page.locator(".msg.assistant")).toHaveCount(0);
+});
+
+test("edit confirmation can branch instead of rewinding", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("first idea");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("second idea");
+  await page.getByRole("button", { name: "Send" }).click();
+  const firstUser = page.locator(".msg.user", { hasText: "first idea" });
+  await expect(page.locator(".msg.user", { hasText: "second idea" })).toBeVisible();
+  await expect(page.locator(".msg.assistant")).toHaveCount(2, { timeout: 10_000 });
+  await expect(firstUser.getByRole("button", { name: "Edit" })).toBeEnabled();
+
+  const modal = page.getByTestId("edit-confirm-modal");
+  await firstUser.getByRole("button", { name: "Edit" }).click();
+  await expect(modal).toBeVisible();
+  await modal.getByRole("button", { name: "Branch" }).click();
+  await expect(modal).toHaveCount(0);
+
+  await expect.poll(() => lastInvokeArgs(page, "branch_session")).toMatchObject({
+    sessionId: expect.stringMatching(/^s-/),
+    title: "first idea",
+    userIndex: 0,
+  });
+  // Branching is non-destructive: no rewind happened.
+  expect(await lastInvokeArgs(page, "rewind_session")).toBeNull();
+  await expect(composer(page)).toHaveValue("first idea");
+});
+
+test("Escape closes only the edit confirmation modal and keeps the transcript", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("first idea");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+
+  await composer(page).fill("second idea");
+  await page.getByRole("button", { name: "Send" }).click();
+  const firstUser = page.locator(".msg.user", { hasText: "first idea" });
+  await expect(page.locator(".msg.user", { hasText: "second idea" })).toBeVisible();
+  await expect(page.locator(".msg.assistant")).toHaveCount(2, { timeout: 10_000 });
+  await expect(firstUser.getByRole("button", { name: "Edit" })).toBeEnabled();
+
+  const modal = page.getByTestId("edit-confirm-modal");
+  await firstUser.getByRole("button", { name: "Edit" }).click();
+  await expect(modal).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
+  // One Escape closed the modal only — no rewind, no branch, transcript intact.
+  expect(await lastInvokeArgs(page, "rewind_session")).toBeNull();
+  expect(await lastInvokeArgs(page, "branch_session")).toBeNull();
+  await expect(page.locator(".msg.user", { hasText: "second idea" })).toBeVisible();
+  await expect(page.locator(".msg.assistant")).toHaveCount(2);
 });
 
 test("generic content menus do not expose session export", async ({ page }) => {
@@ -2723,6 +3811,66 @@ test("workspace file context menu attaches its path to the composer", async ({ p
   await expect(composer(page)).toHaveValue("");
 });
 
+test("artifact tile attaches to the chat from its context and more menus", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("make a volcano plot volcano.png");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible({ timeout: 10_000 });
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+
+  const tile = page.locator('.rp-tile[data-artifact-name="volcano.png"]');
+  await expect(tile).toBeVisible();
+
+  // Right-click → "Attach to chat" drops the artifact path into the composer.
+  await tile.click({ button: "right" });
+  await page.locator(".ctx-menu").getByRole("button", { name: "Attach to chat" }).click();
+  await expect(page.locator(".composer-attachment.ready")).toHaveText("volcano.png");
+  await expect(composer(page)).toHaveValue("");
+
+  // The "More" menu offers the same handoff; re-attaching dedupes to one chip.
+  await tile.getByRole("button", { name: "More" }).click();
+  await page.locator(".rp-tile-menu").getByRole("button", { name: "Attach to chat" }).click();
+  await expect(page.locator(".composer-attachment.ready")).toHaveCount(1);
+});
+
+test("workspace Files panel navigates deeply nested analysis modules", async ({ page }) => {
+  await enterApp(page);
+  await page.getByRole("button", { name: "Files" }).click();
+
+  await page.locator('.fb-row[data-workspace-path="DEG"]').click();
+  await expect(page.locator(".fb-path")).toHaveText("DEG");
+  await expect(page.locator('.fb-row[data-workspace-path="DEG/scripts"]')).toBeVisible();
+  await expect(page.locator('.fb-row[data-workspace-path="DEG/output"]')).toBeVisible();
+
+  await page.locator('.fb-row[data-workspace-path="DEG/output"]').click();
+  await page.locator('.fb-row[data-workspace-path="DEG/output/figures"]').click();
+  await expect(page.locator(".fb-path")).toHaveText("DEG/output/figures");
+  await expect(
+    page.locator('.fb-row[data-workspace-path="DEG/output/figures/volcano.png"]'),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Refresh" }).click();
+  await expect(
+    page.locator('.fb-row[data-workspace-path="DEG/output/figures/volcano.png"]'),
+  ).toBeVisible();
+});
+
+test("workspace folder can be added to chat context (#694)", async ({ page }) => {
+  await enterApp(page);
+  await page.getByRole("button", { name: "Files" }).click();
+
+  const folder = page.locator('.fb-row.dir[data-workspace-path="DEG"]');
+  await folder.click({ button: "right" });
+  await page.locator(".ctx-menu").getByRole("button", { name: "Add folder to chat" }).click();
+
+  await expect(page.locator(".composer-attachment.ready")).toHaveText("DEG");
+  await composer(page).fill("Inspect this directory");
+  await composer(page).press("Enter");
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toMatchObject({
+    message: "Inspect this directory\n\nUploaded files: DEG",
+  });
+});
+
 test("workspace file can be registered as an artifact", async ({ page }) => {
   await enterApp(page);
   await page.getByRole("button", { name: "Files" }).click();
@@ -2795,17 +3943,7 @@ test("Files creates, renames, deletes, and refreshes local entries", async ({ pa
   await expect.poll(() => lastInvokeArgs(page, "list_dir")).toMatchObject({ path: "." });
 });
 
-test("text-entry context menu pastes into the field that was clicked", async ({ page }) => {
-  await page.addInitScript(() => {
-    let clipboardText = "";
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: {
-        readText: async () => clipboardText,
-        writeText: async (value: string) => { clipboardText = value; },
-      },
-    });
-  });
+test("text entries keep the native context menu", async ({ page }) => {
   await enterApp(page);
   await page.locator(".proj-switch").click();
   await page.getByRole("button", { name: "Project settings" }).click();
@@ -2813,19 +3951,15 @@ test("text-entry context menu pastes into the field that was clicked", async ({ 
   const modal = page.locator(".proj-settings-modal");
   const name = modal.locator("input").first();
   const description = modal.locator("textarea").first();
-  await description.fill("");
-  await page.evaluate(() => navigator.clipboard.writeText("context-target"));
-  await description.click({ button: "right" });
-  await page.locator(".ctx-menu").getByRole("button", { name: "Paste" }).click();
-  await expect(description).toHaveValue("context-target");
-  await expect(name).not.toHaveValue("context-target");
-
-  await name.fill("");
-  await page.evaluate(() => navigator.clipboard.writeText("name-target"));
-  await name.click({ button: "right" });
-  await page.locator(".ctx-menu").getByRole("button", { name: "Paste" }).click();
-  await expect(name).toHaveValue("name-target");
-  await expect(description).toHaveValue("context-target");
+  for (const entry of [name, description]) {
+    const defaultPrevented = await entry.evaluate((element) => {
+      const event = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+      element.dispatchEvent(event);
+      return event.defaultPrevented;
+    });
+    expect(defaultPrevented).toBe(false);
+    await expect(page.locator(".ctx-menu")).toHaveCount(0);
+  }
 });
 
 test("center structure and FASTA previews fill the available height", async ({ page }) => {
@@ -2876,6 +4010,13 @@ test("script previews show source while unknown file types are explicitly unsupp
   await openInCenter("pixi.toml");
   await expect(page.locator(".center-file-preview .rp-code-body code")).toHaveClass(/language-ini/);
   await expect(page.locator(".center-file-preview")).toContainText("[project]");
+
+  await openInCenter("protocol.rtf");
+  await expect(page.locator('.center-file-preview[data-preview-kind="document"]')).toContainText(
+    "Experimental protocol",
+  );
+  await expect(page.locator('.center-file-preview[data-preview-kind="document"] strong')).toHaveText("12000 g");
+  await expect.poll(() => lastInvokeArgs(page, "read_file")).toMatchObject({ path: "protocol.rtf" });
 
   // Genuinely binary payloads stay explicitly unsupported.
   await openInCenter("analysis.unknown");
@@ -3247,6 +4388,42 @@ test("settings manages servers and probes them with the default environment skil
   });
 });
 
+test("runtime interpreter dialog prefills probed paths and picks files (#651)", async ({ page }) => {
+  // Simulate a successful probe that found interpreters outside PATH: the
+  // context has no explicit config, only probe results. Patch the mock before
+  // the app boots so every fetch of the contexts sees the probe data.
+  await page.addInitScript(() => {
+    const local = (window as any).__mockExecutionContexts.find((item: any) => item.id === "local");
+    local.config_json = "{}";
+    local.capabilities_json = JSON.stringify({
+      python_executable: "/opt/conda/bin/python",
+      rscript_executable: "D:\\R-4.5.2\\bin\\Rscript.exe",
+      r_jsonlite: true,
+    });
+  });
+  await enterApp(page);
+  await openSettingsSection(page, "Environments");
+
+  const local = page.locator('.environment-settings-row[data-context-id="local"]');
+  await local.getByRole("button", { name: "Configure runtime interpreters" }).click();
+  const python = page.locator("#runtime-python-executable");
+  const rscript = page.locator("#runtime-rscript-executable");
+  await expect(python).toHaveValue("/opt/conda/bin/python");
+  await expect(rscript).toHaveValue("D:\\R-4.5.2\\bin\\Rscript.exe");
+
+  // The local context offers a native file picker (mocked) that fills the field.
+  const pythonPicker = page.locator(".runtime-config-picker", { has: python });
+  await pythonPicker.getByRole("button", { name: "Browse…" }).click();
+  await expect(python).toHaveValue("/mock/picked/Rscript");
+  await page.keyboard.press("Escape");
+
+  // Remote contexts have no local file picker, but still prefill probed paths.
+  const server = page.locator('.environment-settings-row[data-context-id="ssh:gpu-server"]');
+  await server.getByRole("button", { name: "Configure runtime interpreters" }).click();
+  await expect(page.locator("#runtime-rscript-executable")).toHaveValue("/opt/R/bin/Rscript");
+  await expect(page.getByRole("button", { name: "Browse…" })).toHaveCount(0);
+});
+
 test("environment probe shows progress and classifies password authentication failure", async ({ page }) => {
   await enterApp(page);
   await openSettingsSection(page, "Environments");
@@ -3459,7 +4636,8 @@ test("project research graph opens from the sidebar in list and graph views", as
 
   const sidebar = page.locator(".sidebar");
   const navLabels = await sidebar.locator(".nav > .side-btn").allTextContents();
-  expect(navLabels.indexOf("Research graph")).toBe(navLabels.indexOf("Library") - 1);
+  expect(navLabels.indexOf("Research graph")).toBe(navLabels.indexOf("Publication") - 1);
+  expect(navLabels.indexOf("Publication")).toBe(navLabels.indexOf("Library") - 1);
 
   await sidebar.getByRole("button", { name: "Research graph", exact: true }).click();
   const modal = page.getByTestId("research-graph-modal");
@@ -3469,6 +4647,7 @@ test("project research graph opens from the sidebar in list and graph views", as
 
   await sidebar.getByRole("button", { name: "Research graph", exact: true }).click();
   await expect(modal).toBeVisible();
+  await expect(modal.locator(".research-graph-heading h2")).toHaveCSS("font-family", /Source Serif/);
   await expect(modal).toContainText("5 nodes · 3 relationships");
   await expect(modal.getByTestId("research-graph-list")).toBeVisible();
   await expect(modal.getByText("Use DESeq2 over edgeR")).toBeVisible();
@@ -3506,6 +4685,176 @@ test("project research graph opens from the sidebar in list and graph views", as
   await rightPanel.getByRole("button", { name: "Add panel" }).click();
   await expect(rightPanel.locator(".rp-tab-add-menu")
     .getByRole("button", { name: /Research graph/ })).toHaveCount(0);
+});
+
+test("registered Artifact opens publication binding and Escape keeps Workspace open", async ({ page }) => {
+  await enterApp(page, "/?mockPublication=draft");
+  await page.locator('[data-session-id="publication-session"]').click();
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+
+  const artifact = page.locator('.rp-tile[data-artifact-name="plddt_profile.png"]');
+  await expect(artifact).toBeVisible();
+  await artifact.getByRole("button", { name: "More" }).click();
+  await page.locator(".rp-tile-menu").getByRole("button", { name: "Use in publication" }).click();
+
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("publication-binding-dialog")).toHaveCount(0);
+  await expect(page.getByTestId("publication-workspace")).toBeVisible();
+  await expect(page.getByTestId("publication-manuscript-tree")).toContainText("Figure 2B");
+});
+
+test("Run surface binds an exact publication evidence source", async ({ page }) => {
+  await enterApp(page, "/?mockPublication=draft");
+  await selectRemoteContext(page);
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  await page.locator(".context-card", { hasText: "ssh:gpu-server" })
+    .getByRole("button", { name: "View runs" }).click();
+
+  const run = page.locator(".run-card", { hasText: "Kinase screen QC" });
+  await run.getByRole("button", { name: "Use in publication" }).click();
+  const dialog = page.getByTestId("publication-binding-dialog");
+  await expect(dialog).toContainText("run-kinase-001");
+  await dialog.locator("textarea").fill("Methods parameters and QC evidence");
+  await dialog.getByRole("button", { name: "Bind exact evidence" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "bind_publication_evidence")).toMatchObject({
+    input: {
+      sourceKind: "run",
+      sourceId: "run-kinase-001",
+      purpose: "Methods parameters and QC evidence",
+      selectionState: "selected",
+      visibility: "public",
+    },
+  });
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByTestId("publication-workspace")).toContainText("run-kinase-001");
+});
+
+test("method-search Run reviews the frozen contract before start and exposes controls", async ({ page }) => {
+  await enterApp(page, "/?mockMethodSearch=1");
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  await page.getByRole("button", { name: "Environment", exact: true }).click();
+  await page.locator(".context-card", { hasText: "Local machine" })
+    .getByRole("button", { name: "View runs" }).click();
+
+  const card = page.locator(".run-card", { hasText: "Develop computational method" });
+  await expect(card).toContainText("awaiting_approval");
+  await card.getByTestId("method-search-inspect").click();
+  const details = card.getByTestId("method-search-details");
+  await expect(details).toContainText("analysis/model.py::fit_model");
+  await expect(details).toContainText("0.537200");
+  await expect(details).toContainText("Candidate reachability");
+  await expect(details).toContainText("runtime_seconds lte 120");
+  await expect(details.getByTestId("method-search-start")).toBeVisible();
+  await expect(details.getByTestId("method-search-lineage")).toContainText("Candidate lineage (2)");
+  await expect(details.getByTestId("method-search-outputs")).toContainText("selected_method");
+
+  await details.getByTestId("method-search-start").click();
+  await expect.poll(() => lastInvokeArgs(page, "start_method_search"))
+    .toMatchObject({ runId: "method-search-001" });
+  await expect(details.getByTestId("method-search-pause")).toBeVisible();
+  await details.getByTestId("method-search-pause").click();
+  await expect.poll(() => lastInvokeArgs(page, "pause_method_search"))
+    .toMatchObject({ runId: "method-search-001" });
+  await expect(details.getByTestId("method-search-resume")).toBeVisible();
+  await details.getByTestId("method-search-resume").click();
+  await expect.poll(() => lastInvokeArgs(page, "resume_method_search"))
+    .toMatchObject({ runId: "method-search-001" });
+  await details.getByTestId("method-search-cancel").click();
+  await expect.poll(() => lastInvokeArgs(page, "cancel_method_search"))
+    .toMatchObject({ runId: "method-search-001" });
+  await expect(details).toContainText("Cancelled");
+});
+
+test("precise message evidence uses a stable locator and Escape closes only the top layer", async ({ page }) => {
+  await enterApp(page, "/?mockPublication=draft");
+  await page.locator(".sidebar").getByRole("button", { name: "Publication", exact: true }).click();
+
+  const workspace = page.getByTestId("publication-workspace");
+  await workspace.getByTestId("add-precise-publication-evidence").click();
+  await expect(page.getByTestId("publication-anchor-dialog")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("publication-anchor-dialog")).toHaveCount(0);
+  await expect(workspace).toBeVisible();
+
+  await workspace.getByTestId("add-precise-publication-evidence").click();
+  const anchor = page.getByTestId("publication-anchor-dialog");
+  await anchor.getByTestId("publication-anchor-frame").fill("publication-session");
+  await anchor.getByLabel("Message sequence").fill("7");
+  await anchor.getByLabel("UTF-8 byte start").fill("4");
+  await anchor.getByLabel("UTF-8 byte end").fill("19");
+  await anchor.getByTestId("publication-anchor-continue").click();
+
+  const binding = page.getByTestId("publication-binding-dialog");
+  await binding.locator("textarea").fill("Exact sentence supporting the main claim");
+  await binding.getByRole("button", { name: "Bind exact evidence" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "bind_publication_evidence")).toMatchObject({
+    input: {
+      sourceKind: "message_span",
+      purpose: "Exact sentence supporting the main claim",
+    },
+  });
+  const args = await lastInvokeArgs(page, "bind_publication_evidence");
+  expect(JSON.parse(args.input.sourceId)).toEqual({
+    byte_end: 19,
+    byte_start: 4,
+    frame_id: "publication-session",
+    message_seq: 7,
+  });
+});
+
+test("Frozen Publication is read-only and exposes exact source plus late-capture readiness", async ({ page }) => {
+  await enterApp(page, "/?mockPublication=frozen");
+  await page.locator(".sidebar").getByRole("button", { name: "Publication", exact: true }).click();
+
+  const workspace = page.getByTestId("publication-workspace");
+  await expect(workspace).toBeVisible();
+  await expect(workspace.getByTestId("publication-exact-source"))
+    .toHaveText("artifact-version-late-v4");
+  await expect(workspace).toContainText("historical_content_unverified");
+  await expect(workspace).toContainText("Historical bytes were unavailable");
+  await expect(workspace).toContainText("Late capture");
+  await expect(workspace).toContainText("A newer result exists");
+  await expect(workspace.getByRole("button", { name: "Freeze", exact: true })).toHaveCount(0);
+  await expect(workspace.getByRole("button", { name: "Add item", exact: true })).toHaveCount(0);
+  await expect(workspace.locator(".publication-binding-controls")).toHaveCount(0);
+  expect(await invokeArgsList(page, "update_publication_evidence_binding")).toHaveLength(0);
+});
+
+test("Frozen Publication verifies a Run and surfaces environment plus comparator results", async ({ page }) => {
+  await enterApp(page, "/?mockPublication=frozen");
+  await page.locator(".sidebar").getByRole("button", { name: "Publication", exact: true }).click();
+
+  const workspace = page.getByTestId("publication-workspace");
+  await workspace.getByTestId("verify-publication-run").click();
+  await expect.poll(() => lastInvokeArgs(page, "verify_publication_revision")).toMatchObject({
+    input: {
+      revisionId: "publication-revision-1",
+      sourceRunId: "run-kinase-001",
+      comparisons: [],
+    },
+  });
+  const reports = workspace.getByTestId("publication-reproduction-runs");
+  await expect(reports).toContainText("Environment matched");
+  await expect(reports).toContainText("results/figure2b.png");
+  await expect(reports).toContainText("sha256");
+  await expect(workspace.locator(".publication-capability")).toContainText("Reproduced");
+});
+
+test("Frozen Publication builds a selective Capsule and shows its immutable hashes", async ({ page }) => {
+  await enterApp(page, "/?mockPublication=frozen");
+  await page.locator(".sidebar").getByRole("button", { name: "Publication", exact: true }).click();
+
+  const workspace = page.getByTestId("publication-workspace");
+  await workspace.getByTestId("build-publication-capsule").click();
+  await expect.poll(() => lastInvokeArgs(page, "build_publication_capsule")).toEqual({
+    revisionId: "publication-revision-1",
+  });
+  const builds = workspace.getByTestId("publication-capsule-builds");
+  await expect(builds).toContainText("Succeeded");
+  await expect(builds).toContainText("sha256:cccccccccccc");
+  await expect(builds).toContainText("/exports/publication-capsule.zip");
 });
 
 test("right panel shows execution contexts and runs", async ({ page }) => {
@@ -3693,6 +5042,172 @@ test("monitor_run renders a live Run card inline without get_run polling", async
     runId: "run-local-002",
   });
   await expect(card).toContainText("Cancelled");
+});
+
+test("run monitor output stays pinned to the tail across poll rebuilds (#654)", async ({ page }) => {
+  // Eight long logical lines wrap far past the 150px pre, so it scrolls.
+  const longOutput = (tag: string) =>
+    Array.from({ length: 8 }, (_, index) => `${tag} line ${index} ` + "x".repeat(180)).join("\n");
+  const setOutput = (tag: string) =>
+    page.evaluate((stdout) => {
+      const run = (window as any).__mockRuns.find((item: any) => item.id === "run-local-002");
+      run.stdout_tail = stdout;
+    }, longOutput(tag));
+  const bottomGap = () =>
+    page
+      .locator('[data-run-id="run-local-002"] .run-monitor-output pre')
+      .evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+
+  await enterApp(page);
+  await page.evaluate(() => {
+    const run = (window as any).__mockRuns.find((item: any) => item.id === "run-local-002");
+    Object.assign(run, {
+      context_id: "local",
+      title: "Scrolling pipeline",
+      kind: "local",
+      status: "running",
+      created_at: Math.floor(Date.now() / 1000) - 30,
+      started_at: Math.floor(Date.now() / 1000) - 29,
+      // Non-empty progress keeps the one-second run refresh active.
+      progress_json: "{\"tick\":1}",
+    });
+  });
+  await setOutput("batch-1");
+
+  await composer(page).fill("MONITORRUN");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  const output = page.locator('[data-run-id="run-local-002"] .run-monitor-output pre');
+  await expect(output).toBeVisible();
+  await expect.poll(bottomGap, { timeout: 5_000 }).toBeLessThanOrEqual(2);
+
+  // Fresh output on the next poll rebuilds the card; the panel must re-pin.
+  await setOutput("batch-2");
+  await expect(output).toContainText("batch-2");
+  await expect.poll(bottomGap, { timeout: 5_000 }).toBeLessThanOrEqual(2);
+
+  // A scrolled-up user keeps their place instead of being yanked back down.
+  await output.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+  await setOutput("batch-3");
+  await expect(output).toContainText("batch-3");
+  await page.waitForTimeout(1_500);
+  expect(await output.evaluate((el) => el.scrollTop)).toBeLessThanOrEqual(2);
+
+  // Scrolling back to the bottom re-engages follow.
+  await output.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await setOutput("batch-4");
+  await expect(output).toContainText("batch-4");
+  await expect.poll(bottomGap, { timeout: 5_000 }).toBeLessThanOrEqual(2);
+
+  // Leave the run settled so its one-second refresh stops with this page.
+  await page.evaluate(() => {
+    const run = (window as any).__mockRuns.find((item: any) => item.id === "run-local-002");
+    Object.assign(run, { status: "succeeded", ended_at: Math.floor(Date.now() / 1000), exit_code: 0 });
+  });
+});
+
+test("a settled run card stops rebuilding itself on every poll (#654)", async ({ page }) => {
+  const longOutput = Array.from(
+    { length: 8 },
+    (_, index) => `settled line ${index} ` + "x".repeat(180),
+  ).join("\n");
+
+  await enterApp(page);
+  // The MONITORRUN turn never resolves, so the agent stays busy and the run
+  // list is polled once a second even though this run is already finished.
+  await page.evaluate((stdout) => {
+    const run = (window as any).__mockRuns.find((item: any) => item.id === "run-local-002");
+    Object.assign(run, {
+      context_id: "local",
+      title: "Settled pipeline",
+      kind: "local",
+      status: "failed",
+      created_at: Math.floor(Date.now() / 1000) - 30,
+      started_at: Math.floor(Date.now() / 1000) - 29,
+      ended_at: Math.floor(Date.now() / 1000) - 5,
+      exit_code: 1,
+      stdout_tail: stdout,
+      progress_json: "{}",
+    });
+  }, longOutput);
+
+  await composer(page).fill("MONITORRUN");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  const output = page.locator('[data-run-id="run-local-002"] .run-monitor-output pre');
+  await expect(output).toBeVisible();
+  const bottomGap = () =>
+    output.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+  await expect.poll(bottomGap, { timeout: 5_000 }).toBeLessThanOrEqual(2);
+
+  // Tag the live node. Identical poll results must leave it in place: replacing
+  // it is what reset the panel to its top edge for a frame, once per second.
+  await output.evaluate((el) => {
+    (el as any).__stableProbe = true;
+  });
+  await page.waitForTimeout(3_000);
+  expect(await output.evaluate((el) => (el as any).__stableProbe === true)).toBe(true);
+  expect(await bottomGap()).toBeLessThanOrEqual(2);
+});
+
+test("reasoning details stays open while more thinking streams in", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("RZSTREAM");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  const rz = page.locator("details.rz");
+  await expect(rz).toBeVisible();
+  await rz.locator("summary").click();
+  await expect(rz).toHaveAttribute("open", "open");
+
+  // The next streaming delta rebuilds the fingerprint-keyed row; the open
+  // state must survive the rebuild.
+  await expect(rz).toContainText("More reasoning arrives.");
+  await expect(rz).toHaveAttribute("open", "open");
+  await expect(rz).toContainText("First thought.");
+});
+
+test("active session Runs appear automatically with elapsed time and heartbeat (#593)", async ({ page }) => {
+  await page.goto("/");
+  await page.evaluate(() => {
+    const now = Math.floor(Date.now() / 1000);
+    const run = (window as any).__mockRuns.find((item: any) => item.id === "run-local-002");
+    Object.assign(run, {
+      frame_id: "s-complete",
+      title: "TF activity pipeline",
+      status: "running",
+      created_at: now - 95,
+      started_at: now - 90,
+      last_polled_at: now - 3,
+      stdout_tail: "Loading regulons\n2 of 3 stages complete",
+    });
+  });
+
+  await page.getByTestId("recent-session-card").nth(1).click();
+  const automatic = page.getByTestId("auto-run-monitor");
+  await expect(automatic).toBeVisible();
+  await expect(automatic).toContainText("TF activity pipeline");
+  await expect(automatic).toContainText("Elapsed 1m");
+  await expect(automatic).toContainText("Heartbeat");
+  await expect(automatic).toContainText("2 of 3 stages complete");
+});
+
+test("active Run elapsed time advances without waiting for a backend refresh (#663)", async ({ page }) => {
+  await page.goto("/?mockLiveRunClock=1");
+  await page.getByTestId("recent-session-card").nth(1).click();
+
+  const card = page.getByTestId("auto-run-monitor").locator(".run-monitor-card");
+  const meta = card.locator(".run-monitor-meta");
+  const elapsed = async () => (await meta.textContent())?.match(/Elapsed ([^·]+)/)?.[1].trim();
+  await expect.poll(elapsed).toMatch(/\d+s/);
+  await card.evaluate((element) => ((element as any).__clockStableProbe = true));
+  const initial = await elapsed();
+  await expect.poll(elapsed, { timeout: 3_000 }).not.toBe(initial);
+  expect(await card.evaluate((element) => (element as any).__clockStableProbe === true)).toBe(true);
 });
 
 test("image generation shows a placeholder and replaces it with the PNG", async ({ page }) => {
@@ -3927,31 +5442,27 @@ test("runtime inspector lists object metadata without loading object contents", 
     .toHaveAttribute("aria-pressed", "true");
 
   const beforeDrag = await rEnvironment.boundingBox();
-  await rEnvironment.locator(".runtime-environment-title").evaluate((handle) => {
-    const rect = handle.getBoundingClientRect();
-    const startX = rect.left + rect.width / 2;
-    const startY = rect.top + rect.height / 2;
-    handle.dispatchEvent(new PointerEvent("pointerdown", {
-      bubbles: true,
-      button: 0,
-      pointerId: 7,
-      clientX: startX,
-      clientY: startY,
-    }));
-    handle.dispatchEvent(new PointerEvent("pointermove", {
-      bubbles: true,
-      buttons: 1,
-      pointerId: 7,
-      clientX: startX - 120,
-      clientY: startY + 48,
-    }));
-    handle.dispatchEvent(new PointerEvent("pointerup", {
-      bubbles: true,
-      button: 0,
-      pointerId: 7,
-      clientX: startX - 120,
-      clientY: startY + 48,
-    }));
+  const dragHandle = rEnvironment.locator(".runtime-environment-title");
+  const dragBox = await dragHandle.boundingBox();
+  expect(dragBox).not.toBeNull();
+  const startX = dragBox!.x + dragBox!.width / 2;
+  const startY = dragBox!.y + dragBox!.height / 2;
+  // Dispatch each pointer phase separately and wait for the drag state before
+  // moving. Sending all three events in one evaluate callback lets Leptos batch
+  // the state transitions on a busy CI worker, so the move can observe no
+  // active drag even though the same sequence passes locally.
+  await dragHandle.dispatchEvent("pointerdown", {
+    button: 0,
+    pointerId: 7,
+    clientX: startX,
+    clientY: startY,
+  });
+  await expect(rEnvironment).toHaveClass(/is-dragging/);
+  await dragHandle.dispatchEvent("pointermove", {
+    buttons: 1,
+    pointerId: 7,
+    clientX: startX - 120,
+    clientY: startY + 48,
   });
   await expect.poll(async () => {
     const afterDrag = await rEnvironment.boundingBox();
@@ -3961,6 +5472,13 @@ test("runtime inspector lists object metadata without loading object contents", 
     const afterDrag = await rEnvironment.boundingBox();
     return beforeDrag && afterDrag ? Math.round(afterDrag.y - beforeDrag.y) : 0;
   }).toBeGreaterThan(30);
+  await dragHandle.dispatchEvent("pointerup", {
+    button: 0,
+    pointerId: 7,
+    clientX: startX - 120,
+    clientY: startY + 48,
+  });
+  await expect(rEnvironment).not.toHaveClass(/is-dragging/);
 
   await page.keyboard.press("Escape");
   await expect(rEnvironment).toHaveCount(0);
@@ -4897,7 +6415,7 @@ test("model API URL explains that endpoint paths are added automatically", async
   await openModelsSettings(page);
 
   await expect(page.getByTestId("model-api-url-hint")).toHaveText(
-    "Enter the provider's API base URL. You do not need to append /chat/completions, /responses, or /v1/messages; Wisp adds the matching request path automatically.",
+    "Enter the provider's API base URL. You do not need to append /v1, /chat/completions, /responses, or /v1/messages; Wisp completes the request path and probes common OpenAI-compatible paths automatically.",
   );
   await expect(page.getByLabel("API URL")).toHaveAttribute(
     "aria-describedby",
@@ -4980,6 +6498,46 @@ test("check for updates shows an available-update modal before opening releases"
   });
 });
 
+test("personal build is check-only and rejects updater install commands", async ({ page }) => {
+  await enterApp(page);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await setMockUpdateCheck(page, {
+    current_version: "0.34.0",
+    latest_version: "0.35.0",
+    update_available: true,
+    release_url: "https://github.com/xuzhougeng/wisp-science/releases/tag/v0.35.0",
+    notes: "Upstream release notes",
+    install_supported: false,
+    install_disabled_reason: "personal_build",
+    downloaded: true,
+  });
+
+  await page.getByRole("button", { name: "Check for updates" }).click();
+  const modal = page.getByTestId("update-check-modal");
+  await expect(modal).toContainText("Upstream release notes");
+  await expect(modal.getByTestId("update-check-personal-build")).toContainText("personal build");
+  await expect(modal.getByRole("button", { name: "Download update" })).toHaveCount(0);
+  await expect(modal.getByRole("button", { name: "Install and restart" })).toHaveCount(0);
+
+  const errors = await page.evaluate(async () => {
+    const invoke = (window as any).__TAURI__.core.invoke;
+    const call = async (command: string) => {
+      try {
+        await invoke(command, {});
+        return "accepted";
+      } catch (error) {
+        return String(error);
+      }
+    };
+    return {
+      download: await call("download_update"),
+      install: await call("install_update"),
+    };
+  });
+  expect(errors.download).toContain("disabled for this personal build");
+  expect(errors.install).toContain("disabled for this personal build");
+});
+
 test("macOS update download is verified before a separate install confirmation", async ({ page }) => {
   await enterApp(page);
   await page.getByRole("button", { name: "Settings" }).click();
@@ -5001,6 +6559,10 @@ test("macOS update download is verified before a separate install confirmation",
   await modal.getByRole("button", { name: "Download update" }).click();
   await expect(modal).toContainText("Downloading Wisp 0.28.0");
   await expect(modal).toContainText("25 B / 100 B");
+  await modal.evaluate((element) => ((window as any).__downloadingModal = element));
+  await page.evaluate(() => (window as any).__mockUpdateProgress(10));
+  await expect(modal).toContainText("35 B / 100 B");
+  expect(await modal.evaluate((element) => element === (window as any).__downloadingModal)).toBe(true);
 
   // An in-flight update owns the top of the Escape stack and keeps Settings open.
   await page.keyboard.press("Escape");
@@ -5217,41 +6779,55 @@ test("credentials settings add, replace, clear, and remove a custom credential",
     .toMatchObject({ id: "custom-1" });
 });
 
-test("capability counts open skills, connections, and current-project memory", async ({ page }) => {
+test("capability counts open skills, connections, and editable project memory", async ({ page }) => {
   await enterApp(page);
 
   await page.getByRole("button", { name: "Capabilities" }).click();
   let capabilities = page.getByRole("dialog", { name: "Capabilities" });
-  await capabilities.getByRole("button", { name: "12 Skills" }).click();
+  await expect(capabilities.getByRole("button", { name: "2 Bundled Skills" })).toBeVisible();
+  await capabilities.getByRole("button", { name: "1 Project Skills" }).click();
   await expect(page.locator(".settings-nav button.active")).toHaveText("Skills");
 
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Capabilities" }).click();
   capabilities = page.getByRole("dialog", { name: "Capabilities" });
-  await capabilities.getByRole("button", { name: "2 MCP servers" }).click();
+  await expect(capabilities.getByRole("button", { name: "2 Bundled MCP" })).toBeVisible();
+  await capabilities.getByRole("button", { name: "1 Project MCP" }).click();
   await expect(page.locator(".settings-nav button.active")).toHaveText("Connections");
 
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Capabilities" }).click();
   capabilities = page.getByRole("dialog", { name: "Capabilities" });
   await capabilities.getByRole("button", { name: "1 Memory files" }).click();
+  await expect(page.locator(".settings-nav button.active")).toHaveText("Memory");
+  await expect(page.getByText("2026-07-01.md", { exact: true })).toBeVisible();
 
-  const memory = page.getByRole("dialog", { name: "Memory files" });
-  await expect(memory).toBeVisible();
-  await expect(memory).toContainText("Current project: wisp-science");
-  await expect(memory).toContainText("2026-07-01.md");
-  await expect(memory).toContainText("User prefers DeepSeek.");
+  await page.getByRole("button", { name: "Add note" }).click();
+  const editor = page.locator(".memory-editor-text");
+  await expect(editor).toHaveValue("");
+  await editor.fill("Prefer reproducible local workflows.");
+  await page.getByRole("button", { name: "Save note" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "write_memory_file")).toMatchObject({
+    name: "2026-07-04.md",
+    content: "Prefer reproducible local workflows.",
+  });
 
-  await page.keyboard.press("Escape");
-  await expect(memory).toHaveCount(0);
-  await expect(capabilities).toBeVisible();
+  await page.locator(".settings-head-back").click();
+  await page.getByText("2026-07-04.md", { exact: true }).click();
+  await expect(editor).toHaveValue("Prefer reproducible local workflows.");
+  await editor.fill("Prefer editable, reproducible local workflows.");
+  await page.getByRole("button", { name: "Save note" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "write_memory_file")).toMatchObject({
+    name: "2026-07-04.md",
+    content: "Prefer editable, reproducible local workflows.",
+  });
 });
 
 test("skill manager filters by tag and batch disables visible skills", async ({ page }) => {
   await enterApp(page);
   await page.getByRole("button", { name: "Add to message" }).click();
   await page.getByRole("button", { name: "Manage skills" }).click();
-  await expect(page.getByRole("button", { name: "Skills" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Skills", exact: true })).toBeVisible();
   await expect(page.locator(".settings-search")).toHaveAttribute("type", "text");
   await expect(page.locator(".settings-search")).toHaveAttribute("inputmode", "search");
   await expect(page.locator(".settings-search")).toHaveAttribute("autocomplete", "off");
@@ -5279,14 +6855,37 @@ test("skill manager filters by tag and batch disables visible skills", async ({ 
   await expect(page.locator('[data-skill-name="remote-compute-modal"] input[type="checkbox"]')).not.toBeChecked();
 });
 
+test("skill manager reloads manually copied skills and shows their scope", async ({ page }) => {
+  await enterApp(page, "/?mockSkillReload=1");
+  await openSettingsSection(page, "Skills");
+
+  await expect(page.locator('[data-skill-name="fresh-project-skill"]')).toHaveCount(0);
+  await expect(page.locator('[data-skill-name="paper-narrative"]')).toContainText("Global");
+  await page.getByRole("button", { name: "Reload skills" }).click();
+
+  const fresh = page.locator('[data-skill-name="fresh-project-skill"]');
+  await expect.poll(() => lastInvokeArgs(page, "reload_skills")).toEqual({});
+  await expect(fresh).toContainText("Newly copied project skill");
+  await expect(fresh).toContainText("Project");
+  await expect(fresh.locator('input[type="checkbox"]')).toBeChecked();
+  await expect(fresh.getByRole("button", { name: "Delete skill" })).toHaveCount(0);
+  await expect(page.getByText("Skills reloaded. 4 available.")).toBeVisible();
+});
+
 test("skill manager updates and deletes user-added skills", async ({ page }) => {
   await enterApp(page, "/?mockSkillImport=1");
   await openSettingsSection(page, "Skills");
 
   await page.getByText("Add skill", { exact: true }).click();
-  await page.getByRole("button", { name: "Add SKILL.md" }).click();
+  const addFile = page.getByRole("button", { name: "Add SKILL.md or ZIP" });
+  await page.keyboard.press("Escape");
+  await expect(addFile).not.toBeVisible();
+  await expect(page.locator(".settings-page")).toBeVisible();
+
+  await page.getByText("Add skill", { exact: true }).click();
+  await addFile.click();
   await expect.poll(() => lastInvokeArgs(page, "install_skill")).toMatchObject({
-    srcPath: "/downloads/paper-narrative/SKILL.md",
+    srcPath: "/downloads/paper-narrative.zip",
   });
   await expect(page.getByText("Skill added or updated.")).toBeVisible();
 
@@ -5553,6 +7152,98 @@ test("inline approval card keeps its buttons reachable with a long preview (#63)
   await expect(allow).toBeInViewport();
 });
 
+test("native approval remains clickable while the agent turn is blocked", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("BLOCKINGCONFIRM");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  const allow = page.getByRole("button", { name: "Allow once" });
+  await expect(allow).toBeVisible({ timeout: 10_000 });
+  await expect.poll(() => page.evaluate(() =>
+    Object.values((window as any).__nativeConfirmPending ?? {}).some(Boolean)
+  )).toBe(true);
+
+  await allow.click();
+
+  await expect.poll(() => lastInvokeArgs(page, "confirm_response")).toMatchObject({
+    approved: true,
+    scope: "once",
+  });
+  await expect.poll(() => page.evaluate(() =>
+    Object.values((window as any).__nativeConfirmPending ?? {}).some(Boolean)
+  )).toBe(false);
+});
+
+test("background approval targets its session after switching conversations", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1&mockBackgroundApproval=1");
+  await page.locator('[data-session-id="s-model-a"]').click();
+  await expect(page.getByText("Answer in s-model-a")).toBeVisible();
+
+  await page.evaluate(() => (window as any).__tauriEmit("confirm-request", {
+    frame_id: "s-model-b",
+    message: "Run tool 'transfer_between_contexts'?",
+    tool: "transfer_between_contexts",
+    preview: "ssh:source:/data/results.tsv -> local:/project/data/results.tsv",
+  }));
+  await page.locator('[data-session-id="s-model-b"]').click();
+
+  const reject = page.getByRole("button", { name: "Deny" });
+  await expect(reject).toBeVisible();
+  await reject.click();
+
+  await expect.poll(() => lastInvokeArgs(page, "confirm_response")).toMatchObject({
+    sessionId: "s-model-b",
+    approved: false,
+  });
+  await expect(reject).toHaveCount(0);
+});
+
+test("resource conflict approval explains the owner and only offers wait or cancel", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1");
+  await page.locator('[data-session-id="s-model-a"]').click();
+  await page.evaluate(() => (window as any).__tauriEmit("confirm-request", {
+    frame_id: "s-model-a",
+    message: "WISP_RESOURCE_CONFLICT\nPlot analysis · abc123 is using `plot.R`.",
+    tool: "resource_conflict",
+    preview: "Plot analysis · abc123 is using `plot.R`. Approve to wait for the R call to finish.",
+  }));
+
+  await expect(page.getByText("Another conversation is using this resource")).toBeVisible();
+  await expect(page.getByText(/Plot analysis .* is using `plot\.R`/)).toBeVisible();
+  await expect(page.getByLabel("Approval scope")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cancel operation" })).toBeVisible();
+  await page.getByRole("button", { name: "Wait & continue" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "confirm_response")).toMatchObject({
+    sessionId: "s-model-a",
+    approved: true,
+    scope: "once",
+  });
+});
+
+test("large image approval warns before resizing and cannot be remembered", async ({ page }) => {
+  await enterApp(page, "/?mockSessionModels=1");
+  await page.locator('[data-session-id="s-model-a"]').click();
+  await page.evaluate(() => (window as any).__tauriEmit("confirm-request", {
+    frame_id: "s-model-a",
+    message: "plot.png exceeds 5 MiB. The original file will not be changed. Fine details may be lost.",
+    tool: "image_resize",
+    preview: "",
+  }));
+
+  await expect(page.getByText("Resize large image for model input?")).toBeVisible();
+  await expect(page.getByText(/Fine details may be lost/)).toBeVisible();
+  await expect(page.getByLabel("Approval scope")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Cancel" })).toBeVisible();
+  await page.getByRole("button", { name: "Resize & continue" }).click();
+
+  await expect.poll(() => lastInvokeArgs(page, "confirm_response")).toMatchObject({
+    sessionId: "s-model-a",
+    approved: true,
+    scope: "once",
+  });
+});
+
 test("Escape closes plan feedback before rejecting the plan", async ({ page }) => {
   await enterApp(page);
   await composer(page).fill("NEEDPLAN");
@@ -5605,7 +7296,6 @@ test("awaiting approval marks the session dot and requests a desktop notificatio
   await page.goto("/?mockLongSession=1");
   await page.locator(".proj-card-main").first().click();
   await expect(newSessionButton(page)).toBeVisible();
-  await page.getByText("Long transcript", { exact: true }).click();
   await composer(page).fill("NEEDCONFIRM");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByRole("button", { name: "Allow once" })).toBeVisible({ timeout: 10_000 });
@@ -5654,6 +7344,60 @@ test("chat stays pinned to the bottom while streaming a long reply (#61)", async
       { timeout: 5000 },
     )
     .toBeLessThan(8);
+});
+
+test("streaming assistant keeps formatted Markdown with a lightweight live tail", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("MARKDOWNSTREAM");
+  await page.getByRole("button", { name: "Send" }).click();
+
+  await expect(page.getByText("stream line 4", { exact: false })).toBeVisible({ timeout: 10_000 });
+  const live = page.locator(".msg.assistant .streaming-markdown");
+  await expect(live).toBeVisible();
+  await expect(live.locator(".streaming-markdown-prefix strong").first()).toBeVisible();
+  await live.evaluate((element) => ((element as any).__liveMarkdownProbe = true));
+
+  await expect(page.getByText("stream line 18", { exact: false })).toBeVisible({ timeout: 10_000 });
+  await expect.poll(async () => Number(await live.getAttribute("data-pending-bytes") ?? 0))
+    .toBeGreaterThan(0);
+  expect(await live.evaluate((element) => (element as any).__liveMarkdownProbe === true)).toBe(true);
+
+  await expect(page.getByText("stream line 23", { exact: false })).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator(".msg.assistant .body.md")).toBeVisible();
+  await expect(page.locator(".msg.assistant .body.md strong")).toHaveCount(24);
+  await expect(page.locator(".msg.assistant .body.streaming")).toHaveCount(0);
+});
+
+test("chat keeps the user's reading position when streaming finishes (#670)", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("SCROLLTEST");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("line 39", { exact: false })).toBeVisible({ timeout: 10_000 });
+
+  const scroller = page.locator("#chat-scroller");
+  await scroller.evaluate((element) => {
+    element.scrollTop = Math.max(80, element.scrollHeight / 3);
+    element.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+  });
+  const readingTop = await scroller.evaluate((element) => element.scrollTop);
+
+  await expect(page.getByText("line 79", { exact: false })).toBeVisible({ timeout: 10_000 });
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(readingTop - 40);
+});
+
+test("agent options stay mounted while chat content streams (#678)", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("SCROLLTEST");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("line 10", { exact: false })).toBeVisible({ timeout: 10_000 });
+
+  await page.getByRole("button", { name: "Agent options" }).click();
+  const menu = page.getByRole("menu", { name: "Agent options" });
+  await expect(menu).toBeVisible();
+  await menu.evaluate((element) => ((window as any).__streamingAgentMenu = element));
+
+  await expect(page.getByText("line 79", { exact: false })).toBeVisible({ timeout: 10_000 });
+  expect(await menu.evaluate((element) => element === (window as any).__streamingAgentMenu)).toBe(true);
 });
 
 test("recent sessions show only title and status badge", async ({ page }) => {
@@ -5727,10 +7471,10 @@ test("session history loads older pages with a stable cursor", async ({ page }) 
   await page.goto("/?mockManySessions=1");
   await page.locator(".proj-card-main").first().click();
 
-  await expect(page.getByRole("button", { name: "Paged session 1", exact: true })).toBeVisible();
-  expect(await page.getByRole("button", { name: "Paged session 101", exact: true }).count()).toBe(0);
+  await expect(page.locator(".sidebar").getByRole("button", { name: "Paged session 1", exact: true })).toBeVisible();
+  expect(await page.locator(".sidebar").getByRole("button", { name: "Paged session 101", exact: true }).count()).toBe(0);
   await page.getByRole("button", { name: "Load earlier sessions" }).click();
-  await expect(page.getByRole("button", { name: "Paged session 101", exact: true })).toBeVisible();
+  await expect(page.locator(".sidebar").getByRole("button", { name: "Paged session 101", exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Load earlier sessions" })).toHaveCount(0);
   await expect.poll(() => lastInvokeArgs(page, "list_sessions_page")).toMatchObject({
     cursor: { id: "session-100", ts: 1901 },
@@ -5789,7 +7533,6 @@ test("long transcripts load earlier turns without jumping to the new top", async
   await page.goto("/?mockLongSession=1");
   await page.locator(".proj-card-main").first().click();
   await expect(newSessionButton(page)).toBeVisible();
-  await page.getByText("Long transcript", { exact: true }).click();
 
   await expect(page.getByText("Newest page first question", { exact: true })).toBeVisible();
   const scroller = page.locator("#chat-scroller");
@@ -5806,10 +7549,43 @@ test("long transcripts load earlier turns without jumping to the new top", async
   ]);
 });
 
+test("opening a long conversation lands at the latest message and stays stable on scroll (#663)", async ({ page }) => {
+  await page.goto("/?mockLongPages=8");
+  await page.locator(".proj-card-main").first().click();
+
+  const scroller = page.locator("#chat-scroller");
+  await expect(page.getByText(/Window page 0 row 19/)).toBeVisible();
+  await expect.poll(() => scroller.evaluate((element) =>
+    element.scrollHeight - element.clientHeight - element.scrollTop,
+  )).toBeLessThan(8);
+
+  await scroller.hover();
+  const before = await scroller.evaluate((element) => element.scrollTop);
+  await page.mouse.wheel(0, -80);
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeLessThan(before);
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop)).toBeGreaterThan(before - 240);
+
+  const readingPosition = await scroller.evaluate((element) => element.scrollTop);
+  // Unfollow flips overflow-anchor back to auto, but Chromium only picks a
+  // scroll anchor at layout time. Wait for a frame so the anchor is armed —
+  // otherwise a same-frame prepend is never compensated (#663).
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+  await page.evaluate(() => {
+    const thread = document.getElementById("chat-thread");
+    const spacer = document.createElement("div");
+    spacer.style.height = "480px";
+    spacer.style.flex = "0 0 480px";
+    thread?.prepend(spacer);
+  });
+  await expect.poll(() => scroller.evaluate((element) => element.scrollTop))
+    .toBeGreaterThan(readingPosition + 400);
+});
+
 test("conversation outline loads and jumps to an older user question", async ({ page }) => {
   await page.goto("/?mockLongSession=1");
   await page.locator(".proj-card-main").first().click();
-  await page.getByText("Long transcript", { exact: true }).click();
 
   const toggle = page.getByRole("button", { name: "Show conversation outline" });
   await expect(toggle).toBeVisible();
@@ -5862,7 +7638,6 @@ test("long transcript rendering keeps a bounded turn window", async ({ page }) =
   test.setTimeout(Math.max(30_000, pageCount * 2_000));
   await page.goto(`/?mockLongPages=${pageCount}`);
   await page.locator(".proj-card-main").first().click();
-  await page.getByText("Long transcript", { exact: true }).click();
 
   for (let loaded = 1; loaded < pageCount; loaded += 1) {
     await page.getByRole("button", { name: "Load earlier messages" }).click();
@@ -5884,10 +7659,34 @@ test("long transcript rendering keeps a bounded turn window", async ({ page }) =
   await expect(page.getByRole("button", { name: "Show earlier loaded messages" })).toBeVisible();
 });
 
+test("a multi-megabyte transcript stays interactive while an answer streams", async ({ page }) => {
+  test.setTimeout(45_000);
+  await page.goto(`/?mockLongPages=1&mockLongRows=160&mockLongRowBytes=${32 * 1024}`);
+  await page.locator(".proj-card-main").first().click();
+  await expect(page.getByText(/Window page 0 row 159/)).toBeVisible({ timeout: 15_000 });
+  const historicAssistant = page.locator(".msg.assistant", {
+    hasText: /Window page 0 row 159/,
+  });
+  await historicAssistant.evaluate((element) => ((element as any).__historicRowProbe = true));
+
+  await composer(page).fill("MARKDOWNSTREAM");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("stream line 4", { exact: false })).toBeVisible({ timeout: 10_000 });
+  expect(await historicAssistant.evaluate((element) => (element as any).__historicRowProbe === true)).toBe(true);
+  await expect(historicAssistant.locator(".body.md")).toBeVisible();
+  await page.getByRole("button", { name: "Agent options" }).click({ timeout: 2_000 });
+  const menu = page.getByRole("menu", { name: "Agent options" });
+  await expect(menu).toBeVisible();
+  await menu.evaluate((element) => ((element as any).__largeTranscriptProbe = true));
+
+  await expect(page.getByText("stream line 23", { exact: false })).toBeVisible({ timeout: 10_000 });
+  expect(await historicAssistant.evaluate((element) => (element as any).__historicRowProbe === true)).toBe(true);
+  expect(await menu.evaluate((element) => (element as any).__largeTranscriptProbe === true)).toBe(true);
+});
+
 test("branching from a paged transcript uses the global user-turn index", async ({ page }) => {
   await page.goto("/?mockLongSession=1");
   await page.locator(".proj-card-main").first().click();
-  await page.getByText("Long transcript", { exact: true }).click();
   const firstLoadedUser = page.locator(".msg.user", { hasText: "Newest page first question" });
   await firstLoadedUser.getByRole("button", { name: "Branch" }).click();
 
@@ -6019,7 +7818,6 @@ test("MCP App opens as a persistent center tab and delivers tool data", async ({
 test("reopening a saved session restores its MCP App workbench", async ({ page }) => {
   const openSavedSession = async () => {
     await page.locator(".proj-card-main").first().click();
-    await page.getByText("Saved MCP App", { exact: true }).click();
     const app = page.frameLocator('iframe[title="Restored Motif workbench"]');
     await expect(app.locator("#state")).toHaveText("restored");
     await expect(page.locator('.center-tab[data-center-path^="mcp-app:"]'))
@@ -6215,14 +8013,40 @@ test("selecting preview text quotes it into chat and saves a review annotation",
   await expect(page.locator(".topbar .hint")).toContainText("reviews/");
 });
 
+test("scratch chat opens from landing and closes on Escape", async ({ page }) => {
+  await page.goto("/");
+  await expect(page.locator(".projects-screen")).toBeVisible();
+  await page.getByRole("button", { name: "Scratch chat" }).click();
+  await expect(page.locator(".app.scratch-mode")).toBeVisible();
+  await expect(page.locator(".scratch-title")).toHaveText("Scratch chat");
+  // Scratch chrome is title + close only — inbox/terminal/panel stay project-scoped.
+  await expect(page.locator(".topbar-actions")).toBeHidden();
+  await expect(page.locator(".scratch-close")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".app.scratch-mode")).toHaveCount(0);
+  await expect(page.locator(".projects-screen")).toBeVisible();
+});
+
 test("projects landing stays centered on wide windows", async ({ page }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
   await page.goto("/");
   await expect(page.locator(".projects-head")).toBeVisible();
+  await expect(page.locator(".projects-brand-mark")).toBeVisible();
+  await expect(page.locator(".projects-title")).toContainText("Wisp Science");
   await expect.poll(async () => page.locator(".projects-head").evaluate((el) => {
     const rect = el.getBoundingClientRect();
     return Math.round(rect.width);
   })).toBeLessThanOrEqual(1200);
+});
+
+test("empty session shows the branded chat empty state", async ({ page }) => {
+  await enterApp(page);
+  await newSessionButton(page).click();
+  const empty = page.locator(".empty");
+  await expect(empty).toBeVisible();
+  await expect(empty.locator(".empty-logo")).toBeVisible();
+  await expect(empty.locator("h1")).not.toBeEmpty();
+  await expect(empty.locator("h1")).toHaveCSS("font-family", /Source Serif/);
 });
 
 test("Windows uses the integrated title bar without covering the project landing", async ({ browser }) => {
@@ -6258,6 +8082,10 @@ test("Windows uses the integrated title bar without covering the project landing
   await expect(exportCurrentProject).toBeEnabled();
   await exportCurrentProject.click();
   await expect.poll(() => lastInvokeArgs(page, "export_project")).toMatchObject({ id: "default" });
+  const transferModal = page.getByTestId("project-transfer-modal");
+  await expect(transferModal).toContainText("Project export complete");
+  await transferModal.getByRole("button", { name: "Done" }).click();
+  await expect(transferModal).toBeHidden();
 
   await page.getByRole("button", { name: "Edit", exact: true }).click();
   await page.getByRole("menuitem", { name: "Import Codex conversations" }).click();
@@ -6382,6 +8210,13 @@ test("project switcher does not show a stale fallback name while opening", async
   await expect(page.locator(".proj-name")).toHaveText("wisp-science");
 });
 
+test("opening a workspace resumes its most recent conversation by default", async ({ page }) => {
+  await page.goto("/?mockLongSession=1");
+  await page.locator(".proj-card-main").first().click();
+  await expect(page.getByRole("tablist").getByRole("button", { name: "Long transcript" })).toBeVisible();
+  await expect(page.getByText("Newest page first question")).toBeVisible();
+});
+
 test("default workspace keeps history labels and compact navigation keeps hover labels", async ({ page }) => {
   await page.setViewportSize({ width: 1400, height: 800 });
   await enterApp(page);
@@ -6444,20 +8279,42 @@ test("new project form enables Create after name and folder are set", async ({ p
   await expect(create).toBeEnabled();
 });
 
-test("projects can be exported and imported from the landing screen", async ({ page }) => {
+test("project transfer exposes progress, blocks duplicate actions, and confirms completion", async ({ page }) => {
   await page.goto("/");
+  await expect.poll(async () => page.evaluate(() =>
+    (window as any).__tauriListenerReady?.("project-transfer-progress"),
+  )).toBe(true);
   const projectCard = page.locator(".proj-card:not(.proj-example)").first();
   const exportProject = projectCard.getByRole("button", { name: "Export project" });
   await expect.poll(() => exportProject.evaluate((el) => Number.parseFloat(getComputedStyle(el).opacity))).toBeGreaterThan(0);
+  await page.evaluate(() => (window as any).__delayNextProjectTransfer("export", 250));
   await exportProject.click();
   await expect.poll(async () => page.evaluate(() =>
     ((window as any).__skillInvokeLog ?? []).some((call: any) => call.cmd === "export_project"),
   )).toBe(true);
+  const transferModal = page.getByTestId("project-transfer-modal");
+  await expect(transferModal).toContainText("Exporting project");
+  await expect(transferModal).toContainText("Compressing workspace files");
+  await expect(transferModal).toContainText("data/example.tsv");
+  await expect(page.getByRole("button", { name: "Import project" })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(transferModal).toBeVisible();
+  await expect(transferModal).toContainText("Project export complete");
+  await page.keyboard.press("Escape");
+  await expect(transferModal).toBeHidden();
 
+  await page.evaluate(() => (window as any).__delayNextProjectTransfer("import", 250));
   await page.getByRole("button", { name: "Import project" }).click();
   await expect.poll(async () => page.evaluate(() =>
     ((window as any).__skillInvokeLog ?? []).some((call: any) => call.cmd === "import_project"),
   )).toBe(true);
+  await expect(transferModal).toContainText("Importing project");
+  await expect(transferModal).toContainText("project-named subfolder");
+  await expect(transferModal).toContainText("Extracting workspace files");
+  await expect(transferModal).toContainText("workspace/data/example.tsv");
+  await expect(transferModal).toContainText("Project import complete");
+  await transferModal.getByRole("button", { name: "Done" }).click();
+  await expect(transferModal).toBeHidden();
 });
 
 test("projects sync manually, copy a device code, and join on another device", async ({ page }) => {
@@ -6479,7 +8336,7 @@ test("projects sync manually, copy a device code, and join on another device", a
 
   await expect(page.getByRole("button", { name: "Join synced project" })).toHaveCount(0);
   await page.getByRole("button", { name: "Settings" }).click();
-  await page.getByRole("button", { name: "General", exact: true }).click();
+  await page.getByRole("button", { name: "Remote Access", exact: true }).click();
   await page.getByRole("button", { name: "Join synced project" }).click();
   const joinDialog = page.getByRole("dialog", { name: "Join a synced project" });
   const deviceCode = page.getByTestId("sync-device-code");
@@ -6509,9 +8366,24 @@ test("projects sync manually, copy a device code, and join on another device", a
   )).toBe(true);
 });
 
-test("general settings configure a cloud-drive sync folder", async ({ page }) => {
+test("project sync actions appear only after a sync backend is configured", async ({ page }) => {
+  await page.goto("/?mockSyncUnconfigured=1");
+  const projectCard = page.locator(".proj-card:not(.proj-example)").first();
+  await expect(projectCard.getByRole("button", { name: "Sync now" })).toHaveCount(0);
+  await expect(projectCard.getByRole("button", { name: "Copy device code" })).toHaveCount(0);
+
+  await openSettingsSection(page, "Remote Access");
+  await page.getByTestId("sync-relay-url").fill("https://relay.example.test");
+  await page.getByTestId("sync-relay-token").fill("secret-token");
+  await page.locator(".settings-footer").getByRole("button", { name: "Save" }).click();
+
+  await expect(projectCard.getByRole("button", { name: "Sync now" })).toBeVisible();
+  await expect(projectCard.getByRole("button", { name: "Copy device code" })).toBeVisible();
+});
+
+test("remote access settings configure a cloud-drive sync folder", async ({ page }) => {
   await page.goto("/");
-  await openSettingsSection(page, "General");
+  await openSettingsSection(page, "Remote Access");
   await page.getByTestId("sync-backend").selectOption("folder");
   await page.locator(".settings-path-row").getByRole("button", { name: "Choose folder" }).click();
   await expect(page.getByTestId("sync-folder")).toHaveValue("/mock/root/new-project");
@@ -6528,6 +8400,135 @@ test("general settings save the maximum agent iterations", async ({ page }) => {
   await page.locator(".settings-footer").getByRole("button", { name: "Save" }).click();
   await expect.poll(() => lastInvokeArgs(page, "set_settings")).toMatchObject({
     settings: { max_iter: 0 },
+  });
+});
+
+test("general settings enable automatic context compaction by default", async ({ page }) => {
+  await page.goto("/");
+  await openSettingsSection(page, "General");
+  const toggle = page.getByTestId("auto-compact-enabled");
+  await expect(toggle).toBeChecked();
+  await toggle.locator("..").click();
+  await expect(toggle).not.toBeChecked();
+  await page.locator(".settings-footer").getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "set_settings")).toMatchObject({
+    settings: { auto_compact: false },
+  });
+});
+
+test("general settings enable follow-up question suggestions by default", async ({ page }) => {
+  await page.goto("/");
+  await openSettingsSection(page, "General");
+  const toggle = page.getByTestId("follow-up-questions-enabled");
+  await expect(toggle).toBeChecked();
+  await toggle.locator("..").click();
+  await expect(toggle).not.toBeChecked();
+  await page.locator(".settings-footer").getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "set_settings")).toMatchObject({
+    settings: { follow_up_questions: false },
+  });
+});
+
+test("general settings resume the last workspace conversation by default", async ({ page }) => {
+  await page.goto("/");
+  await openSettingsSection(page, "General");
+  const toggle = page.getByTestId("resume-last-session-enabled");
+  await expect(toggle).toBeChecked();
+  await toggle.locator("..").click();
+  await expect(toggle).not.toBeChecked();
+  await page.locator(".settings-footer").getByRole("button", { name: "Save" }).click();
+  await expect.poll(() => lastInvokeArgs(page, "set_settings")).toMatchObject({
+    settings: { resume_last_session: false },
+  });
+});
+
+test("context compaction leaves a visible timeline flag", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("start a context-heavy analysis");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible();
+  const frameId = String((await lastInvokeArgs(page, "send_message")).sessionId);
+
+  await emitTauriEvent(page, "agent", {
+    kind: "CompactionStarted",
+    frame_id: frameId,
+    strategy: "auto",
+  });
+  await expect(page.getByTestId("context-compaction-live")).toContainText("Centrifuging context");
+
+  await emitTauriEvent(page, "agent", {
+    kind: "Compaction",
+    frame_id: frameId,
+    before: 812_000,
+    after: 236_000,
+    strategy: "auto",
+  });
+
+  const flag = page.getByTestId("context-compaction-flag");
+  await expect(page.getByTestId("context-compaction-live")).toBeHidden();
+  await expect(flag).toContainText("Context automatically compacted");
+  await expect(flag).toContainText("812.0k → 236.0k");
+});
+
+test("context-limit recovery offers three actions and owns the first Escape", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("continue a long analysis");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible();
+  const frameId = String((await lastInvokeArgs(page, "send_message")).sessionId);
+  const overflow = {
+    kind: "Error",
+    frame_id: frameId,
+    message: 'api: 400 {"error":{"message":"maximum context length exceeded"}}',
+  };
+
+  await emitTauriEvent(page, "agent", overflow);
+  const modal = page.getByTestId("context-recovery-modal");
+  await expect(modal).toBeVisible();
+  await expect(page.getByTestId("context-recovery-compact")).toBeVisible();
+  await expect(page.getByTestId("context-recovery-new-session")).toBeVisible();
+  await expect(page.getByTestId("context-recovery-pause")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
+  await expect(page.getByText(/maximum context length exceeded/)).toBeVisible();
+
+  await emitTauriEvent(page, "agent", overflow);
+  await page.getByTestId("context-recovery-pause").click();
+  await expect(modal).toHaveCount(0);
+
+  await emitTauriEvent(page, "agent", overflow);
+  await page.getByTestId("context-recovery-compact").click();
+  await expect.poll(async () => {
+    const calls = await invokeArgsList(page, "send_message");
+    return calls.some((args) => args.message === "/compact")
+      && calls.some((args) => args.resume === true);
+  }).toBe(true);
+});
+
+test("context-limit recovery can continue in a new session with the old one attached", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("finish the long analysis");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from mock wisp-science.")).toBeVisible();
+  const frameId = String((await lastInvokeArgs(page, "send_message")).sessionId);
+
+  await emitTauriEvent(page, "agent", {
+    kind: "Error",
+    frame_id: frameId,
+    message: 'api: 400 {"error":{"message":"context window exceeded"}}',
+  });
+  await page.getByTestId("context-recovery-new-session").click();
+
+  await expect.poll(async () => {
+    const calls = await invokeArgsList(page, "send_message");
+    return calls.find((args) =>
+      Array.isArray(args.references)
+      && args.references.some((reference: any) =>
+        reference.kind === "session" && reference.id === frameId,
+      ),
+    ) ?? null;
+  }).toMatchObject({
+    references: [{ kind: "session", id: frameId }],
   });
 });
 
@@ -6600,11 +8601,42 @@ test("desktop pet remains independent and reflects global agent state", async ({
   await expect(pet).toHaveAttribute("data-state", "jumping");
 });
 
+test("desktop pet shows active Run titles and celebrates completion (#693)", async ({ page }) => {
+  await page.addInitScript(() => {
+    (window as any).__mockPetActiveRuns = [
+      { id: "run-data", title: "siibra atlas query example (with assignment)" },
+    ];
+  });
+  await page.goto("/?pet=desktop&mockPet=1");
+
+  const pet = page.getByTestId("wisp-pet");
+  const sprite = pet.locator(".wisp-pet-sprite");
+  const label = pet.locator(".wisp-pet-state-label");
+  await expect(pet).toHaveAttribute("data-tauri-drag-region", "deep");
+  await expect(label).toHaveText("Running: siibra atlas query example (with assignment)");
+  await expect(label).toBeVisible();
+  await expect(pet).toHaveAttribute("data-state", "running");
+  const [spriteBox, labelBox] = await Promise.all([sprite.boundingBox(), label.boundingBox()]);
+  expect(labelBox!.y + labelBox!.height).toBeLessThanOrEqual(spriteBox!.y);
+
+  await page.evaluate(() => {
+    (window as any).__mockPetActiveRuns = [];
+  });
+  await expect(pet).toHaveAttribute("data-state", "jumping", { timeout: 5_000 });
+  await expect(pet.getByText("Done")).toBeVisible();
+});
+
 test("notification navigation opens the project and session that need the user (#499)", async ({ page }) => {
   await page.goto("/");
   await expect.poll(() => page.evaluate(() =>
     (window as any).__tauriListenerReady("open-session"),
   )).toBe(true);
+  // `open-session` is emitted to one native window. Registering through the
+  // app-wide event bus makes every open project window consume that target and
+  // collapse onto the same project/session after task completion.
+  await expect.poll(() => page.evaluate(() =>
+    (window as any).__tauriListenerScope("open-session"),
+  )).toBe("window");
   await page.evaluate(() => {
     (window as any).__tauriEmit("open-session", {
       projectId: "other",
@@ -6659,6 +8691,47 @@ test("a second conversation can run in parallel without interleaving transcripts
   await page.locator(".side-item.ses", { hasText: "alpha" }).click();
   await expect(page.getByText("echo:alpha")).toBeVisible({ timeout: 10_000 });
   await expect(page.getByText("echo:beta")).toHaveCount(0);
+});
+
+test("delayed session loads cannot expose or overwrite another live transcript (#595)", async ({ page }) => {
+  await page.addInitScript(parallelMock);
+  await page.goto("/");
+  await page.locator(".proj-card-main").first().click();
+  await expect(newSessionButton(page)).toBeVisible();
+
+  // Keep A running, then create a short completed B so switching back to B
+  // takes the asynchronous idle-session load path.
+  await composer(page).fill("alpha");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("echo:alpha")).toBeVisible({ timeout: 10_000 });
+  await newSessionButton(page).click();
+  await composer(page).fill("actions-beta");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("echo:actions-beta")).toBeVisible();
+  await expect(page.locator(".side-item.ses", { hasText: "actions-beta" })).toBeVisible();
+
+  await page.locator(".side-item.ses", { hasText: "alpha" }).click();
+  await expect(page.getByText("echo:alpha")).toBeVisible();
+  await page.evaluate(() => { (window as any).__parallelLoadDelayMs = 800; });
+
+  // The target cache must be installed before active_session changes. Under the
+  // old ordering, A remained visible here until B's delayed load completed.
+  await page.locator(".side-item.ses", { hasText: "actions-beta" }).click();
+  await expect(page.getByText("echo:alpha")).toHaveCount(0);
+  await expect(page.getByText("echo:actions-beta")).toBeVisible();
+
+  // Start a live B turn while its old DB page is still loading. The late empty
+  // snapshot must not erase the streamed result.
+  await composer(page).fill("gamma");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("echo:gamma")).toBeVisible();
+  await page.waitForTimeout(1_000);
+  await expect(page.getByText("echo:gamma")).toBeVisible();
+  await expect(page.getByText("echo:alpha")).toHaveCount(0);
+
+  await page.locator(".side-item.ses", { hasText: "alpha" }).click();
+  await expect(page.getByText("echo:alpha")).toBeVisible();
+  await expect(page.getByText("echo:gamma")).toHaveCount(0);
 });
 
 test("a running conversation accepts another message for queueing", async ({ page }) => {
@@ -6743,18 +8816,70 @@ test("queued follow-ups can be reordered up and down (#433)", async ({ page }) =
   )).toEqual(["move_up", "move_down"]);
 });
 
-test("deleting a project uses an in-app confirm modal, not native confirm (#96)", async ({ page }) => {
+test("project removal offers a files-preserving action in the in-app dialog (#96)", async ({ page }) => {
   // Native window.confirm() is a no-op in this webview (wry's WKUIDelegate has
   // no JS confirm panel), so the ✕ silently did nothing. Deletion now goes
   // through an in-app modal.
   await page.goto("/");
   await page.locator(".proj-card:not(.proj-example) .pc-del").first().click();
-  const modal = page.locator(".confirm-modal");
+  const modal = page.locator(".project-delete-choice-modal");
   await expect(modal).toBeVisible();
-  await modal.locator("button.primary").click();
+  await expect(modal.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+  await expect(modal.getByRole("button", { name: "Remove from Wisp only", exact: true })).toBeVisible();
+  await expect(modal.getByRole("button", { name: "Delete project and local data", exact: true })).toBeVisible();
+
+  // Escape works immediately after opening; it does not depend on modal focus.
+  await page.keyboard.press("Escape");
+  await expect(modal).toHaveCount(0);
+  await page.locator(".proj-card:not(.proj-example) .pc-del").first().click();
+  await page.locator(".project-delete-choice-modal")
+    .getByRole("button", { name: "Remove from Wisp only", exact: true })
+    .click();
   await expect.poll(async () => page.evaluate(() =>
-    ((window as any).__skillInvokeLog ?? []).some((c: any) => c.cmd === "delete_project"),
-  )).toBe(true);
+    ((window as any).__skillInvokeLog ?? [])
+      .filter((c: any) => c.cmd === "delete_project")
+      .map((c: any) => c.args instanceof Map ? c.args.get("deleteData") : c.args?.deleteData),
+  )).toContain(false);
+});
+
+test("deleting project data requires a second confirmation and five-second countdown", async ({ page }) => {
+  await page.clock.install();
+  await page.goto("/");
+  const deleteButton = page.locator(".proj-card:not(.proj-example) .pc-del").first();
+  await deleteButton.click();
+  await page.getByRole("button", { name: "Delete project and local data", exact: true }).click();
+
+  const destructiveModal = page.locator(".project-delete-data-modal");
+  await expect(destructiveModal).toBeVisible();
+  await expect(destructiveModal).toContainText("This cannot be undone");
+  const permanentDelete = destructiveModal.getByRole("button", { name: /Permanently delete/ });
+  expect(await permanentDelete.textContent()).toBe("Permanently delete (5s)");
+  await expect(permanentDelete).toBeDisabled();
+
+  // One Escape closes only the topmost confirmation and returns to the choice
+  // dialog. A second press closes that parent dialog.
+  await page.keyboard.press("Escape");
+  await expect(destructiveModal).toHaveCount(0);
+  await expect(page.locator(".project-delete-choice-modal")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".project-delete-choice-modal")).toHaveCount(0);
+
+  await deleteButton.click();
+  await page.getByRole("button", { name: "Delete project and local data", exact: true }).click();
+  const confirmedDelete = page.locator(".project-delete-data-modal")
+    .getByRole("button", { name: /Permanently delete/ });
+  await page.clock.fastForward(4_900);
+  await expect(confirmedDelete).toBeDisabled();
+  await page.clock.fastForward(200);
+  await expect(confirmedDelete).toBeEnabled();
+  await expect(confirmedDelete).toHaveText("Permanently delete");
+  await confirmedDelete.click();
+
+  await expect.poll(async () => page.evaluate(() =>
+    ((window as any).__skillInvokeLog ?? [])
+      .filter((c: any) => c.cmd === "delete_project")
+      .map((c: any) => c.args instanceof Map ? c.args.get("deleteData") : c.args?.deleteData),
+  )).toContain(true);
 });
 
 test("external links open in the system browser, not the app webview (#97)", async ({ page }) => {
@@ -6809,6 +8934,10 @@ test("completed commentary, reasoning, and tools fold into one activity summary"
   await expect(activity).toHaveCount(1);
   expect(browserErrors).toEqual([]);
   await expect(activity).not.toHaveClass(/open/);
+  // A collapsed summary owns no hidden transcript subtree; rows and their
+  // potentially large tool bodies mount only after the corresponding toggle.
+  await expect(activity.locator(".steps-body")).toHaveCount(0);
+  await expect(activity.locator(".step")).toHaveCount(0);
   await expect(page.locator(".step-body:visible")).toHaveCount(0);
   const activityHead = activity.getByRole("button", { name: /Processed/ });
   await expect(activityHead).toHaveAttribute("aria-expanded", "false");
@@ -6820,6 +8949,12 @@ test("completed commentary, reasoning, and tools fold into one activity summary"
   await expect(activity.locator(".step-name")).toContainText([
     "progress", "thinking", "shell", "progress", "thinking", "python", "progress", "write",
   ]);
+  await expect(activity.locator(".step-body")).toHaveCount(0);
+  const shell = activity.locator(".step", { hasText: "shell" });
+  await shell.locator(".step-head").click();
+  await expect(shell.locator(".step-body")).toHaveCount(1);
+  await expect(shell.locator(".tool-output")).toContainText("gene_0");
+  await activityHead.focus();
   await page.keyboard.press("Space");
   await expect(activityHead).toHaveAttribute("aria-expanded", "false");
   await expect(page.locator("details.rz")).toHaveCount(0);
@@ -6856,7 +8991,32 @@ test("live step disclosure choices survive tool updates and completion (#172)", 
   // Completion replaces the live disclosure with a fresh, collapsed summary.
   await expect(steps).toHaveClass(/activity-summary/);
   await expect(steps).not.toHaveClass(/open/);
-  await expect(shell).not.toHaveClass(/open/);
+  await expect(shell).toHaveCount(0);
+});
+
+test("provenance rows and collapsed bodies stay isolated while assistant text streams", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("STEPSDEMO");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+
+  await page.getByRole("button", { name: "Toggle panel" }).click();
+  const panel = page.locator(".rightpane");
+  await panel.getByRole("button", { name: "Add panel" }).click();
+  await panel.locator(".rp-tab-add-menu").getByRole("button", { name: /^Provenance/ }).click();
+
+  const first = panel.locator(".prov-item").first();
+  await expect(first).toBeVisible();
+  await expect(first.locator(".prov-body")).toHaveCount(0);
+  await first.locator(".prov-head").click();
+  await expect(first.locator(".prov-body").last()).toContainText("gene_0");
+  await first.evaluate((element) => ((element as any).__streamStableProbe = true));
+
+  await composer(page).fill("SCROLLTEST");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("line 40", { exact: false })).toBeVisible({ timeout: 10_000 });
+  expect(await first.evaluate((element) => (element as any).__streamStableProbe === true)).toBe(true);
+  await expect(first).toHaveAttribute("open", "open");
 });
 
 test("completed ACP commentary, reasoning, and tools share one summary", async ({ page }) => {
@@ -6883,21 +9043,21 @@ test("completed ACP commentary, reasoning, and tools share one summary", async (
   expect(reasoningY).toBeLessThan(toolY);
 });
 
-test("Delegation toggle gates the dynamic temporary-Agent editor", async ({ page }) => {
+test("Agents panel is activity-only and opens the standalone Workflow Studio", async ({ page }) => {
   await enterApp(page);
   await page.getByRole("button", { name: "Toggle panel" }).click();
   await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
   const panel = page.getByTestId("agent-workflows");
 
+  await expect(panel).toContainText("Agent workflow activity");
+  await expect(panel).toContainText("Create and edit reusable workflows in Workflow Studio");
   await expect(panel).toContainText("Delegation is off for this conversation");
-  await expect(panel.getByTestId("agent-goal")).toBeDisabled();
-  await expect(panel.getByTestId("agent-create")).toBeDisabled();
+  await expect(panel.getByTestId("dynamic-agent-editor")).toHaveCount(0);
+  await expect(panel.getByTestId("agent-create")).toHaveCount(0);
+  await panel.getByTestId("agent-open-workflows").click();
 
-  await enableDelegation(page);
-  await expect(panel.getByTestId("agent-goal")).toBeEnabled();
-  await panel.getByTestId("agent-goal").fill("analyze code");
-  await panel.getByTestId("dynamic-task-instruction").fill("Inspect the project and report findings");
-  await expect(panel.getByTestId("agent-create")).toBeEnabled();
+  await expect(page.locator(".settings-page")).toHaveClass(/workflow-studio-mode/);
+  await expect(page.getByTestId("workflow-studio")).toBeVisible();
 });
 
 test("main-Agent dynamic batches show parallel roots and pending dependencies", async ({ page }) => {
@@ -6940,52 +9100,59 @@ test("nested Agent workflows render under their root without independent control
   await expect(nested).not.toContainText("Delegation is off for this workflow");
 });
 
-test("manual dynamic drafts accept arbitrary tasks", async ({ page }) => {
+test("Workflow Studio accepts arbitrary workflow tasks", async ({ page }) => {
   await enterApp(page);
-  await enableDelegation(page);
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
-  const panel = page.getByTestId("agent-workflows");
+  const studio = await openNewWorkflowStudio(
+    page,
+    "Independent analysis comparison",
+    "Compare two independent analyses",
+  );
+  const inspector = studio.getByTestId("workflow-graph-inspector");
 
-  await panel.getByTestId("agent-goal").fill("Compare two independent analyses");
-  await panel.getByTestId("dynamic-task-id").fill("inspect");
-  await panel.getByTestId("dynamic-task-instruction").fill("Inspect the source evidence");
-  await panel.getByTestId("dynamic-add-task").click();
-  const second = panel.locator(".dynamic-agent-task").nth(1);
-  await second.getByTestId("dynamic-task-id").fill("compare");
-  await second.getByTestId("dynamic-task-instruction").fill("Compare the inspected evidence");
-  await second.locator("label.dynamic-agent-check", { hasText: "inspect" }).locator('input[type="checkbox"]').check();
-  await second.locator("label.dynamic-agent-check", { hasText: "Project read" }).locator('input[type="checkbox"]').check();
-  await panel.getByTestId("agent-create").click();
+  await inspector.getByTestId("dynamic-task-id").fill("inspect");
+  await inspector.getByTestId("dynamic-task-instruction").fill("Inspect the source evidence");
+  await studio.getByTestId("workflow-graph-add-after").click();
+  await inspector.getByTestId("dynamic-task-id").fill("compare");
+  await inspector.getByTestId("dynamic-task-instruction").fill("Compare the inspected evidence");
+  const projectRead = inspector.locator("label.dynamic-agent-check", { hasText: "Project read" })
+    .locator('input[type="checkbox"]');
+  await projectRead.evaluate((input: HTMLInputElement) => input.click());
+  await expect(projectRead).toBeChecked();
+  await studio.getByTestId("workflow-save").click();
 
-  await expect.poll(() => lastInvokeArgs(page, "create_dynamic_agent_workflow")).toMatchObject({
-    proposal: {
-      goal: "Compare two independent analyses",
-      approval_policy: "review_all",
-      tasks: [
-        { id: "inspect", instruction: "Inspect the source evidence", depends_on: [] },
-        { id: "compare", instruction: "Compare the inspected evidence", depends_on: ["inspect"] },
-      ],
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: {
+      name: "Independent analysis comparison",
+      proposal: {
+        goal: "Compare two independent analyses",
+        approval_policy: "review_all",
+        tasks: [
+          { id: "inspect", instruction: "Inspect the source evidence", depends_on: [] },
+          {
+            id: "compare",
+            instruction: "Compare the inspected evidence",
+            depends_on: ["inspect"],
+            capabilities: expect.arrayContaining(["project_read"]),
+          },
+        ],
+      },
     },
   });
-  const card = panel.locator(".agent-workflow-card.dynamic").first();
-  await expect(card).toContainText("Dynamic");
-  await expect(card.locator('[data-step-id$=":compare"] .agent-chip.dependency')).toHaveText("inspect");
 });
 
-test("roundtable template combines Specialist roles with ACP executors in a two-round DAG", async ({ page }) => {
+test("Workflow Studio roundtable combines Specialist roles with ACP executors in a two-round DAG", async ({ page }) => {
   await enterApp(page);
-  await enableDelegation(page);
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
-  const panel = page.getByTestId("agent-workflows");
-
-  await panel.getByTestId("roundtable-template").locator("summary").click();
-  await expect(panel.getByTestId("roundtable-apply")).toBeDisabled();
-  await panel.getByTestId("agent-goal").fill("Choose a website architecture");
-  await expect(panel.getByTestId("roundtable-apply")).toBeEnabled();
-  await expect(panel.getByTestId("roundtable-participant-count")).toHaveValue("2");
-  const assignments = panel.getByTestId("roundtable-assignment");
+  await openSettingsSection(page, "Workflows");
+  const studio = page.getByTestId("workflow-studio");
+  await studio.getByTestId("workflow-new").click();
+  await studio.getByTestId("workflow-studio-config").locator(":scope > summary").click();
+  await studio.getByTestId("workflow-name").fill("Architecture roundtable");
+  await studio.getByTestId("roundtable-template").locator("summary").click();
+  await expect(studio.getByTestId("roundtable-apply")).toBeDisabled();
+  await studio.getByTestId("workflow-goal").fill("Choose a website architecture");
+  await expect(studio.getByTestId("roundtable-apply")).toBeEnabled();
+  await expect(studio.getByTestId("roundtable-participant-count")).toHaveValue("2");
+  const assignments = studio.getByTestId("roundtable-assignment");
   await expect(assignments).toHaveCount(3);
 
   const firstSeat = assignments.nth(0);
@@ -7000,10 +9167,10 @@ test("roundtable template combines Specialist roles with ACP executors in a two-
 
   const chair = assignments.nth(2);
   await chair.getByTestId("roundtable-executor").selectOption("acp:generic-acp");
-  await panel.getByTestId("roundtable-apply").click();
+  await studio.getByTestId("roundtable-apply").click();
 
-  const tasks = panel.locator(".dynamic-agent-task");
-  await expect(tasks).toHaveCount(5);
+  const nodes = studio.getByTestId("workflow-graph-node");
+  await expect(nodes).toHaveCount(5);
   const taskIds = [
     "seat_1_opening",
     "seat_2_opening",
@@ -7011,25 +9178,36 @@ test("roundtable template combines Specialist roles with ACP executors in a two-
     "seat_2_review",
     "chair_synthesis",
   ];
-  for (const [index, taskId] of taskIds.entries()) {
-    await expect(tasks.nth(index).getByTestId("dynamic-task-id")).toHaveValue(taskId);
+  const inspector = studio.getByTestId("workflow-graph-inspector");
+  for (const taskId of taskIds) {
+    const node = studio.locator(
+      `[data-testid="workflow-graph-node"][data-node-id="${taskId}"]`,
+    );
+    await node.getByTestId("workflow-graph-node-select").click();
+    await expect(inspector.getByTestId("dynamic-task-id")).toHaveValue(taskId);
   }
 
-  for (const index of [0, 2]) {
-    await expect(tasks.nth(index).getByTestId("dynamic-task-specialist")).toHaveValue("reader");
-    await tasks.nth(index).locator("details.dynamic-agent-advanced > summary").click();
-    await expect(tasks.nth(index).getByTestId("dynamic-task-executor")).toHaveValue("acp:generic-acp");
+  for (const taskId of ["seat_1_opening", "seat_1_review"]) {
+    await studio.locator(`[data-node-id="${taskId}"]`)
+      .getByTestId("workflow-graph-node-select").click();
+    await expect(inspector.getByTestId("dynamic-task-specialist")).toHaveValue("reader");
+    await inspector.locator("details.dynamic-agent-advanced > summary").click();
+    await expect(inspector.getByTestId("dynamic-task-executor")).toHaveValue("acp:generic-acp");
   }
-  for (const index of [1, 3]) {
-    await expect(tasks.nth(index).getByTestId("dynamic-task-specialist")).toHaveValue("reviewer");
-    await tasks.nth(index).locator("details.dynamic-agent-advanced > summary").click();
-    await expect(tasks.nth(index).getByTestId("dynamic-task-executor")).toHaveValue("native");
-    await expect(tasks.nth(index).getByTestId("dynamic-task-model")).toHaveValue("opus");
+  for (const taskId of ["seat_2_opening", "seat_2_review"]) {
+    await studio.locator(`[data-node-id="${taskId}"]`)
+      .getByTestId("workflow-graph-node-select").click();
+    await expect(inspector.getByTestId("dynamic-task-specialist")).toHaveValue("reviewer");
+    await inspector.locator("details.dynamic-agent-advanced > summary").click();
+    await expect(inspector.getByTestId("dynamic-task-executor")).toHaveValue("native");
+    await expect(inspector.getByTestId("dynamic-task-model")).toHaveValue("opus");
   }
 
-  await panel.getByTestId("agent-create").click();
-  await expect.poll(() => lastInvokeArgs(page, "create_dynamic_agent_workflow")).toMatchObject({
-    proposal: {
+  await studio.getByTestId("workflow-save").click();
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: {
+      name: "Architecture roundtable",
+      proposal: {
       goal: "Choose a website architecture",
       tasks: [
         {
@@ -7064,42 +9242,41 @@ test("roundtable template combines Specialist roles with ACP executors in a two-
           executor: { kind: "acp", profile_id: "generic-acp" },
         },
       ],
+      },
     },
   });
-  const proposal = (await lastInvokeArgs(page, "create_dynamic_agent_workflow")).proposal;
+  const proposal = (await lastInvokeArgs(page, "save_workflow_template")).template.proposal;
   expect(proposal.tasks.every((task: any) =>
     task.instruction.includes("Choose a website architecture"))).toBe(true);
   expect(proposal.tasks[1].capabilities).toContain("review");
   expect(proposal.tasks[3].capabilities).toContain("review");
 });
 
-test("dynamic task removal uses a compact enabled control when multiple tasks exist", async ({ page }) => {
+test("Workflow Studio task removal uses a compact enabled control when multiple tasks exist", async ({ page }) => {
   await enterApp(page);
-  await enableDelegation(page);
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
-  const panel = page.getByTestId("agent-workflows");
+  const studio = await openNewWorkflowStudio(page, "Removal test", "Keep one task");
+  const inspector = studio.getByTestId("workflow-graph-inspector");
 
-  const firstRemove = panel.locator(".dynamic-agent-task").first()
+  const firstRemove = inspector.locator(".dynamic-agent-task")
     .getByRole("button", { name: "Remove task" });
   await expect(firstRemove).toBeDisabled();
-  await panel.getByTestId("dynamic-add-task").click();
+  await studio.getByTestId("workflow-graph-add-node").click();
   await expect(firstRemove).toBeEnabled();
   await expect(firstRemove).toHaveCSS("width", "27px");
   await firstRemove.click();
-  await expect(panel.locator(".dynamic-agent-task")).toHaveCount(1);
+  await expect(studio.getByTestId("workflow-graph-node")).toHaveCount(1);
   await expect(firstRemove).toBeDisabled();
 });
 
-test("dynamic ACP selection uses a profile and clears the Native-only model", async ({ page }) => {
+test("Workflow Studio ACP selection uses a profile and clears the Native-only model", async ({ page }) => {
   await enterApp(page);
-  await enableDelegation(page);
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
-  const panel = page.getByTestId("agent-workflows");
-  const task = panel.locator(".dynamic-agent-task").first();
+  const studio = await openNewWorkflowStudio(
+    page,
+    "Configured ACP workflow",
+    "Run with a configured ACP profile",
+  );
+  const task = studio.getByTestId("workflow-graph-inspector");
 
-  await panel.getByTestId("agent-goal").fill("Run with a configured ACP profile");
   await task.getByTestId("dynamic-task-instruction").fill("Inspect the project");
   await task.locator("details.dynamic-agent-advanced > summary").click();
   const model = task.getByTestId("dynamic-task-model");
@@ -7107,39 +9284,59 @@ test("dynamic ACP selection uses a profile and clears the Native-only model", as
   await task.getByTestId("dynamic-task-executor").selectOption("acp:generic-acp");
   await expect(model).toBeDisabled();
   await expect(model).toHaveValue("");
-  await panel.getByTestId("agent-create").click();
+  await studio.getByTestId("workflow-save").click();
 
-  await expect.poll(() => lastInvokeArgs(page, "create_dynamic_agent_workflow")).toMatchObject({
-    proposal: {
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: {
+      proposal: {
       tasks: [{
         executor: { kind: "acp", profile_id: "generic-acp" },
       }],
+      },
     },
   });
-  const args = await lastInvokeArgs(page, "create_dynamic_agent_workflow");
-  expect(args.proposal.tasks[0].model_id).toBeUndefined();
+  const args = await lastInvokeArgs(page, "save_workflow_template");
+  expect(args.template.proposal.tasks[0].model_id).toBeUndefined();
 });
 
 test("isolated task approval shows the conflict-checked cherry-pick policy", async ({ page }) => {
   await enterApp(page);
+  const studio = await openNewWorkflowStudio(
+    page,
+    "Isolated project update",
+    "Update two independent project files",
+  );
+  const task = studio.getByTestId("workflow-graph-inspector");
+
+  await task.getByTestId("dynamic-task-instruction").fill("Update the first project file");
+  const projectWrite = task.locator("label.dynamic-agent-check", { hasText: "Project write" })
+    .locator('input[type="checkbox"]');
+  await projectWrite.evaluate((input: HTMLInputElement) => input.click());
+  await expect(projectWrite).toBeChecked();
+  await task.locator("details.dynamic-agent-advanced > summary").click();
+  const isolated = task.locator(
+    "label.dynamic-agent-inline-check",
+    { hasText: "Use an isolated workspace" },
+  ).locator('input[type="checkbox"]');
+  await isolated.evaluate((input: HTMLInputElement) => input.click());
+  await expect(isolated).toBeChecked();
+  await studio.getByTestId("workflow-save").click();
+
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: { proposal: { tasks: [{ isolated: true }] } },
+  });
+  const proposal = (await lastInvokeArgs(page, "save_workflow_template")).template.proposal;
+  await studio.getByTestId("workflow-studio-back").click();
+  await page.locator(".settings-head-close").click();
   await enableDelegation(page);
+  await page.evaluate(async (workflowProposal) => {
+    await (window as any).__TAURI__.core.invoke("create_dynamic_agent_workflow", {
+      proposal: workflowProposal,
+    });
+  }, proposal);
   await page.getByRole("button", { name: "Toggle panel" }).click();
   await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
   const panel = page.getByTestId("agent-workflows");
-  const task = panel.locator(".dynamic-agent-task").first();
-
-  await panel.getByTestId("agent-goal").fill("Update two independent project files");
-  await task.getByTestId("dynamic-task-instruction").fill("Update the first project file");
-  await task.locator("label.dynamic-agent-check", { hasText: "Project write" })
-    .locator('input[type="checkbox"]').check();
-  await task.locator("details.dynamic-agent-advanced > summary").click();
-  await task.locator("label.dynamic-agent-inline-check", { hasText: "Use an isolated workspace" })
-    .locator('input[type="checkbox"]').check();
-  await panel.getByTestId("agent-create").click();
-
-  await expect.poll(() => lastInvokeArgs(page, "create_dynamic_agent_workflow")).toMatchObject({
-    proposal: { tasks: [{ isolated: true }] },
-  });
   const card = panel.locator(".agent-workflow-card.dynamic").first();
   await expect(card).toContainText("Conflict-check, then cherry-pick");
   await expect(card).toContainText("temporary Git worktree");
@@ -7156,56 +9353,83 @@ test("dynamic tasks can select a newly saved custom Specialist", async ({ page }
   await expect(page.getByText("Paper hunter")).toBeVisible();
   await page.locator(".settings-head-close").click();
 
-  await enableDelegation(page);
-  await page.getByRole("button", { name: "Toggle panel" }).click();
-  await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
-  const panel = page.getByTestId("agent-workflows");
-  const task = panel.locator(".dynamic-agent-task").first();
-  await panel.getByTestId("agent-goal").fill("Find relevant evidence");
+  const studio = await openNewWorkflowStudio(
+    page,
+    "Evidence specialist",
+    "Find relevant evidence",
+  );
+  const task = studio.getByTestId("workflow-graph-inspector");
   await task.getByTestId("dynamic-task-instruction").fill("Inspect the available evidence");
   const specialistSelect = task.getByTestId("dynamic-task-specialist");
   await specialistSelect.selectOption({ label: "Paper hunter" });
   const specialistId = await specialistSelect.inputValue();
   expect(specialistId).not.toBe("");
-  await panel.getByTestId("agent-create").click();
+  await studio.getByTestId("workflow-save").click();
 
-  await expect.poll(() => lastInvokeArgs(page, "create_dynamic_agent_workflow")).toMatchObject({
-    proposal: {
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: { proposal: {
       tasks: [{ specialist_id: specialistId }],
-    },
+    } },
   });
 });
 
-test("risky dynamic drafts expose resolved authority and can be revised before approval", async ({ page }) => {
+test("risky workflow templates expose resolved authority and can be revised before approval", async ({ page }) => {
   await enterApp(page);
+  const studio = await openNewWorkflowStudio(
+    page,
+    "Risky analysis update",
+    "CANCEL DEMO update the analysis safely",
+  );
+  await studio.getByTestId("workflow-approval-policy").selectOption("auto_safe");
+  const firstTask = studio.getByTestId("workflow-graph-inspector");
+  await firstTask.getByTestId("dynamic-task-instruction").fill("Update the analysis file");
+  const projectWrite = firstTask.locator(
+    "label.dynamic-agent-check",
+    { hasText: "Project write" },
+  ).locator('input[type="checkbox"]');
+  await projectWrite.evaluate((input: HTMLInputElement) => input.click());
+  await expect(projectWrite).toBeChecked();
+  await studio.getByTestId("workflow-save").click();
+  await expect(studio.getByTestId("workflow-delete")).toBeVisible();
+
+  await firstTask.getByTestId("dynamic-task-instruction")
+    .fill("Update and validate the analysis file");
+  const codeExecution = firstTask.locator(
+    "label.dynamic-agent-check",
+    { hasText: "Code execution" },
+  ).locator('input[type="checkbox"]');
+  await codeExecution.evaluate((input: HTMLInputElement) => input.click());
+  await expect(codeExecution).toBeChecked();
+  await studio.getByTestId("workflow-save").click();
+
+  await expect.poll(() => lastInvokeArgs(page, "save_workflow_template")).toMatchObject({
+    template: {
+      id: expect.stringMatching(/^workflow_/),
+      proposal: {
+        approval_policy: "auto_safe",
+        tasks: [{
+          instruction: "Update and validate the analysis file",
+          capabilities: expect.arrayContaining(["project_write", "code_run"]),
+        }],
+      },
+    },
+  });
+  const proposal = (await lastInvokeArgs(page, "save_workflow_template")).template.proposal;
+  await studio.getByTestId("workflow-studio-back").click();
+  await page.locator(".settings-head-close").click();
   await enableDelegation(page);
+  await page.evaluate(async (workflowProposal) => {
+    await (window as any).__TAURI__.core.invoke("create_dynamic_agent_workflow", {
+      proposal: workflowProposal,
+    });
+  }, proposal);
   await page.getByRole("button", { name: "Toggle panel" }).click();
   await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
   const panel = page.getByTestId("agent-workflows");
-
-  await panel.getByTestId("agent-goal").fill("CANCEL DEMO update the analysis safely");
-  await panel.getByTestId("agent-approval-policy").selectOption("auto_safe");
-  await panel.getByTestId("dynamic-task-instruction").fill("Update the analysis file");
-  const firstTask = panel.locator(".dynamic-agent-task").first();
-  await firstTask.locator("label.dynamic-agent-check", { hasText: "Project write" }).locator('input[type="checkbox"]').check();
-  await panel.getByTestId("agent-create").click();
-
   const card = panel.locator(".agent-workflow-card.dynamic").first();
   await expect(card).toContainText("requires project write access");
   await expect(card).toContainText("serialized_mutation");
   await expect(card).toContainText("write");
-  await card.getByTestId("agent-edit").click();
-  await panel.getByTestId("dynamic-task-instruction").fill("Update and validate the analysis file");
-  await panel.locator(".dynamic-agent-task").first()
-    .locator("label.dynamic-agent-check", { hasText: "Code execution" })
-    .locator('input[type="checkbox"]').check();
-  await panel.getByTestId("agent-create").click();
-
-  await expect.poll(() => lastInvokeArgs(page, "revise_dynamic_agent_workflow")).toMatchObject({
-    workflowId: "workflow-1",
-    expectedVersion: 1,
-    proposal: { tasks: [{ instruction: "Update and validate the analysis file" }] },
-  });
   await expect(card).toContainText("executes bounded project code");
   await card.getByTestId("agent-approve").click();
   await expect(card.locator(".agent-workflow-status")).toHaveText("Running", { timeout: 3_000 });
@@ -7215,6 +9439,7 @@ test("risky dynamic drafts expose resolved authority and can be revised before a
 
 test("failed dynamic tasks and dependency-blocked tasks stay distinct", async ({ page }) => {
   await enterApp(page, "/?mockAgentWorkflow=partial");
+  await enableDelegation(page);
   await page.getByRole("button", { name: "Toggle panel" }).click();
   await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
   const card = page.getByTestId("agent-workflows").locator(".agent-workflow-card.dynamic").first();
@@ -7224,9 +9449,25 @@ test("failed dynamic tasks and dependency-blocked tasks stay distinct", async ({
   await expect(card.locator('[data-step-id$=":research_b"] .agent-attempt-status')).toHaveText("Succeeded");
   await expect(card.locator('[data-step-id$=":synthesize"] .agent-attempt-status')).toHaveText("Blocked");
   await expect(card.locator('[data-step-id$=":synthesize"]')).toContainText("Blocked by a failed dependency");
+
+  const retryBudget = card.locator('[data-step-id$=":research_a"]')
+    .getByTestId("agent-retry-max-tokens");
+  await expect(retryBudget).toHaveValue("8000");
+  await retryBudget.fill("16000");
+  const workflowId = await card.getAttribute("data-workflow-id");
+  await card.getByTestId("agent-retry").click();
+  await expect.poll(() => lastInvokeArgs(page, "retry_agent_workflow")).toMatchObject({
+    workflowId,
+    budgetOverrides: { research_a: { max_tokens: 16000 } },
+  });
+  await expect(card.locator(".agent-workflow-status")).toHaveText("Approved");
+  await expect(card.locator('[data-step-id$=":research_b"] .agent-attempt-status')).toHaveText("Succeeded");
+  await card.getByTestId("agent-run").click();
+  await expect(card.locator(".agent-workflow-status")).toHaveText("Succeeded", { timeout: 2_000 });
+  await expect(card.locator('[data-step-id$=":research_b"] .agent-attempt-status')).toHaveText("Succeeded");
 });
 
-test("full result inspection and Take over target the selected child Agent", async ({ page }) => {
+test("task results are readable without exposing the child Agent conversation", async ({ page }) => {
   await enterApp(page, "/?mockAgentWorkflow=succeeded");
   await page.getByRole("button", { name: "Toggle panel" }).click();
   await page.locator(".rightpane").getByRole("button", { name: "Agents", exact: true }).click();
@@ -7236,18 +9477,20 @@ test("full result inspection and Take over target the selected child Agent", asy
   await expect(synthesis).toContainText("1140 tokens · 3 tools");
 
   await synthesis.getByTestId("agent-inspect-result").click();
-  const dialog = page.getByRole("dialog", { name: "Full task result" });
-  await expect(dialog.getByTestId("agent-result-json")).toContainText('"task_id": "synthesize"');
-  await expect(dialog.getByTestId("agent-result-json")).toContainText("evidence-for-synthesize");
+  const dialog = page.getByRole("dialog", { name: "Task result" });
+  await expect(dialog).toHaveClass(/artifact-modal/);
+  await expect(dialog.getByTestId("agent-result-summary")).toContainText("Completed synthesize");
+  await expect(dialog.getByTestId("agent-result-artifacts")).toContainText("Readable result content for synthesize");
+  await expect(dialog.getByTestId("agent-result-evidence")).toContainText("evidence-for-synthesize");
+  await expect(dialog.getByTestId("agent-result-tests")).toContainText("Structure check passed");
+  await expect(dialog.getByTestId("agent-result-risks")).toContainText("Mock evidence only");
+  await expect(dialog).not.toContainText("agent-child-synthesize");
+  await expect(dialog.getByTestId("agent-result-json")).toHaveCount(0);
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(page.getByTestId("agent-workflows")).toBeVisible();
   await expect(page.locator(".rightpane")).toBeVisible();
-
-  const researchB = card.locator('[data-step-id$=":research_b"]');
-  await researchB.getByRole("button", { name: "Take over" }).click();
-  await expect.poll(() => lastInvokeArgs(page, "load_session"))
-    .toMatchObject({ id: "agent-child-research_b" });
+  await expect(card.getByRole("button", { name: "Take over" })).toHaveCount(0);
 });
 
 test("disabled delegation preserves running history and blocks new starts and retries", async ({ page }) => {
@@ -7259,7 +9502,8 @@ test("disabled delegation preserves running history and blocks new starts and re
 
   await expect(panel).toContainText("Delegation is off for this conversation");
   await expect(card).toContainText("Main Agent parallel research batch");
-  await expect(panel.getByTestId("agent-create")).toBeDisabled();
+  await expect(panel.getByTestId("agent-create")).toHaveCount(0);
+  await expect(card.getByTestId("agent-edit")).toHaveCount(0);
   await expect(card.getByTestId("agent-cancel")).toBeEnabled();
   await card.getByTestId("agent-cancel").click();
   await expect(card.locator(".agent-workflow-status")).toHaveText("Cancelled");
@@ -7500,6 +9744,31 @@ test("the selection popup saves a highlight into the right pane and library", as
   await expect(page.getByRole("button", { name: "Highlights (1)", exact: true })).toBeVisible();
   await expect(page.locator(".highlight-card .highlight-text")).toContainText(selected.trim().slice(0, 30));
   await expect.poll(() => page.evaluate(() => (CSS as any).highlights?.has("wisp-saved") ?? false)).toBe(true);
+  // Let the double-rAF underline pass finish before the next turn starts.
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+
+  // Saved-mark application is revision-based: token batches in a later turn
+  // must not rebuild the transcript text index once per flush.
+  await composer(page).fill("MARKDOWNSTREAM");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("stream line 4", { exact: false })).toBeVisible({ timeout: 10_000 });
+  await page.evaluate(() => new Promise<void>((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  }));
+  await page.evaluate(() => {
+    const registry = (CSS as any).highlights;
+    const set = registry.set.bind(registry);
+    (window as any).__savedMarkSetCalls = 0;
+    registry.set = (name: string, value: unknown) => {
+      if (name === "wisp-saved") (window as any).__savedMarkSetCalls += 1;
+      return set(name, value);
+    };
+  });
+  await expect(page.getByText("stream line 18", { exact: false })).toBeVisible({ timeout: 10_000 });
+  expect(await page.evaluate(() => (window as any).__savedMarkSetCalls)).toBe(0);
+  await expect(page.getByText("stream line 23", { exact: false })).toBeVisible({ timeout: 10_000 });
 
   // The global library lists it under the Highlights filter.
   await page.getByRole("button", { name: "Library", exact: true }).click();
@@ -7528,19 +9797,6 @@ test("a ?project window opens straight into the project, skipping the landing (#
   await expect.poll(async () => page.evaluate(() =>
     ((window as any).__skillInvokeLog ?? []).some((c: any) => c.cmd === "open_project"),
   )).toBe(true);
-});
-
-test("Escape closes settings-local menus before Settings", async ({ page }) => {
-  await enterApp(page);
-  await openSettingsSection(page, "Memory");
-  await page.getByRole("button", { name: /New category/ }).click();
-  const category = page.getByPlaceholder("Category name, press Enter");
-  await expect(category).toBeVisible();
-
-  await page.keyboard.press("Escape");
-
-  await expect(category).toHaveCount(0);
-  await expect(page.locator(".settings-page")).toBeVisible();
 });
 
 test("specialists page configures the builtin Reader and saves a custom specialist", async ({ page }) => {

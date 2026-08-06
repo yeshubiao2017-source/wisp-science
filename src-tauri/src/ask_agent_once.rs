@@ -228,6 +228,10 @@ pub(crate) async fn ask_agent_once(
                 .into(),
         depends_on: vec![],
         capabilities: vec!["reasoning".into()],
+        // Ask Agent Once is intentionally not a Skill/MCP bridge. Upstream now
+        // persists resolved Skill bindings on every delegated task, so pin an
+        // explicit empty snapshot instead of inheriting any parent bindings.
+        skill_bindings: vec![],
         specialist: Some(specialist_snapshot),
         output_schema: Some(json!({
             "type": "object",

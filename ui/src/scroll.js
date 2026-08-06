@@ -31,6 +31,11 @@ export function attach_chat_scroll(scrollerId, contentId) {
 
   let follow = true;
   let lastHeight = content.scrollHeight;
+  let readingTop = scroller.scrollTop;
+  const setFollow = (value) => {
+    follow = value;
+    scroller.style.overflowAnchor = value ? "none" : "auto";
+  };
   // Timestamp of the last real user scroll gesture. The thread is re-rendered
   // on every streaming delta, which briefly collapses its height, clamps
   // scrollTop toward the top, and fires a spurious "scroll" event. Without this
@@ -46,6 +51,10 @@ export function attach_chat_scroll(scrollerId, contentId) {
   const syncPill = () => {
     const pill = document.getElementById(JUMP_PILL_ID);
     if (!pill) return;
+    if (follow) {
+      pill.classList.remove("visible");
+      return;
+    }
     let show = false;
     const row = lastUserRow(content);
     if (row && bottomGap(scroller) > 48) {
@@ -57,15 +66,17 @@ export function attach_chat_scroll(scrollerId, contentId) {
   };
 
   const syncFollow = () => {
-    syncPill();
     if (atBottom(scroller)) {
-      follow = true;
+      setFollow(true);
+      syncPill();
       return;
     }
     // Not at bottom: only treat it as an intentional scroll-up if a real gesture
     // happened just now. Reflow-driven scrolls leave `follow` untouched.
     if (performance.now() - lastUserScroll < 500) {
-      follow = false;
+      setFollow(false);
+      readingTop = scroller.scrollTop;
+      syncPill();
       return;
     }
     // Reflow-driven clamp while following (streaming rebuilds shrink the
@@ -73,24 +84,35 @@ export function attach_chat_scroll(scrollerId, contentId) {
     // paint, so an instant snap here means the clamped position is never
     // painted — without it the view visibly bounces on every thinking delta.
     if (follow) snapBottom(scroller);
+    syncPill();
   };
 
-  const onGrowth = () => {
-    const h = content.scrollHeight;
+  const onGrowth = (observedHeight = content.scrollHeight) => {
+    const h = observedHeight;
     const grew = h > lastHeight;
     lastHeight = h;
-    if (follow && grew) snapBottom(scroller);
+    if (follow) {
+      // ResizeObserver already coalesces streaming DOM changes. Keep the hot
+      // path to one bottom snap and skip the row/viewport geometry used only
+      // by the scroll-away pill.
+      snapBottom(scroller);
+      syncPill();
+      return;
+    }
+    if (grew) {
+      scroller.scrollTop = Math.min(readingTop, scroller.scrollHeight - scroller.clientHeight);
+    }
     syncFollow();
   };
 
-  scroller.style.overflowAnchor = "none";
+  setFollow(true);
   scroller.addEventListener("scroll", syncFollow, { passive: true });
   scroller.addEventListener(
     "wheel",
     (e) => {
       markUser();
-      if (e.deltaY < 0) follow = false;
-      else if (atBottom(scroller)) follow = true;
+      if (e.deltaY < 0) setFollow(false);
+      else if (atBottom(scroller)) setFollow(true);
     },
     { passive: true },
   );
@@ -98,24 +120,35 @@ export function attach_chat_scroll(scrollerId, contentId) {
   scroller.addEventListener("pointerdown", markUser, { passive: true });
   scroller.addEventListener("keydown", markUser, { passive: true });
 
-  const ro = new ResizeObserver(() => onGrowth());
+  const ro = new ResizeObserver((entries) => onGrowth(entries[0]?.contentRect.height));
   ro.observe(content);
 
   hooks.set(scrollerId, {
     ro,
     onGrowth,
     unfollow: () => {
-      follow = false;
+      setFollow(false);
+      readingTop = scroller.scrollTop;
       lastHeight = content.scrollHeight;
     },
     snap: () => {
-      follow = true;
+      const requested = performance.now();
+      setFollow(true);
       snapBottom(scroller);
       lastHeight = content.scrollHeight;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (lastUserScroll < requested) {
+            setFollow(true);
+            snapBottom(scroller);
+            lastHeight = content.scrollHeight;
+          }
+        });
+      });
     },
   });
 
-  follow = true;
+  setFollow(true);
   snapBottom(scroller);
 }
 
@@ -136,7 +169,9 @@ export function force_chat_scroll_bottom(scrollerId) {
     return;
   }
   const scroller = document.getElementById(scrollerId);
-  if (scroller) snapBottom(scroller);
+  if (!scroller) return;
+  snapBottom(scroller);
+  requestAnimationFrame(() => requestAnimationFrame(() => snapBottom(scroller)));
 }
 
 /** @param {string} scrollerId @param {string} contentId */
@@ -146,10 +181,61 @@ export function preserve_chat_scroll_on_prepend(scrollerId, contentId) {
   if (!scroller || !content) return;
   const oldHeight = content.scrollHeight;
   const oldTop = scroller.scrollTop;
+  const oldAnchor = scroller.style.overflowAnchor;
+  scroller.style.overflowAnchor = "none";
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       scroller.scrollTop = oldTop + content.scrollHeight - oldHeight;
+      scroller.style.overflowAnchor = oldAnchor;
     });
+  });
+}
+
+// Run output panels (chat monitor card, Runs modal) are rebuilt from scratch
+// on every poll, so any per-element scroll state is lost and the view can
+// never stay pinned to the latest output (#654). Keep the follow state here,
+// keyed by run id, and re-apply it to each fresh element after a refresh.
+const runOutputFollow = new Map();
+const attachedRunOutputs = new WeakSet();
+
+export function follow_run_outputs() {
+  const apply = () => {
+    document.querySelectorAll("[data-run-output-for]").forEach((el) => {
+      const key = el.getAttribute("data-run-output-for");
+      let state = runOutputFollow.get(key);
+      if (!state) {
+        state = { follow: true, top: 0 };
+        runOutputFollow.set(key, state);
+      }
+      if (!attachedRunOutputs.has(el)) {
+        attachedRunOutputs.add(el);
+        // Scroll anchoring would fight the explicit snap on rebuild.
+        el.style.overflowAnchor = "none";
+        el.addEventListener(
+          "scroll",
+          () => {
+            state.top = el.scrollTop;
+            state.follow = atBottom(el);
+          },
+          { passive: true },
+        );
+      }
+      if (state.follow) {
+        snapBottom(el);
+      } else {
+        // A scrolled-up user keeps their place across the rebuild; the tail
+        // buffer may have dropped lines, so clamp instead of trusting `top`.
+        const max = Math.max(0, el.scrollHeight - el.clientHeight);
+        el.scrollTop = Math.min(state.top, max);
+      }
+    });
+  };
+  // The first pass runs before the frame is painted, so a rebuilt panel never
+  // shows its top edge. The second is the safety net for a panel whose height
+  // only settles after layout (wrapped lines, late fonts).
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
   });
 }
 

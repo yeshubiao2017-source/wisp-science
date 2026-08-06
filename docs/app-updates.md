@@ -4,6 +4,19 @@ Wisp supports optional, signed in-app updates on macOS. Windows and Linux keep
 the update check and **Open Releases** path until their installers are enabled
 in a later change.
 
+## 个人构建
+
+个人产品线默认不启用 `official-updater-install` feature。它仍检查上游 GitHub
+Release 并显示版本与 Release notes，但响应固定包含
+`install_supported=false` 和 `install_disabled_reason=personal_build`；前端不显示
+**Download update** 或 **Install and restart**。即使绕过前端直接调用
+`download_update` 或 `install_update`，backend 也会在下载、验签或安装前 fail
+closed。
+
+这是因为个人构建仍沿用官方 bundle identifier 和上游 Release 元数据。只有建立
+独立 bundle identifier、签名密钥、Release 资产和 updater feed 后，才能为个人
+分发显式启用安装 feature。普通源码构建不得通过应用内 updater 同步源码。
+
 ## User flow
 
 1. Wisp checks the signed `latest.json` manifest. The Tauri updater chooses

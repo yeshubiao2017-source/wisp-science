@@ -1,15 +1,22 @@
+mod acp;
 mod agent_workflows;
+mod app_overlays;
 mod bindings;
 mod channels_view;
+mod chat_render;
 mod context_menu;
 mod dto;
 mod i18n;
 mod library;
+mod mcp_app;
 mod notebook;
 mod overlays;
 mod pet;
 mod project_landing;
+mod publication;
 mod research;
+mod runtime_views;
+mod session_modals;
 mod settings_view;
 mod sidebar;
 mod text;
@@ -18,21 +25,24 @@ mod window_titlebar;
 use agent_workflows::{
     agent_workflows_panel, refresh_agent_resources, refresh_agent_workflows, AgentPanelState,
 };
+use app_overlays::{
+    ContextRecoveryOverlay, ContextRecoveryOverlayState, ProjectTransferOverlay,
+    ProjectTransferOverlayState, SshConnectivityOverlay, SshConnectivityOverlayState,
+    UpdateCheckOverlay, UpdateCheckOverlayState,
+};
 use bindings::{
-    attach_chat_autoscroll, clear_selection, close_mcp_app, download_app_update,
-    force_chat_bottom, invoke, invoke_checked, invoke_timeout, is_mac, is_windows,
-    jump_chat_to_item, jump_chat_to_last_user, jump_chat_to_user, listen,
-    listen_native_file_drop, mount_mcp_app, mount_terminal, native_drop_in_composer,
-    open_external_url, park_mcp_app, pasted_image_count, preserve_chat_prepend_position,
-    preview_selection, schedule_chat_follow, set_saved_marks, set_terminal_active,
-    unmount_terminal, CHAT_SCROLLER_ID, CHAT_THREAD_ID,
+    attach_chat_autoscroll, clear_selection, close_mcp_app, force_chat_bottom, invoke,
+    invoke_checked, invoke_timeout, is_mac, is_windows, jump_chat_to_item, jump_chat_to_last_user,
+    jump_chat_to_user, listen, listen_current_window, listen_native_file_drop,
+    native_drop_in_composer, open_external_url, pasted_image_count, preserve_chat_prepend_position,
+    preview_selection, schedule_chat_follow, cancel_saved_marks_apply, set_saved_marks,
+    CHAT_SCROLLER_ID, CHAT_THREAD_ID,
 };
 use context_menu::{ContextMenuPortal, CtxMenu};
 use dto::*;
-use futures_channel::oneshot;
 use i18n::{
-    empty_subtitle, empty_title, localize_backend, set_document_lang, t, tab_count, tf, use_locale,
-    Locale, EMPTY_SUBTITLE_COUNT, EMPTY_TITLE_COUNT,
+    empty_subtitle, empty_title, localize_backend, set_document_lang, t, tab_count, tf, Locale,
+    EMPTY_SUBTITLE_COUNT, EMPTY_TITLE_COUNT,
 };
 use leptos::{ev, window_event_listener, *};
 use library::{refresh_library, HighlightsPane, LibraryScreen};
@@ -40,19 +50,26 @@ use notebook::{collect_notebook_cells, NotebookCache, NotebookView};
 use overlays::{AddHostOverlay, CapabilitiesOverlay, OnboardingOverlay, RuntimeInterpreterOverlay};
 use pet::{PetDesktop, PetOverlay};
 use project_landing::{ProjectLanding, ProjectLandingState};
+use publication::{PublicationEvidenceSource, PublicationWorkspaceModal};
 use research::{refresh_research_graph, ResearchGraphModal};
-use serde_wasm_bindgen::to_value;
+use serde_wasm_bindgen::{from_value, to_value};
+use session_modals::{
+    EditConfirmOverlay, EditConfirmOverlayState, FileEntryOverlay, FileEntryOverlayState,
+    FolderModalOverlay, FolderModalOverlayState, ModelSwitchConfirmOverlay,
+    ModelSwitchConfirmOverlayState, ProjSettingsOverlay, ProjSettingsOverlayState,
+    RenameSessionOverlay, RenameSessionOverlayState, SessionTransferOverlay,
+    SessionTransferOverlayState, TurnUndoOverlay, TurnUndoOverlayState,
+};
 use settings_view::{DeleteConfirm, SettingsView, SettingsViewState};
 use sidebar::{Sidebar, SidebarState};
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use text::{
-    dom_value, event_target_checked, event_target_value, file_kind, format_bytes, DEEPSEEK_FLASH_MODEL,
-    format_duration_ms, group_artifact_indices, ime_composing, join_path, md_to_html,
-    note_composition_end, opens_in_system_browser, parent_path, provider_defaults, provider_value,
-    runtime_language, tool_card_label, unique_dom_id, user_message_presentation,
+    dom_value, event_target_checked, event_target_value, file_kind, format_bytes,
+    group_artifact_indices, ime_composing, join_path, md_to_html, note_composition_end,
+    opens_in_system_browser, parent_path, provider_defaults, provider_value, runtime_language,
+    user_message_presentation, DEEPSEEK_FLASH_MODEL,
 };
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -74,9 +91,11 @@ const SIDEBAR_RESIZER_WIDTH: f64 = 10.0;
 const THEME_STORAGE_KEY: &str = "wisp-theme";
 const SIDE_CHAT_SCROLLER_ID: &str = "side-chat-scroller";
 const SIDE_CHAT_INPUT_ID: &str = "side-chat-input";
+const ASK_AGENT_ONCE_SCROLLER_ID: &str = "ask-agent-once-scroller";
+const ASK_AGENT_ONCE_INPUT_ID: &str = "ask-agent-once-input";
 
 #[derive(Clone)]
-struct AskOnceSessionState {
+struct AskAgentOnceSessionState {
     input: String,
     quotes: Vec<ComposerQuote>,
     prior_results: Vec<String>,
@@ -88,7 +107,7 @@ struct AskOnceSessionState {
     blocked_receipt: Option<AskAgentContextReceipt>,
 }
 
-impl Default for AskOnceSessionState {
+impl Default for AskAgentOnceSessionState {
     fn default() -> Self {
         Self {
             input: String::new(),
@@ -104,12 +123,12 @@ impl Default for AskOnceSessionState {
     }
 }
 
-struct AskOncePollResult {
+struct AskAgentOncePollResult {
     status: String,
     card: Option<AskAgentOnceCard>,
 }
 
-async fn ask_once_sleep(ms: i32) {
+async fn ask_agent_once_sleep(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
         if let Some(window) = web_sys::window() {
             let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
@@ -118,10 +137,10 @@ async fn ask_once_sleep(ms: i32) {
     let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
-async fn poll_ask_once(
+async fn poll_ask_agent_once(
     session_id: &str,
     workflow_id: &str,
-) -> Result<AskOncePollResult, String> {
+) -> Result<AskAgentOncePollResult, String> {
     for _ in 0..400 {
         let list_arg = to_value(&serde_json::json!({ "sessionId": session_id }))
             .map_err(|error| error.to_string())?;
@@ -140,7 +159,7 @@ async fn poll_ask_once(
             )
         }) {
             let status = card.as_ref().unwrap().status.clone();
-            return Ok(AskOncePollResult { status, card });
+            return Ok(AskAgentOncePollResult { status, card });
         }
 
         let status_arg = to_value(&serde_json::json!({ "workflowId": workflow_id }))
@@ -151,9 +170,9 @@ async fn poll_ask_once(
         let status = serde_wasm_bindgen::from_value::<String>(status_value)
             .map_err(|error| error.to_string())?;
         if matches!(status.as_str(), "cancelled" | "failed" | "succeeded") && card.is_none() {
-            return Ok(AskOncePollResult { status, card: None });
+            return Ok(AskAgentOncePollResult { status, card: None });
         }
-        ask_once_sleep(250).await;
+        ask_agent_once_sleep(250).await;
     }
     Err("Ask Agent once did not reach a terminal state before its UI deadline.".into())
 }
@@ -169,9 +188,7 @@ fn ask_agent_executor_label(executor: &AgentExecutorSelection) -> String {
 /// Let component-owned inner surfaces consume Escape before the app-level
 /// stack sees it. The listener is capture-phase and owner-scoped, so it does
 /// not depend on focus landing inside the surface and is removed on cleanup.
-pub(crate) fn window_capture_escape(
-    mut close_topmost: impl FnMut() -> bool + 'static,
-) {
+pub(crate) fn window_capture_escape(mut close_topmost: impl FnMut() -> bool + 'static) {
     let listener = Closure::<dyn FnMut(web_sys::KeyboardEvent)>::wrap(Box::new(
         move |event: web_sys::KeyboardEvent| {
             if event.key() != "Escape"
@@ -204,54 +221,6 @@ pub(crate) fn window_capture_escape(
     });
 }
 
-fn mcp_app_title(payload: &serde_json::Value) -> String {
-    payload
-        .pointer("/tool/title")
-        .or_else(|| payload.pointer("/tool/annotations/title"))
-        .or_else(|| payload.pointer("/tool/name"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or("MCP App")
-        .to_string()
-}
-
-fn mcp_app_instance_id(
-    frame_id: &str,
-    presentation_id: &str,
-    payload: &serde_json::Value,
-) -> String {
-    let identity = (!presentation_id.is_empty())
-        .then_some(presentation_id)
-        .or_else(|| {
-            payload
-                .pointer("/resource/uri")
-                .or_else(|| payload.pointer("/tool/name"))
-                .and_then(serde_json::Value::as_str)
-        })
-        .unwrap_or("app");
-    format!("mcp-app:{frame_id}:{identity}")
-}
-
-#[component]
-fn McpAppPreview(instance_id: String, payload_json: String) -> impl IntoView {
-    let dom_id = unique_dom_id("center-mcp-app");
-    {
-        let mount_id = instance_id.clone();
-        let mount_dom_id = dom_id.clone();
-        let mount_payload = payload_json.clone();
-        create_effect(move |_| {
-            let _ = mount_mcp_app(&mount_id, &mount_dom_id, &mount_payload);
-        });
-    }
-    {
-        let parked_id = instance_id.clone();
-        on_cleanup(move || park_mcp_app(&parked_id));
-    }
-    view! {
-        <div class="center-mcp-app" id=dom_id data-mcp-app-id=instance_id></div>
-    }
-}
-
 fn session_highlight_count(session: Option<String>, items: &[LibraryItem]) -> usize {
     let Some(session) = session else { return 0 };
     items
@@ -274,500 +243,12 @@ fn max_right_pane_width(sidebar_open: bool, sidebar_width: f64) -> f64 {
     available.clamp(RIGHT_PANE_MIN_WIDTH, RIGHT_PANE_MAX_WIDTH)
 }
 
-#[component]
-fn CenterRuntimeConsole(path: String, consoles: RwSignal<RuntimeConsoles>) -> impl IntoView {
-    let locale = use_locale();
-    let log_path = path.clone();
-    let clear_path = path;
-    let log = create_memo(move |_| consoles.get().get(&log_path).cloned().unwrap_or_default());
-    let output_ref = create_node_ref::<html::Pre>();
-
-    // Follow appended output with ordinary positive scrollTop. The old
-    // column-reverse trick made WebKit's scrollbar direction and selection
-    // behavior backwards, especially once a whole script filled the console.
-    create_effect(move |_| {
-        let _ = log.get();
-        if let Some(output) = output_ref.get() {
-            request_animation_frame(move || output.set_scroll_top(output.scroll_height()));
-        }
-    });
-
-    view! {
-        <div class="center-file-console">
-            <div class="center-file-console-head">
-                <span>{move || t(locale.get(), "runtime.console")}</span>
-                <div class="spacer"></div>
-                <button type="button" class="center-file-btn"
-                    title=move || t(locale.get(), "runtime.console_clear")
-                    aria-label=move || t(locale.get(), "runtime.console_clear")
-                    on:click=move |_| consoles.update(|logs| {
-                        logs.remove(&clear_path);
-                    })>{compose_icon("close")}</button>
-            </div>
-            <pre node_ref=output_ref class:empty=move || log.get().is_empty()>{move || {
-                let text = log.get();
-                if text.is_empty() {
-                    t(locale.get(), "runtime.console_empty").into()
-                } else {
-                    text
-                }
-            }}</pre>
-        </div>
-    }
-}
-
-#[component]
-fn CenterRuntimeEnvironment(
-    project_id: String,
-    context_id: String,
-    context_label: String,
-    language: String,
-    locale: RwSignal<Locale>,
-    states: RwSignal<HashMap<String, RuntimeObjectState>>,
-    runtimes: RwSignal<Vec<RuntimeInfo>>,
-    selection_popup: RwSignal<Option<(String, Option<String>, i32, i32)>>,
-) -> impl IntoView {
-    let state_key = runtime_binding_state_key(&project_id, &context_id, &language);
-    let status_project = project_id.clone();
-    let status_context = context_id.clone();
-    let status_language = language.clone();
-    let status = create_memo(move |_| {
-        runtimes
-            .get()
-            .into_iter()
-            .find(|runtime| {
-                runtime.key.project_id == status_project
-                    && runtime.key.context_id == status_context
-                    && runtime.key.language == status_language
-            })
-            .map(|runtime| runtime.status)
-            .unwrap_or_else(|| "missing".into())
-    });
-    let language_label = language_display(&language).to_string();
-    let aria_language_label = language_label.clone();
-    let title_language_label = language_label.clone();
-    let loading_key = state_key.clone();
-    let content_key = state_key.clone();
-    let refresh_key = state_key;
-    let refresh_project = project_id;
-    let refresh_context = context_id;
-    let refresh_language = language;
-
-    view! {
-        <aside class="center-runtime-environment" aria-label=move || {
-            tf(locale.get(), "runtime.environment_title", &[("language", &aria_language_label)])
-        }>
-            <div class="center-runtime-environment-head">
-                <div>
-                    <h3>{move || tf(locale.get(), "runtime.environment_title", &[("language", &title_language_label)])}</h3>
-                    <span>{context_label}</span>
-                </div>
-                <span class=move || format!("runtime-status {}", status.get())>
-                    {move || runtime_status_label(locale.get(), &status.get())}
-                </span>
-                <button type="button" class="runtime-environment-refresh"
-                    title=move || t(locale.get(), "runtime.inspect_objects")
-                    aria-label=move || t(locale.get(), "runtime.inspect_objects")
-                    disabled=move || status.get() != "ready" || states.with(|states| {
-                        states.get(&loading_key).is_some_and(|state| state.loading)
-                    })
-                    on:click=move |_| inspect_runtime_objects(
-                        refresh_key.clone(),
-                        refresh_project.clone(),
-                        refresh_context.clone(),
-                        refresh_language.clone(),
-                        locale,
-                        states,
-                        runtimes,
-                    )>{compose_icon("sync")}</button>
-            </div>
-            <div class="center-runtime-environment-table-head" aria-hidden="true">
-                <span>{move || t(locale.get(), "runtime.object_name")}</span>
-                <span>{move || t(locale.get(), "runtime.object_type")}</span>
-                <span>{move || t(locale.get(), "runtime.object_value")}</span>
-                <span>{move || t(locale.get(), "runtime.object_size")}</span>
-            </div>
-            <div class="center-runtime-environment-body">
-                {move || {
-                    let state = states.with(|states| {
-                        states.get(&content_key).cloned().unwrap_or_default()
-                    });
-                    if state.loading && state.snapshot.is_none() {
-                        return view! {
-                            <div class="runtime-environment-empty">{t(locale.get(), "runtime.objects_loading")}</div>
-                        }.into_view();
-                    }
-                    if let Some(error) = state.error {
-                        return view! { <div class="context-error">{error}</div> }.into_view();
-                    }
-                    let Some(snapshot) = state.snapshot else {
-                        let key = if status.get() == "ready" {
-                            "runtime.objects_hint"
-                        } else {
-                            "runtime.environment_unavailable"
-                        };
-                        return view! {
-                            <div class="runtime-environment-empty">{t(locale.get(), key)}</div>
-                        }.into_view();
-                    };
-                    if snapshot.objects.is_empty() {
-                        return view! {
-                            <div class="runtime-environment-empty">{t(locale.get(), "runtime.objects_empty")}</div>
-                        }.into_view();
-                    }
-                    let shown = snapshot.objects.len();
-                    let total = snapshot.total_count;
-                    view! {
-                        <div class="center-runtime-environment-rows">
-                            {snapshot.objects.into_iter().map(|object| {
-                                let size = object.size_bytes.map(format_bytes).unwrap_or_else(|| "—".into());
-                                let summary = if object.summary.is_empty() { "—".into() } else { object.summary };
-                                let quote = runtime_object_quote(
-                                    &language_label, &object.name, &object.type_name, &summary, &size,
-                                );
-                                view! {
-                                    <div class="center-runtime-environment-row" role="button" tabindex="0"
-                                        title=move || t(locale.get(), "runtime.quote_object")
-                                        on:click=move |event: web_sys::MouseEvent| selection_popup.set(Some((
-                                            quote.clone(), None, event.client_x(), event.client_y(),
-                                        )))>
-                                        <span class="runtime-object-name" title=object.name.clone()>{object.name}</span>
-                                        <span class="runtime-object-type" title=object.type_name.clone()>{object.type_name}</span>
-                                        <span class="runtime-object-value" title=summary.clone()>{summary}</span>
-                                        <span class="runtime-object-size">{size}</span>
-                                    </div>
-                                }
-                            }).collect_view()}
-                        </div>
-                        {(shown < total).then(|| view! {
-                            <div class="runtime-objects-limit">{
-                                tf(locale.get(), "runtime.objects_showing", &[
-                                    ("shown", &shown.to_string()),
-                                    ("total", &total.to_string()),
-                                ])
-                            }</div>
-                        })}
-                    }.into_view()
-                }}
-            </div>
-        </aside>
-    }
-}
-
-#[derive(Default)]
-struct ProjectOpenGate {
-    held: bool,
-    waiters: VecDeque<oneshot::Sender<()>>,
-}
-
-struct ProjectOpenPermit(Rc<RefCell<ProjectOpenGate>>);
-
-impl Drop for ProjectOpenPermit {
-    fn drop(&mut self) {
-        let next = self.0.borrow_mut().waiters.pop_front();
-        if let Some(next) = next {
-            let _ = next.send(());
-        } else {
-            self.0.borrow_mut().held = false;
-        }
-    }
-}
-
-async fn acquire_project_open_gate(gate: Rc<RefCell<ProjectOpenGate>>) -> ProjectOpenPermit {
-    let receiver = {
-        let mut state = gate.borrow_mut();
-        if state.held {
-            let (sender, receiver) = oneshot::channel();
-            state.waiters.push_back(sender);
-            Some(receiver)
-        } else {
-            state.held = true;
-            None
-        }
-    };
-    if let Some(receiver) = receiver {
-        let _ = receiver.await;
-    }
-    ProjectOpenPermit(gate)
-}
-
-fn project_transition_is_current(
-    epoch: &Rc<Cell<u64>>,
-    target: &Rc<RefCell<Option<String>>>,
-    request_epoch: u64,
-    project_id: &str,
-) -> bool {
-    epoch.get() == request_epoch && target.borrow().as_deref() == Some(project_id)
-}
-
-fn acp_value_text(value: Option<&serde_json::Value>) -> String {
-    let Some(value) = value else {
-        return String::new();
-    };
-    match value {
-        serde_json::Value::Null => String::new(),
-        serde_json::Value::String(text) => text.clone(),
-        value => serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
-    }
-}
-
-fn upsert_acp_tool(items: &mut Vec<ChatItem>, payload: &serde_json::Value) {
-    let Some(call_id) = payload
-        .get("toolCallId")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return;
-    };
-    let index = items
-        .iter()
-        .position(|item| matches!(item, ChatItem::AcpTool { call_id: id, .. } if id == call_id));
-    if let Some(index) = index {
-        if let ChatItem::AcpTool {
-            title,
-            kind,
-            status,
-            content,
-            locations,
-            ..
-        } = &mut items[index]
-        {
-            if let Some(value) = payload.get("title").and_then(serde_json::Value::as_str) {
-                *title = value.into();
-            }
-            if let Some(value) = payload.get("kind").and_then(serde_json::Value::as_str) {
-                *kind = value.into();
-            }
-            if let Some(value) = payload.get("status").and_then(serde_json::Value::as_str) {
-                *status = value.into();
-            }
-            if payload.get("content").is_some() {
-                *content = acp_value_text(payload.get("content"));
-            }
-            if payload.get("locations").is_some() {
-                *locations = acp_value_text(payload.get("locations"));
-            }
-        }
-    } else {
-        let row = ChatItem::AcpTool {
-            call_id: call_id.into(),
-            title: payload
-                .get("title")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("ACP tool")
-                .into(),
-            kind: payload
-                .get("kind")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .into(),
-            status: payload
-                .get("status")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("pending")
-                .into(),
-            content: acp_value_text(payload.get("content")),
-            locations: acp_value_text(payload.get("locations")),
-        };
-        let index = process_item_insert_index(items);
-        items.insert(index, row);
-    }
-}
-
-/// ACP has no flag marking a mode as "plans without executing"; agents name it
-/// themselves (`plan`, `plan_mode`, …), so match the id.
-fn is_plan_mode_id(id: &str) -> bool {
-    id.to_ascii_lowercase().contains("plan")
-}
-
-/// `(plan mode, mode to return to)` from a session's `availableModes`, or `None`
-/// for agents that expose no plan mode — the plan toggle stays hidden for those.
-fn plan_mode_pair(state: Option<&serde_json::Value>) -> Option<(String, String)> {
-    let ids: Vec<&str> = state?
-        .get("availableModes")?
-        .as_array()?
-        .iter()
-        .filter_map(|mode| mode.get("id")?.as_str())
-        .collect();
-    let plan = ids.iter().find(|id| is_plan_mode_id(id))?;
-    let exit = ids
-        .iter()
-        .find(|id| **id == "default")
-        .or_else(|| ids.iter().find(|id| !is_plan_mode_id(id)))?;
-    Some((plan.to_string(), exit.to_string()))
-}
-
-/// What the plan card's action bar was asked to do. All three end plan mode
-/// except `Modify`, which keeps it so the agent re-plans from the composer.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlanDecision {
-    Approve,
-    Modify,
-    SaveExit,
-}
-
-fn acp_current_mode_id(state: Option<&serde_json::Value>) -> Option<&str> {
-    state?.get("currentModeId")?.as_str()
-}
-
-#[cfg(test)]
-mod plan_mode_tests {
-    use super::plan_mode_pair;
-
-    fn state(ids: &[&str]) -> serde_json::Value {
-        serde_json::json!({
-            "availableModes": ids.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>()
-        })
-    }
-
-    #[test]
-    fn pairs_plan_mode_with_the_mode_to_return_to() {
-        let modes = state(&["default", "plan", "acceptEdits"]);
-        assert_eq!(
-            plan_mode_pair(Some(&modes)),
-            Some(("plan".into(), "default".into()))
-        );
-        // No `default`: fall back to the first mode that is not a plan mode.
-        let modes = state(&["plan_mode", "yolo"]);
-        assert_eq!(
-            plan_mode_pair(Some(&modes)),
-            Some(("plan_mode".into(), "yolo".into()))
-        );
-    }
-
-    #[test]
-    fn no_pair_means_no_plan_toggle() {
-        assert_eq!(plan_mode_pair(None), None);
-        assert_eq!(plan_mode_pair(Some(&state(&["default", "yolo"]))), None);
-        assert_eq!(plan_mode_pair(Some(&state(&["plan"]))), None);
-        assert_eq!(plan_mode_pair(Some(&serde_json::json!({}))), None);
-    }
-}
-
-/// `session/set_mode` returns no state, so the applied id is merged locally to
-/// preserve the `availableModes` captured from the initial SessionModeState.
-/// Returns whether the agent accepted the switch.
-async fn apply_acp_mode(
-    modes: RwSignal<HashMap<String, serde_json::Value>>,
-    frame_id: String,
-    mode_id: String,
-) -> bool {
-    let args = to_value(&serde_json::json!({
-        "frameId": frame_id.clone(),
-        "modeId": mode_id,
-    }))
-    .unwrap();
-    if let Ok(value) = invoke_checked("set_acp_session_mode", args).await {
-        if let Some(applied) = value.as_string() {
-            modes.update(|all| {
-                let entry = all.entry(frame_id).or_insert_with(|| serde_json::json!({}));
-                if let serde_json::Value::Object(map) = entry {
-                    map.insert("currentModeId".into(), serde_json::Value::String(applied));
-                }
-            });
-            return true;
-        }
-    }
-    // Notify anyway so a control that already moved optimistically (the plan
-    // checkbox, the mode select) snaps back to the mode the agent is really in.
-    modes.update(|_| {});
-    false
-}
-
-fn remove_optimistic_send_rows(rows: &mut Vec<ChatItem>, display_message: &str) {
-    let Some(index) = rows.iter().rposition(|item| {
-        matches!(item, ChatItem::User(value) if value == display_message)
-            || matches!(item, ChatItem::QueuedUser { text, .. } if text == display_message)
-    }) else {
-        return;
-    };
-    if matches!(rows.get(index), Some(ChatItem::QueuedUser { .. })) {
-        rows.remove(index);
-        return;
-    }
-    if matches!(rows.get(index + 1), Some(ChatItem::Assistant { text, .. }) if text.is_empty()) {
-        rows.drain(index..=index + 1);
-    }
-}
-
-fn mark_optimistic_send_failed(rows: &mut Vec<ChatItem>, display_message: &str, error: &str) {
-    let Some(index) = rows.iter().rposition(|item| {
-        matches!(item, ChatItem::User(value) if value == display_message)
-            || matches!(item, ChatItem::QueuedUser { text, .. } if text == display_message)
-    }) else {
-        return;
-    };
-    if matches!(rows.get(index), Some(ChatItem::QueuedUser { .. })) {
-        rows[index] = ChatItem::User(display_message.to_string());
-        rows.insert(
-            index + 1,
-            ChatItem::Assistant {
-                text: format!("Error: {error}"),
-                model: None,
-                resources: Vec::new(),
-            },
-        );
-        return;
-    }
-    if let Some(ChatItem::Assistant { text, .. }) = rows.get_mut(index + 1) {
-        if text.is_empty() {
-            *text = format!("Error: {error}");
-        }
-    }
-}
-
-fn split_turn_started_error(error: &str) -> (bool, &str) {
-    error
-        .strip_prefix("[turn-started] ")
-        .map_or((false, error), |message| (true, message))
-}
-
 mod app_support;
+use acp::*;
 use app_support::*;
-
-fn terminal_element_id(session_id: &str) -> String {
-    format!("terminal-session-{session_id}")
-}
-
-fn terminal_tab_id(session_id: &str) -> String {
-    format!("terminal-tab-{session_id}")
-}
-
-#[component]
-fn TerminalHost(session_id: String, active_terminal_id: RwSignal<Option<String>>) -> impl IntoView {
-    let element_id = terminal_element_id(&session_id);
-    let labelled_by = terminal_tab_id(&session_id);
-    let host_ref = create_node_ref::<html::Div>();
-    let mount_element_id = element_id.clone();
-    let mount_session_id = session_id.clone();
-    let active_session_id = session_id.clone();
-    let class_session_id = session_id.clone();
-
-    create_effect(move |_| {
-        if host_ref.get().is_none() {
-            return;
-        }
-        mount_terminal(&mount_element_id, &mount_session_id);
-        set_terminal_active(
-            &mount_element_id,
-            active_terminal_id.get().as_deref() == Some(active_session_id.as_str()),
-        );
-    });
-
-    let cleanup_element_id = element_id.clone();
-    on_cleanup(move || unmount_terminal(&cleanup_element_id));
-
-    view! {
-        <div
-            id=element_id
-            node_ref=host_ref
-            class="terminal-dock-frame"
-            class:active=move || active_terminal_id.get().as_deref() == Some(class_session_id.as_str())
-            data-terminal-session=session_id
-            role="tabpanel"
-            aria-labelledby=labelled_by
-        ></div>
-    }
-}
+pub(crate) use chat_render::*;
+use mcp_app::*;
+use runtime_views::*;
 
 #[component]
 fn App() -> impl IntoView {
@@ -787,6 +268,10 @@ fn App() -> impl IntoView {
     create_effect(move |_| save_send_with_modifier(send_with_modifier.get()));
 
     let items = create_rw_signal::<Vec<ChatItem>>(vec![]);
+    // Expensive transcript projections do not need token-by-token freshness.
+    // This revision advances for ordinary settled edits and for the structural
+    // events explicitly marked in the streaming handlers below.
+    let transcript_projection_epoch = create_rw_signal(0_u64);
     // Disclosure choices belong to the session/step identity, not to a render
     // instance. Content fingerprints intentionally remount changed rows while
     // streaming, so keeping this state here preserves explicit user choices.
@@ -799,7 +284,7 @@ fn App() -> impl IntoView {
             % EMPTY_SUBTITLE_COUNT,
     );
     create_effect(move |_| {
-        if items.get().is_empty() {
+        if items.with(Vec::is_empty) {
             empty_title_idx.set(
                 (js_sys::Math::random() * EMPTY_TITLE_COUNT as f64).floor() as usize
                     % EMPTY_TITLE_COUNT,
@@ -831,6 +316,9 @@ fn App() -> impl IntoView {
     let turn_undo_dialog = create_rw_signal::<Option<TurnUndoDialog>>(None);
     let turn_undo_busy = create_rw_signal(false);
     let turn_undo_error = create_rw_signal::<Option<String>>(None);
+    // ui_index of a user message whose edit would discard later conversation;
+    // Some means the edit/branch confirm modal is open for that message.
+    let edit_confirm = create_rw_signal::<Option<usize>>(None);
     // Interrupting a running turn (especially a language runtime) is not instant, so
     // keep track of the session whose Stop click is waiting for the backend.
     let stopping_session = create_rw_signal::<Option<String>>(None);
@@ -879,21 +367,78 @@ fn App() -> impl IntoView {
     // on `kind`; track just `kind` so editing command/url doesn't rebuild them.
     let conn_form_kind = create_memo(move |_| conn_form.get().map(|f| f.kind).unwrap_or_default());
     let settings = create_rw_signal(Settings::default());
+    let follow_up_questions = create_rw_signal(HashMap::<String, Vec<String>>::new());
+    let follow_up_generation = create_rw_signal(HashMap::<String, u64>::new());
+    // This mirrors the last persisted sync configuration. Keep it separate
+    // from `settings`, which also holds unsaved edits while Settings is open.
+    let sync_actions_available = create_rw_signal(false);
     let pet_status = create_rw_signal(PetStatus::default());
     // Configured model profiles + the composer's bottom-right picker state.
     let models = create_rw_signal::<Vec<ModelProfile>>(vec![]);
     let active_session = create_rw_signal::<Option<String>>(None);
+    let sessions = create_rw_signal::<Vec<SessionInfo>>(vec![]);
+    let session_has_items = create_memo(move |_| items.with(|rows| !rows.is_empty()));
     let conversation_outline = create_memo(move |_| {
         let Some(id) = active_session.get() else {
             return Vec::new();
         };
+        let _ = transcript_projection_epoch.get();
         let persisted = conversation_outlines
             .with(|outlines| outlines.get(&id).cloned())
             .unwrap_or_default();
         let user_offset = transcript_pages
             .with(|pages| pages.get(&id).copied())
             .map_or(0, |page| page.user_offset);
-        items.with(|rows| merge_conversation_outline(&persisted, rows, user_offset))
+        items.with_untracked(|rows| merge_conversation_outline(&persisted, rows, user_offset))
+    });
+    let center_conversation_title = create_memo(move |_| {
+        let loc = locale.get();
+        let _ = transcript_projection_epoch.get();
+        if let Some(id) = active_session.get() {
+            if let Some(title) = sessions.with(|sessions| {
+                sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .and_then(|session| {
+                        let clean = user_message_presentation(&session.title).body;
+                        (!clean.trim().is_empty()).then_some(clean)
+                    })
+            }) {
+                return title;
+            }
+        }
+        items.with_untracked(|items| {
+            items
+                .iter()
+                .find_map(|item| match item {
+                    ChatItem::User(message) => {
+                        let clean = user_message_presentation(message).body;
+                        let title = clean.trim();
+                        if title.is_empty() {
+                            None
+                        } else if title.chars().count() > 48 {
+                            Some(format!("{}…", title.chars().take(48).collect::<String>()))
+                        } else {
+                            Some(title.to_string())
+                        }
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| i18n::t(loc, "center.new_session").into())
+        })
+    });
+    let loaded_conversation_user_range = create_memo(move |_| {
+        let _ = transcript_projection_epoch.get();
+        let user_offset = active_session
+            .get()
+            .and_then(|id| transcript_pages.with(|pages| pages.get(&id).copied()))
+            .map_or(0, |page| page.user_offset);
+        let loaded = items.with_untracked(|rows| {
+            rows.iter()
+                .filter(|item| matches!(item, ChatItem::User(_) | ChatItem::QueuedUser { .. }))
+                .count()
+        });
+        user_offset..user_offset + loaded
     });
     create_effect(move |_| {
         let _ = active_session.get();
@@ -903,6 +448,26 @@ fn App() -> impl IntoView {
     let session_model_ids = create_rw_signal::<HashMap<String, String>>(HashMap::new());
     let acp_agents = create_rw_signal::<Vec<AcpAgentProfile>>(vec![]);
     let active_acp_agent_id = create_rw_signal::<Option<String>>(None);
+    let acp_context_usage =
+        create_rw_signal::<HashMap<String, ContextUsageSnapshot>>(HashMap::new());
+    let context_usage_open = create_rw_signal(false);
+    let context_usage_details = create_rw_signal::<Option<ContextUsageDetails>>(None);
+    let context_usage_detail_open = create_rw_signal::<Option<String>>(None);
+    let active_context_usage = create_memo(move |_| {
+        let session_id = active_session.get()?;
+        if active_acp_agent_id.get().is_some() {
+            acp_context_usage.with(|all| all.get(&session_id).cloned())
+        } else {
+            let _ = transcript_projection_epoch.get();
+            items.with_untracked(|rows| latest_context_usage(rows))
+        }
+    });
+    create_effect(move |_| {
+        let _ = active_session.get();
+        context_usage_open.set(false);
+        context_usage_details.set(None);
+        context_usage_detail_open.set(None);
+    });
     // An ACP Agent can only bind an empty frame. When the picker creates that
     // frame on demand, retain the intended selection while the async binding
     // lookup still (correctly) reports None before the first prompt.
@@ -926,7 +491,9 @@ fn App() -> impl IntoView {
     refresh_library_items.call(());
     let project_info = create_rw_signal::<Option<ProjectInfo>>(None);
     let demo_mode = create_rw_signal(false); // true = the synthetic "Example project" is open
+    let scratch_open = create_rw_signal(false); // ephemeral scratch chat overlay
     let project_open_error = create_rw_signal(None::<String>);
+    let project_transfer = create_rw_signal(None::<ProjectTransferProgress>);
     let app_shell_entering = create_rw_signal(false);
     let project_transition_epoch = Rc::new(Cell::new(0u64));
     let project_transition_target = Rc::new(RefCell::new(None::<String>));
@@ -934,6 +501,7 @@ fn App() -> impl IntoView {
     let model_menu_open = create_rw_signal(false);
     let model_switch_confirm = create_rw_signal::<Option<(String, String, bool)>>(None);
     let status = create_rw_signal(String::new());
+    let compaction_active = create_rw_signal(false);
     let switch_http_model = Callback::new(move |(id, dont_ask_again): (String, bool)| {
         provisional_acp_selection.set(None);
         active_acp_agent_id.set(None);
@@ -970,23 +538,30 @@ fn App() -> impl IntoView {
     let queue_seq = create_rw_signal(0u64);
     let side_chat_input = create_rw_signal(String::new());
     let side_chat_quotes = create_rw_signal::<Vec<ComposerQuote>>(vec![]);
-    let side_answers = create_rw_signal::<Vec<AskAgentOnceCard>>(vec![]);
-    let side_answers_generation = create_rw_signal(0u64);
+    let side_chat_items = create_rw_signal::<Vec<ChatItem>>(vec![]);
     let side_chat_busy = create_rw_signal(false);
-    let side_chat_error = create_rw_signal::<Option<String>>(None);
-    let side_chat_blocked_receipt = create_rw_signal::<Option<AskAgentContextReceipt>>(None);
-    let side_chat_active_workflow = create_rw_signal::<Option<String>>(None);
-    let side_chat_context_scope = create_rw_signal("question_only".to_string());
-    let side_chat_specialist_id = create_rw_signal::<Option<String>>(None);
-    let side_chat_model_id = create_rw_signal::<Option<String>>(None);
-    let side_chat_prior_results = create_rw_signal::<Vec<String>>(vec![]);
-    let side_chat_artifact_ids = create_rw_signal::<Vec<String>>(vec![]);
     let side_chat_model_menu_open = create_rw_signal(false);
-    let side_chat_session_states =
-        create_rw_signal::<HashMap<String, AskOnceSessionState>>(HashMap::new());
-    let side_chat_adoption_pending = create_rw_signal::<HashSet<String>>(HashSet::new());
-    // Ask-once routes through this ACP Agent when set; None = a Native model.
+    // Side Chat routes through this ACP Agent when set; None = the active model.
     let side_chat_acp_agent = create_rw_signal::<Option<String>>(None);
+    let ask_agent_once_input = create_rw_signal(String::new());
+    let ask_agent_once_quotes = create_rw_signal::<Vec<ComposerQuote>>(vec![]);
+    let ask_agent_once_answers = create_rw_signal::<Vec<AskAgentOnceCard>>(vec![]);
+    let ask_agent_once_answers_generation = create_rw_signal(0u64);
+    let ask_agent_once_busy = create_rw_signal(false);
+    let ask_agent_once_error = create_rw_signal::<Option<String>>(None);
+    let ask_agent_once_blocked_receipt = create_rw_signal::<Option<AskAgentContextReceipt>>(None);
+    let ask_agent_once_active_workflow = create_rw_signal::<Option<String>>(None);
+    let ask_agent_once_context_scope = create_rw_signal("question_only".to_string());
+    let ask_agent_once_specialist_id = create_rw_signal::<Option<String>>(None);
+    let ask_agent_once_model_id = create_rw_signal::<Option<String>>(None);
+    let ask_agent_once_prior_results = create_rw_signal::<Vec<String>>(vec![]);
+    let ask_agent_once_artifact_ids = create_rw_signal::<Vec<String>>(vec![]);
+    let ask_agent_once_model_menu_open = create_rw_signal(false);
+    let ask_agent_once_session_states =
+        create_rw_signal::<HashMap<String, AskAgentOnceSessionState>>(HashMap::new());
+    let ask_agent_once_adoption_pending = create_rw_signal::<HashSet<String>>(HashSet::new());
+    // Ask-once routes through this ACP Agent when set; None = a Native model.
+    let ask_agent_once_acp_agent = create_rw_signal::<Option<String>>(None);
     let settings_busy = create_rw_signal(false);
     // Owned here so the window-level Escape stack can close the confirm before
     // it falls through to closing the whole settings page.
@@ -1002,6 +577,12 @@ fn App() -> impl IntoView {
     // Set when a send fails because no API key is configured, so the status bar
     // can offer a one-click jump to Settings instead of a dead-end message.
     let needs_api_key = create_rw_signal(false);
+    // A built-in model context-overflow error opens a root-owned recovery
+    // choice. Keep it in the app Escape stack: it can appear without focus
+    // moving into the dialog, immediately after an async AgentEvent::Error.
+    let context_recovery_dialog = create_rw_signal::<Option<String>>(None);
+    let context_recovery_busy = create_rw_signal(false);
+    let context_recovery_error = create_rw_signal::<Option<String>>(None);
     let refresh_models = move || {
         spawn_local(async move {
             let v = invoke("list_models", JsValue::UNDEFINED).await;
@@ -1085,7 +666,6 @@ fn App() -> impl IntoView {
     let proj_settings_busy = create_rw_signal(false);
 
     // Session history (left sidebar).
-    let sessions = create_rw_signal::<Vec<SessionInfo>>(vec![]);
     let session_history_cursor = create_rw_signal::<Option<SessionCursor>>(None);
     let session_history_loading = create_rw_signal(false);
     let refresh_session_history =
@@ -1206,7 +786,23 @@ fn App() -> impl IntoView {
             .get()
             .map(|id| r.contains(&id))
             .unwrap_or(false);
+        if b {
+            cancel_saved_marks_apply();
+        }
         busy.set(b);
+    });
+    // Settled transcript edits refresh projections automatically. While a turn
+    // streams, stop subscribing to `items`; structural event handlers advance
+    // the revision explicitly, and the final busy -> idle transition refreshes
+    // once more with the completed assistant text.
+    create_effect(move |_| {
+        if busy.get() {
+            return;
+        }
+        items.with(|_| ());
+        transcript_projection_epoch.update(|revision| {
+            *revision = revision.wrapping_add(1);
+        });
     });
 
     // Refresh the session's specialist whenever the active session changes
@@ -1276,21 +872,29 @@ fn App() -> impl IntoView {
     // Artifacts and notebook cells are projections of the active transcript.
     let proto_cache = Rc::new(RefCell::new(ProtoCache::new()));
     let artifacts_all = create_memo(move |_| {
-        items.with(|list| collect_artifacts(list, locale.get(), &mut proto_cache.borrow_mut()))
+        let _ = active_session.get();
+        let _ = transcript_projection_epoch.get();
+        items.with_untracked(|list| {
+            collect_artifacts(list, locale.get(), &mut proto_cache.borrow_mut())
+        })
     });
     // File-backed artifacts are scraped from chat text, so a file that was
     // renamed or overwritten still lingers and 404s on click (#41). Ask the
     // backend which referenced files are gone and drop them from the list.
     let missing_paths = create_rw_signal(std::collections::HashSet::<String>::new());
+    let artifact_file_paths = create_memo(move |_| {
+        artifacts_all.with(|artifacts| {
+            artifacts
+                .iter()
+                .filter_map(|artifact| match &artifact.data {
+                    PreviewData::File { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        })
+    });
     create_effect(move |_| {
-        let paths: Vec<String> = artifacts_all
-            .get()
-            .iter()
-            .filter_map(|a| match &a.data {
-                PreviewData::File { path, .. } => Some(path.clone()),
-                _ => None,
-            })
-            .collect();
+        let paths = artifact_file_paths.get();
         if paths.is_empty() {
             missing_paths.set(std::collections::HashSet::new());
             return;
@@ -1343,7 +947,43 @@ fn App() -> impl IntoView {
     });
     let notebook_cache = Rc::new(RefCell::new(NotebookCache::new()));
     let notebook_cells = create_memo(move |_| {
-        items.with(|list| collect_notebook_cells(list, &mut notebook_cache.borrow_mut()))
+        let _ = active_session.get();
+        let _ = transcript_projection_epoch.get();
+        items.with_untracked(|list| collect_notebook_cells(list, &mut notebook_cache.borrow_mut()))
+    });
+    let provenance_rows = create_memo(move |_| {
+        let _ = active_session.get();
+        items.with(|rows| {
+            rows.iter()
+                .enumerate()
+                .filter_map(|(index, item)| {
+                    matches!(item, ChatItem::Tool { .. }).then(|| (index, item.fingerprint()))
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let artifact_count = create_memo(move |_| artifacts.with(Vec::len));
+    let artifact_render_fingerprint =
+        create_memo(move |_| artifacts.with(|artifacts| artifacts_fingerprint(artifacts)));
+    let notebook_count = create_memo(move |_| notebook_cells.with(Vec::len));
+    let provenance_count = create_memo(move |_| provenance_rows.with(Vec::len));
+    let highlight_count = create_memo(move |_| {
+        let session = active_session.get();
+        library_items.with(|items| session_highlight_count(session, items))
+    });
+    let monitored_run_ids = create_memo(move |_| {
+        let _ = active_session.get();
+        let _ = transcript_projection_epoch.get();
+        items.with_untracked(|rows| {
+            rows.iter()
+                .filter_map(|item| match item {
+                    ChatItem::Tool { name, input, .. } if is_run_monitor_tool(name) => {
+                        Some(input.trim().to_string())
+                    }
+                    _ => None,
+                })
+                .collect::<HashSet<_>>()
+        })
     });
     let sel_artifact = create_rw_signal(0usize);
     let show_art_preview = create_rw_signal(false);
@@ -1464,10 +1104,10 @@ fn App() -> impl IntoView {
     // sidebar modal is opened rather than kept live.
     let research_graph = create_rw_signal(ResearchGraph::default());
     let show_research_graph = create_rw_signal(false);
+    let show_publication_workspace = create_rw_signal(false);
+    let publication_binding_source = create_rw_signal::<Option<PublicationEvidenceSource>>(None);
     create_effect(move |_| {
-        side_answers.with(|items| items.len());
-        let _ = side_chat_busy.get();
-        let _ = side_chat_error.get();
+        side_chat_items.with(|items| items.len());
         if !show_right.get() || right_tab.get() != RightTab::SideChat {
             return;
         }
@@ -1483,6 +1123,24 @@ fn App() -> impl IntoView {
         });
     });
     create_effect(move |_| {
+        ask_agent_once_answers.with(|items| items.len());
+        let _ = ask_agent_once_busy.get();
+        let _ = ask_agent_once_error.get();
+        if !show_right.get() || right_tab.get() != RightTab::AskAgentOnce {
+            return;
+        }
+        request_animation_frame(|| {
+            let Some(scroller) = web_sys::window()
+                .and_then(|window| window.document())
+                .and_then(|document| document.get_element_by_id(ASK_AGENT_ONCE_SCROLLER_ID))
+                .and_then(|element| element.dyn_into::<web_sys::HtmlElement>().ok())
+            else {
+                return;
+            };
+            scroller.set_scroll_top(scroller.scroll_height());
+        });
+    });
+    create_effect(move |_| {
         if show_right.get() {
             let _ = right_tab.get();
             let _ = open_right_tabs.get();
@@ -1490,7 +1148,8 @@ fn App() -> impl IntoView {
         }
     });
     let agent_panel = AgentPanelState::new(active_session);
-    refresh_agent_resources(agent_panel, specialists);
+    let workflow_studio_state = AgentPanelState::new(active_session);
+    refresh_agent_resources(workflow_studio_state, specialists);
     let file_source = create_rw_signal("local".to_string());
     let file_query = create_rw_signal(String::new());
     let file_cwd = create_rw_signal(".".to_string());
@@ -1556,9 +1215,9 @@ fn App() -> impl IntoView {
         center_file.set(selected);
         *previous_session = current_session;
     });
-    // Side Answers are restored from the existing workflow/attempt tables.
-    // They are never reconstructed from the parent transcript or an in-memory
-    // Side Chat serializer.
+    // Side Chat is a lightweight read-only conversation scoped to the active
+    // session. It owns a separate cache from Ask Agent Once.
+    let side_chat_by_session = create_rw_signal::<HashMap<String, Vec<ChatItem>>>(HashMap::new());
     let previous_side_chat_session = Rc::new(RefCell::new(None::<String>));
     create_effect(move |_| {
         let current_session = active_session.get();
@@ -1567,19 +1226,44 @@ fn App() -> impl IntoView {
             return;
         }
         if let Some(session_id) = previous_session.as_ref() {
-            side_chat_session_states.update(|states| {
+            side_chat_by_session.update(|states| {
+                states.insert(session_id.clone(), side_chat_items.get_untracked());
+            });
+        }
+        let restored = current_session.as_ref().and_then(|session_id| {
+            side_chat_by_session.with_untracked(|states| states.get(session_id).cloned())
+        });
+        side_chat_items.set(restored.unwrap_or_default());
+        side_chat_input.set(String::new());
+        side_chat_quotes.set(vec![]);
+        side_chat_model_menu_open.set(false);
+        side_chat_busy.set(false);
+        *previous_session = current_session;
+    });
+    // Side Answers are restored from the existing workflow/attempt tables.
+    // They are never reconstructed from the parent transcript or an in-memory
+    // Side Chat serializer.
+    let previous_ask_agent_once_session = Rc::new(RefCell::new(None::<String>));
+    create_effect(move |_| {
+        let current_session = active_session.get();
+        let mut previous_session = previous_ask_agent_once_session.borrow_mut();
+        if *previous_session == current_session {
+            return;
+        }
+        if let Some(session_id) = previous_session.as_ref() {
+            ask_agent_once_session_states.update(|states| {
                 states.insert(
                     session_id.clone(),
-                    AskOnceSessionState {
-                        input: side_chat_input.get_untracked(),
-                        quotes: side_chat_quotes.get_untracked(),
-                        prior_results: side_chat_prior_results.get_untracked(),
-                        artifact_ids: side_chat_artifact_ids.get_untracked(),
-                        context_scope: side_chat_context_scope.get_untracked(),
-                        busy: side_chat_busy.get_untracked(),
-                        active_workflow: side_chat_active_workflow.get_untracked(),
-                        error: side_chat_error.get_untracked(),
-                        blocked_receipt: side_chat_blocked_receipt.get_untracked(),
+                    AskAgentOnceSessionState {
+                        input: ask_agent_once_input.get_untracked(),
+                        quotes: ask_agent_once_quotes.get_untracked(),
+                        prior_results: ask_agent_once_prior_results.get_untracked(),
+                        artifact_ids: ask_agent_once_artifact_ids.get_untracked(),
+                        context_scope: ask_agent_once_context_scope.get_untracked(),
+                        busy: ask_agent_once_busy.get_untracked(),
+                        active_workflow: ask_agent_once_active_workflow.get_untracked(),
+                        error: ask_agent_once_error.get_untracked(),
+                        blocked_receipt: ask_agent_once_blocked_receipt.get_untracked(),
                     },
                 );
             });
@@ -1588,25 +1272,25 @@ fn App() -> impl IntoView {
         let restored = current_session
             .as_ref()
             .and_then(|session_id| {
-                side_chat_session_states
+                ask_agent_once_session_states
                     .with_untracked(|states| states.get(session_id).cloned())
             })
             .unwrap_or_default();
-        let generation = side_answers_generation
+        let generation = ask_agent_once_answers_generation
             .get_untracked()
             .wrapping_add(1);
-        side_answers_generation.set(generation);
-        side_answers.set(vec![]);
-        side_chat_input.set(restored.input);
-        side_chat_quotes.set(restored.quotes);
-        side_chat_prior_results.set(restored.prior_results);
-        side_chat_artifact_ids.set(restored.artifact_ids);
-        side_chat_error.set(restored.error);
-        side_chat_blocked_receipt.set(restored.blocked_receipt);
-        side_chat_model_menu_open.set(false);
-        side_chat_busy.set(restored.busy);
-        side_chat_active_workflow.set(restored.active_workflow);
-        side_chat_context_scope.set(restored.context_scope);
+        ask_agent_once_answers_generation.set(generation);
+        ask_agent_once_answers.set(vec![]);
+        ask_agent_once_input.set(restored.input);
+        ask_agent_once_quotes.set(restored.quotes);
+        ask_agent_once_prior_results.set(restored.prior_results);
+        ask_agent_once_artifact_ids.set(restored.artifact_ids);
+        ask_agent_once_error.set(restored.error);
+        ask_agent_once_blocked_receipt.set(restored.blocked_receipt);
+        ask_agent_once_model_menu_open.set(false);
+        ask_agent_once_busy.set(restored.busy);
+        ask_agent_once_active_workflow.set(restored.active_workflow);
+        ask_agent_once_context_scope.set(restored.context_scope);
         *previous_session = current_session.clone();
         let Some(session_id) = current_session else {
             return;
@@ -1619,29 +1303,29 @@ fn App() -> impl IntoView {
                     else {
                         return;
                     };
-                    if side_answers_generation.get_untracked() == generation
+                    if ask_agent_once_answers_generation.get_untracked() == generation
                         && active_session.get_untracked().as_deref()
                             == Some(session_id.as_str())
                     {
-                        side_answers.set(cards);
+                        ask_agent_once_answers.set(cards);
                     }
                 }
                 Err(error) => {
-                    if side_answers_generation.get_untracked() != generation {
+                    if ask_agent_once_answers_generation.get_untracked() != generation {
                         return;
                     }
                     let error = localize_backend(
                         locale.get_untracked(),
                         &js_error_text(error),
                     );
-                    side_chat_session_states.update(|states| {
+                    ask_agent_once_session_states.update(|states| {
                         states.entry(session_id.clone()).or_default().error = Some(error.clone());
                     });
-                    if side_answers_generation.get_untracked() == generation
+                    if ask_agent_once_answers_generation.get_untracked() == generation
                         && active_session.get_untracked().as_deref()
                             == Some(session_id.as_str())
                     {
-                        side_chat_error.set(Some(error));
+                        ask_agent_once_error.set(Some(error));
                     }
                 }
             }
@@ -1649,14 +1333,14 @@ fn App() -> impl IntoView {
     });
     create_effect(move |_| {
         let available = specialists.get();
-        let selected = side_chat_specialist_id.get();
+        let selected = ask_agent_once_specialist_id.get();
         if selected
             .as_ref()
             .is_some_and(|id| available.iter().any(|specialist| &specialist.id == id))
         {
             return;
         }
-        side_chat_specialist_id.set(
+        ask_agent_once_specialist_id.set(
             available
                 .iter()
                 .find(|specialist| specialist.id == "reader")
@@ -1668,7 +1352,6 @@ fn App() -> impl IntoView {
     // interactive project-open path. The callback is built after `load_session`.
     let dedicated_project_id = url_project_param();
     let show_capabilities = create_rw_signal(false);
-    let show_capability_memory = create_rw_signal(false);
     let skill_filter_tag = create_rw_signal(String::new());
     let caps = create_rw_signal::<Option<Capabilities>>(None);
     let bootstrap = create_rw_signal::<Option<BootstrapStatus>>(None);
@@ -1721,7 +1404,7 @@ fn App() -> impl IntoView {
         open_resource.call(resource);
     });
 
-    // Inline @ artifact, # session, and / skill pickers all share one cursor
+    // Inline @ artifact, # session, and / skill or Workflow pickers all share one cursor
     // model and one chip list. Uploads remain separate because they have async
     // progress/error state; selected catalog items are already durable records.
     let composer_references = create_rw_signal::<Vec<ComposerReferenceChip>>(vec![]);
@@ -1729,10 +1412,67 @@ fn App() -> impl IntoView {
     // carries ordinary text, but the agent now knows which workspace file a
     // "change this" request must edit.
     let composer_quotes = create_rw_signal::<Vec<ComposerQuote>>(vec![]);
+    let close_scratch = Callback::new(move |_: ()| {
+        spawn_local(async move {
+            let _ = invoke("close_scratch_chat", JsValue::UNDEFINED).await;
+            scratch_open.set(false);
+            items.set(vec![]);
+            active_session.set(None);
+            show_right.set(false);
+            center_file.set(None);
+        });
+    });
+    let open_scratch = Callback::new(move |_: ()| {
+        command_palette_open.set(false);
+        action_palette_open.set(false);
+        spawn_local(async move {
+            let v = invoke("start_scratch_chat", JsValue::UNDEFINED).await;
+            let Ok(info) = serde_wasm_bindgen::from_value::<ScratchChatInfo>(v) else {
+                status.set(t(locale.get(), "status.send_failed").into());
+                return;
+            };
+            scratch_open.set(true);
+            active_session.set(Some(info.session_id));
+            items.set(vec![]);
+            attachments.set(vec![]);
+            composer_references.set(vec![]);
+            composer_quotes.set(vec![]);
+            show_sidebar.set(false);
+            show_right.set(false);
+            center_file.set(None);
+            focus_composer();
+        });
+    });
     // Floating action popup over a text selection: (text, source file path, x, y).
     // The source path is Some only when the selection is inside a file preview —
     // it gates the "annotate" action and names the review sidecar.
     let selection_popup = create_rw_signal::<Option<(String, Option<String>, i32, i32)>>(None);
+    let quick_actions = create_rw_signal::<Vec<QuickAction>>(vec![]);
+    let workflow_templates = create_rw_signal::<Vec<WorkflowTemplate>>(vec![]);
+    let selected_workflow_template = create_rw_signal::<Option<String>>(None);
+    let refresh_quick_actions = move || {
+        spawn_local(async move {
+            if let Ok(value) = invoke_checked("list_quick_actions", JsValue::UNDEFINED).await {
+                if let Ok(mut actions) = serde_wasm_bindgen::from_value::<Vec<QuickAction>>(value) {
+                    actions.sort_by_key(|action| action.sort_order);
+                    quick_actions.set(actions);
+                }
+            }
+        });
+    };
+    let refresh_workflow_templates = move || {
+        spawn_local(async move {
+            if let Ok(value) = invoke_checked("list_workflow_templates", JsValue::UNDEFINED).await {
+                if let Ok(templates) =
+                    serde_wasm_bindgen::from_value::<Vec<WorkflowTemplate>>(value)
+                {
+                    workflow_templates.set(templates);
+                }
+            }
+        });
+    };
+    refresh_quick_actions();
+    refresh_workflow_templates();
     let picker_mode = create_rw_signal(None::<ComposerPickerMode>);
     let picker_token_range = create_rw_signal(None::<(usize, usize)>);
     let picker_query = create_rw_signal(String::new());
@@ -1784,15 +1524,19 @@ fn App() -> impl IntoView {
                     }
                 }
             }),
-            ComposerPickerMode::Skill if skills_list.get_untracked().is_empty() => {
-                spawn_local(async move {
-                    let v = invoke("list_skills", JsValue::UNDEFINED).await;
-                    if let Ok(rows) = serde_wasm_bindgen::from_value::<Vec<SkillRow>>(v) {
-                        skills_list.set(rows);
-                    }
-                })
+            ComposerPickerMode::Skill => {
+                if skills_list.get_untracked().is_empty() {
+                    spawn_local(async move {
+                        let v = invoke("list_skills", JsValue::UNDEFINED).await;
+                        if let Ok(rows) = serde_wasm_bindgen::from_value::<Vec<SkillRow>>(v) {
+                            skills_list.set(rows);
+                        }
+                    });
+                }
+                if workflow_templates.get_untracked().is_empty() {
+                    refresh_workflow_templates();
+                }
             }
-            ComposerPickerMode::Skill => {}
         }
     });
     let picker_items = create_memo(move |_| {
@@ -1854,6 +1598,16 @@ fn App() -> impl IntoView {
                 items
             }
             Some(ComposerPickerMode::Skill) => {
+                let mut workflows = workflow_templates
+                    .get()
+                    .into_iter()
+                    .filter(|workflow| {
+                        workflow.name.to_lowercase().contains(&query)
+                            || workflow.description.to_lowercase().contains(&query)
+                            || workflow.proposal.goal.to_lowercase().contains(&query)
+                    })
+                    .collect::<Vec<_>>();
+                workflows.sort_by_key(|workflow| (!workflow.builtin, workflow.name.clone()));
                 let mut rows: Vec<_> = skills_list
                     .get()
                     .into_iter()
@@ -1865,7 +1619,11 @@ fn App() -> impl IntoView {
                     })
                     .collect();
                 rows.sort_by_key(|s| (!s.builtin, s.name.clone()));
-                rows.into_iter().map(ComposerPickerItem::Skill).collect()
+                workflows
+                    .into_iter()
+                    .map(ComposerPickerItem::Workflow)
+                    .chain(rows.into_iter().map(ComposerPickerItem::Skill))
+                    .collect()
             }
             None => vec![],
         }
@@ -1892,6 +1650,10 @@ fn App() -> impl IntoView {
             },
             ComposerPickerItem::Project { id, name } => ComposerReferenceChip::Project { id, name },
             ComposerPickerItem::Skill(s) => ComposerReferenceChip::Skill { name: s.name },
+            ComposerPickerItem::Workflow(workflow) => ComposerReferenceChip::Workflow {
+                id: workflow.id,
+                name: workflow.name,
+            },
             ComposerPickerItem::Context { id, label } => {
                 ComposerReferenceChip::Context { id, label }
             }
@@ -1957,6 +1719,7 @@ fn App() -> impl IntoView {
         }
         let v = invoke("get_settings", JsValue::UNDEFINED).await;
         if let Ok(cfg) = serde_wasm_bindgen::from_value::<Settings>(v) {
+            sync_actions_available.set(project_sync_backend_configured(&cfg));
             let loc = Locale::from_code(&cfg.locale);
             locale.set(loc);
             set_document_lang(loc);
@@ -2020,10 +1783,6 @@ fn App() -> impl IntoView {
     create_effect(move |_| {
         attach_chat_autoscroll();
     });
-    create_effect(move |_| {
-        let _ = items.get();
-        schedule_chat_follow();
-    });
 
     // Wire the agent event stream once. Every event carries the session frame
     // id; route transcript mutations to `items` (active session) or the
@@ -2036,6 +1795,7 @@ fn App() -> impl IntoView {
     let pending_cb = pending_turns;
     let approval_cb = approval_pending;
     let conversation_outlines_cb = conversation_outlines;
+    let transcript_projection_epoch_cb = transcript_projection_epoch;
     // Desktop notification for task status (#327). The backend drops it while
     // any app window is focused or when disabled in settings, so callers just
     // fire on every done/error/approval event.
@@ -2065,6 +1825,7 @@ fn App() -> impl IntoView {
     };
     let pet_activity_cb = pet_activity;
     let status_cb = status;
+    let compaction_active_cb = compaction_active;
     let locale_cb = locale;
     let models_cb = models;
     let session_models_cb = session_model_ids;
@@ -2186,8 +1947,31 @@ fn App() -> impl IntoView {
                 });
             }
         };
+        let finish_compaction = |frame_id: &str| {
+            if active_cb.get_untracked().as_deref() == Some(frame_id) {
+                compaction_active_cb.set(false);
+            }
+        };
+        let refresh_transcript_projections = |frame_id: &str| {
+            if active_cb.get_untracked().as_deref() == Some(frame_id) {
+                transcript_projection_epoch_cb.update(|revision| {
+                    *revision = revision.wrapping_add(1);
+                });
+            }
+        };
         match ev {
+            AgentEvent::CompactionStarted { frame_id, .. } => {
+                if active_cb.get_untracked().as_deref() == Some(frame_id.as_str()) {
+                    compaction_active_cb.set(true);
+                }
+            }
             AgentEvent::User { frame_id, text } => {
+                follow_up_questions.update(|questions| {
+                    questions.remove(&frame_id);
+                });
+                follow_up_generation.update(|generations| {
+                    *generations.entry(frame_id.clone()).or_default() += 1;
+                });
                 set_pet_activity(&frame_id, "running");
                 flush_now();
                 let outline_text = text.clone();
@@ -2206,7 +1990,7 @@ fn App() -> impl IntoView {
                     start_user_turn(v, text, model.clone());
                 });
                 conversation_outlines_cb.update(|outlines| {
-                    let outline = outlines.entry(frame_id).or_default();
+                    let outline = outlines.entry(frame_id.clone()).or_default();
                     let user_index = outline
                         .last()
                         .map_or(0, |entry| entry.user_index.saturating_add(1));
@@ -2218,6 +2002,7 @@ fn App() -> impl IntoView {
                         response_at: None,
                     });
                 });
+                refresh_transcript_projections(&frame_id);
             }
             AgentEvent::MessageBoundary { .. } => {}
             AgentEvent::Resources {
@@ -2239,6 +2024,7 @@ fn App() -> impl IntoView {
                 });
             }
             AgentEvent::Text { frame_id, delta } => {
+                finish_compaction(&frame_id);
                 set_pet_activity(&frame_id, "running");
                 let needs_response_time = conversation_outlines_cb.with_untracked(|outlines| {
                     outlines
@@ -2248,8 +2034,9 @@ fn App() -> impl IntoView {
                 });
                 if needs_response_time {
                     conversation_outlines_cb.update(|outlines| {
-                        if let Some(entry) =
-                            outlines.get_mut(&frame_id).and_then(|outline| outline.last_mut())
+                        if let Some(entry) = outlines
+                            .get_mut(&frame_id)
+                            .and_then(|outline| outline.last_mut())
                         {
                             entry.response_at = Some(now_secs());
                         }
@@ -2258,6 +2045,7 @@ fn App() -> impl IntoView {
                 queue(frame_id, PendingDelta::Text(delta));
             }
             AgentEvent::Reasoning { frame_id, delta } => {
+                finish_compaction(&frame_id);
                 set_pet_activity(&frame_id, "running");
                 queue(frame_id, PendingDelta::Reasoning(delta));
             }
@@ -2266,6 +2054,7 @@ fn App() -> impl IntoView {
                 name,
                 preview,
             } => {
+                finish_compaction(&frame_id);
                 set_pet_activity(&frame_id, "review");
                 flush_now();
                 route_items(active_cb, items_cb, transcripts_cb, &frame_id, |v| {
@@ -2286,7 +2075,8 @@ fn App() -> impl IntoView {
                             duration_ms: None,
                         },
                     );
-                })
+                });
+                refresh_transcript_projections(&frame_id);
             }
             AgentEvent::ToolResult {
                 frame_id,
@@ -2354,7 +2144,8 @@ fn App() -> impl IntoView {
                     if name == "attempt_completion" && ok {
                         promote_assistant_text(v, &content);
                     }
-                })
+                });
+                refresh_transcript_projections(&frame_id);
             }
             AgentEvent::ToolPresentation {
                 frame_id,
@@ -2376,6 +2167,7 @@ fn App() -> impl IntoView {
                 cached,
                 ctx_tokens,
                 max_context,
+                context_usage,
                 ..
             } => {
                 // One usage row per reply: each round's usage (one API call)
@@ -2383,33 +2175,33 @@ fn App() -> impl IntoView {
                 // it never splits the coalesced tool-steps panel.
                 flush_now();
                 route_items(active_cb, items_cb, transcripts_cb, &frame_id, |v| {
-                    upsert_turn_usage(v, input, output, reasoning, cached);
+                    upsert_turn_usage(
+                        v,
+                        input,
+                        output,
+                        reasoning,
+                        cached,
+                        ctx_tokens,
+                        max_context,
+                        context_usage,
+                    );
                 });
-                // Status bar reflects only the active session's usage.
-                if active_cb.get().as_deref() == Some(&frame_id) {
-                    let pct = if max_context > 0 {
-                        ctx_tokens * 100 / max_context
-                    } else {
-                        0
-                    };
-                    let loc = locale_cb.get();
-                    status_cb.set(tf(
-                        loc,
-                        "status.usage",
-                        &[
-                            ("in", &fmt_tokens(input)),
-                            ("out", &fmt_tokens(output)),
-                            ("pct", &pct.to_string()),
-                        ],
-                    ));
-                }
+                refresh_transcript_projections(&frame_id);
             }
             AgentEvent::Compaction {
                 frame_id,
                 before,
                 after,
-                ..
+                strategy,
             } => {
+                finish_compaction(&frame_id);
+                route_items(active_cb, items_cb, transcripts_cb, &frame_id, |items| {
+                    items.push(ChatItem::Compaction {
+                        before,
+                        after,
+                        strategy,
+                    });
+                });
                 if active_cb.get().as_deref() == Some(&frame_id) {
                     status_cb.set(tf(
                         locale_cb.get(),
@@ -2447,6 +2239,7 @@ fn App() -> impl IntoView {
                 frame_id,
                 stop_reason: _,
             } => {
+                finish_compaction(&frame_id);
                 flush_now();
                 conversation_outlines_cb.update(|outlines| {
                     if let Some(entry) = outlines
@@ -2461,6 +2254,7 @@ fn App() -> impl IntoView {
                     strip_approval_pending(items);
                     settle_plan_cards(items);
                 });
+                refresh_transcript_projections(&frame_id);
                 approval_cb.update(|s| {
                     s.remove(&frame_id);
                 });
@@ -2470,8 +2264,39 @@ fn App() -> impl IntoView {
                     stopping_session.set(None);
                 }
                 refresh_session_history();
+                if settings.get_untracked().follow_up_questions {
+                    let generation = follow_up_generation.try_update(|generations| {
+                        let generation = generations.entry(frame_id.clone()).or_default();
+                        *generation += 1;
+                        *generation
+                    });
+                    spawn_local(async move {
+                        let args = to_value(&serde_json::json!({
+                            "sessionId": frame_id.clone(),
+                        }))
+                        .unwrap();
+                        let Ok(value) = invoke_checked("generate_follow_up_questions", args).await
+                        else {
+                            return;
+                        };
+                        let Ok(questions) = serde_wasm_bindgen::from_value::<Vec<String>>(value)
+                        else {
+                            return;
+                        };
+                        if questions.len() == 3
+                            && follow_up_generation
+                                .with_untracked(|generations| generations.get(&frame_id).copied())
+                                == generation
+                        {
+                            follow_up_questions.update(|all| {
+                                all.insert(frame_id, questions);
+                            });
+                        }
+                    });
+                }
             }
             AgentEvent::Error { frame_id, message } => {
+                finish_compaction(&frame_id);
                 flush_now();
                 conversation_outlines_cb.update(|outlines| {
                     if let Some(entry) = outlines
@@ -2501,6 +2326,13 @@ fn App() -> impl IntoView {
                         }
                         last_user.is_some()
                     };
+                let offer_context_recovery = !rolled_back
+                    && i18n::is_context_limit_error(&message)
+                    && active_cb.get_untracked().as_deref() == Some(&frame_id)
+                    // ACP owns its remote transcript and cannot run Wisp's
+                    // /compact + resume path. Do not offer an action that
+                    // cannot preserve its opaque session state.
+                    && active_acp_agent_id.get_untracked().is_none();
                 if !rolled_back {
                     let model = session_model_label(
                         &models_cb.get_untracked(),
@@ -2517,6 +2349,7 @@ fn App() -> impl IntoView {
                         });
                     });
                 }
+                refresh_transcript_projections(&frame_id);
                 approval_cb.update(|s| {
                     s.remove(&frame_id);
                 });
@@ -2524,6 +2357,14 @@ fn App() -> impl IntoView {
                 set_pet_activity(&frame_id, "failed");
                 if stopping_session.get().as_deref() == Some(&frame_id) {
                     stopping_session.set(None);
+                }
+                if offer_context_recovery {
+                    // The modal supersedes any transient surface left open
+                    // when the async error arrived.
+                    selection_popup.set(None);
+                    context_recovery_busy.set(false);
+                    context_recovery_error.set(None);
+                    context_recovery_dialog.set(Some(frame_id));
                 }
             }
             AgentEvent::DelegationCompleted {
@@ -2557,6 +2398,7 @@ fn App() -> impl IntoView {
                         },
                     );
                 });
+                refresh_transcript_projections(&frame_id);
                 if active_cb.get().as_deref() == Some(&frame_id) {
                     status_cb.set(label);
                 }
@@ -2850,23 +2692,27 @@ fn App() -> impl IntoView {
                 });
             }
             "Usage" => {
-                if active_session.get_untracked().as_deref() == Some(update.frame_id.as_str()) {
-                    let used = update
-                        .payload
-                        .get("used")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let size = update
-                        .payload
-                        .get("size")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    status.set(if size == 0 {
-                        format!("ACP context: {used} tokens")
-                    } else {
-                        format!("ACP context: {used} / {size} tokens")
-                    });
-                }
+                let used = update
+                    .payload
+                    .get("used")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let max = update
+                    .payload
+                    .get("size")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as usize;
+                acp_context_usage.update(|all| {
+                    all.insert(
+                        update.frame_id,
+                        ContextUsageSnapshot {
+                            used,
+                            max,
+                            breakdown: None,
+                            estimated: false,
+                        },
+                    );
+                });
             }
             "SessionInfo" => {
                 if active_session.get_untracked().as_deref() == Some(update.frame_id.as_str()) {
@@ -2894,6 +2740,22 @@ fn App() -> impl IntoView {
     acp_update_cb.forget();
     spawn_local(async move {
         let _ = listen("acp-session-update", &acp_update_js).await;
+    });
+
+    let project_transfer_cb = Closure::wrap(Box::new(move |payload: JsValue| {
+        let Ok(progress) = serde_wasm_bindgen::from_value::<ProjectTransferProgress>(payload)
+        else {
+            return;
+        };
+        project_transfer.set(Some(progress));
+    }) as Box<dyn FnMut(JsValue)>);
+    let project_transfer_js: js_sys::Function = project_transfer_cb
+        .as_ref()
+        .unchecked_ref::<js_sys::Function>()
+        .clone();
+    project_transfer_cb.forget();
+    spawn_local(async move {
+        let _ = listen_current_window("project-transfer-progress", &project_transfer_js).await;
     });
 
     let acp_state_cb = Closure::wrap(Box::new(move |payload: JsValue| {
@@ -3074,7 +2936,9 @@ fn App() -> impl IntoView {
         // running turn — editable/cancellable until the driver runs it — instead
         // of a dialog. Cut-in / interrupt-replace are explicit dropdown choices.
         if queued && action == ComposerSendAction::Normal {
-            let Some(session) = active.clone() else { return };
+            let Some(session) = active.clone() else {
+                return;
+            };
             let qid = queue_seq.get() + 1;
             queue_seq.set(qid);
             input.set(String::new());
@@ -3087,6 +2951,9 @@ fn App() -> impl IntoView {
                     id: qid,
                     text: display_message.clone(),
                 });
+            });
+            transcript_projection_epoch.update(|revision| {
+                *revision = revision.wrapping_add(1);
             });
             force_chat_bottom();
             let enqueue_msg = display_message.clone();
@@ -3102,6 +2969,9 @@ fn App() -> impl IntoView {
                 if invoke_checked("enqueue_turn", args).await.is_err() {
                     route_items(active_session, items, transcripts, &session, |rows| {
                         remove_optimistic_send_rows(rows, &enqueue_msg);
+                    });
+                    transcript_projection_epoch.update(|revision| {
+                        *revision = revision.wrapping_add(1);
                     });
                     status.set(t(locale.get(), "status.send_failed").into());
                 }
@@ -3165,9 +3035,13 @@ fn App() -> impl IntoView {
             };
             // Mark the turn pending before touching active_session so the
             // session→ACP lookup effect does not clear a just-selected agent
-            // while send_message is still binding the session.
-            begin_pending_turn(pending_turns, running, &id);
-            if active_session.get_untracked().as_deref() != Some(id.as_str()) {
+            // while send_message is still binding a newly activated session.
+            // For the already-active session, insert its optimistic assistant
+            // first so the busy transition cannot briefly mistake the prior
+            // answer for the new live row and remount its Markdown.
+            let activates_session = active_session.get_untracked().as_deref() != Some(id.as_str());
+            if activates_session {
+                begin_pending_turn(pending_turns, running, &id);
                 active_session.set(Some(id.clone()));
             }
             transcript_pages.update(|pages| {
@@ -3190,6 +3064,12 @@ fn App() -> impl IntoView {
                         resources: Vec::new(),
                     });
                 }
+            });
+            if !activates_session {
+                begin_pending_turn(pending_turns, running, &id);
+            }
+            transcript_projection_epoch.update(|revision| {
+                *revision = revision.wrapping_add(1);
             });
             force_chat_bottom();
             // Await the stop before send_message so the running turn is already
@@ -3239,6 +3119,9 @@ fn App() -> impl IntoView {
                             remove_optimistic_send_rows(rows, &display_message);
                         }
                     });
+                    transcript_projection_epoch.update(|revision| {
+                        *revision = revision.wrapping_add(1);
+                    });
                     if !started {
                         if input.get_untracked().is_empty() {
                             input.set(message);
@@ -3268,17 +3151,73 @@ fn App() -> impl IntoView {
     });
     let send_side_chat = move |request: (String, Vec<ComposerQuote>, bool)| {
         let (question, quotes, clear_draft) = request;
-        let question = question.trim().to_string();
-        ensure_right_tab(RightTab::SideChat, show_right, open_right_tabs, right_tab);
-        let Some(session_id) = active_session.get() else {
-            side_chat_error.set(Some(t(locale.get(), "sidechat.session_required").into()));
-            return;
-        };
-        let Some(specialist_id) = side_chat_specialist_id.get() else {
-            side_chat_error.set(Some(t(locale.get(), "sidechat.specialist_required").into()));
-            return;
-        };
+        let question = message_with_read_only_quotes(&question, &quotes);
         if question.is_empty() || side_chat_busy.get() {
+            return;
+        }
+        ensure_right_tab(RightTab::SideChat, show_right, open_right_tabs, right_tab);
+        if clear_draft {
+            side_chat_input.set(String::new());
+            side_chat_quotes.set(vec![]);
+        }
+        side_chat_items.update(|items| items.push(ChatItem::User(question.clone())));
+        side_chat_busy.set(true);
+        let session_id = active_session.get();
+        let acp_agent = side_chat_acp_agent.get();
+        let model = match acp_agent.as_ref() {
+            Some(id) => acp_agents
+                .get()
+                .into_iter()
+                .find(|agent| &agent.id == id)
+                .map(|agent| acp_profile_display_label(&agent))
+                .or_else(|| Some("ACP Agent".into())),
+            None => active_model_label(&models.get()),
+        };
+        spawn_local(async move {
+            let arg = to_value(&serde_json::json!({
+                "sessionId": session_id.clone(),
+                "question": question,
+                "acpAgentId": acp_agent,
+            }))
+            .unwrap();
+            let reply = match invoke_checked("side_chat", arg).await {
+                Ok(value) => ChatItem::Assistant {
+                    text: value.as_string().unwrap_or_default(),
+                    model: model.clone(),
+                    resources: Vec::new(),
+                },
+                Err(error) => ChatItem::Assistant {
+                    text: format!(
+                        "Error: {}",
+                        localize_backend(locale.get(), &js_error_text(error))
+                    ),
+                    model: model.clone(),
+                    resources: Vec::new(),
+                },
+            };
+            if active_session.get_untracked() == session_id {
+                side_chat_items.update(|items| items.push(reply));
+                side_chat_busy.set(false);
+            } else if let Some(id) = session_id {
+                side_chat_by_session.update(|states| {
+                    states.entry(id).or_default().push(reply);
+                });
+            }
+        });
+    };
+    let send_ask_agent_once = move |request: (String, Vec<ComposerQuote>, bool)| {
+        let (question, quotes, clear_draft) = request;
+        let question = question.trim().to_string();
+        ensure_right_tab(RightTab::AskAgentOnce, show_right, open_right_tabs, right_tab);
+        let Some(session_id) = active_session.get() else {
+            ask_agent_once_error.set(Some(t(locale.get(), "ask_agent_once.session_required").into()));
+            return;
+        };
+        let Some(specialist_id) = ask_agent_once_specialist_id.get() else {
+            ask_agent_once_error.set(Some(t(locale.get(), "ask_agent_once.specialist_required").into()));
+            return;
+        };
+        if question.is_empty() || ask_agent_once_busy.get() {
             return;
         }
         let run_id = format!(
@@ -3298,7 +3237,7 @@ fn App() -> impl IntoView {
                 })
             })
             .collect::<Vec<_>>();
-        let acp_agent = side_chat_acp_agent.get();
+        let acp_agent = ask_agent_once_acp_agent.get();
         let executor = match acp_agent.as_ref() {
             Some(profile_id) => serde_json::json!({
                 "kind": "acp",
@@ -3311,18 +3250,18 @@ fn App() -> impl IntoView {
         };
         let model_id = acp_agent
             .is_none()
-            .then(|| side_chat_model_id.get())
+            .then(|| ask_agent_once_model_id.get())
             .flatten();
-        let prior_result_attempt_ids = side_chat_prior_results.get();
-        let artifact_ids = side_chat_artifact_ids.get();
-        let context_scope = side_chat_context_scope.get();
-        let staged_input = side_chat_input.get();
-        let staged_quotes = side_chat_quotes.get();
-        side_chat_error.set(None);
-        side_chat_blocked_receipt.set(None);
-        side_chat_busy.set(true);
-        side_chat_active_workflow.set(None);
-        side_chat_session_states.update(|states| {
+        let prior_result_attempt_ids = ask_agent_once_prior_results.get();
+        let artifact_ids = ask_agent_once_artifact_ids.get();
+        let context_scope = ask_agent_once_context_scope.get();
+        let staged_input = ask_agent_once_input.get();
+        let staged_quotes = ask_agent_once_quotes.get();
+        ask_agent_once_error.set(None);
+        ask_agent_once_blocked_receipt.set(None);
+        ask_agent_once_busy.set(true);
+        ask_agent_once_active_workflow.set(None);
+        ask_agent_once_session_states.update(|states| {
             let state = states.entry(session_id.clone()).or_default();
             state.input.clone_from(&staged_input);
             state.quotes.clone_from(&staged_quotes);
@@ -3361,16 +3300,16 @@ fn App() -> impl IntoView {
             let outcome = match result {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    side_chat_session_states.update(|states| {
+                    ask_agent_once_session_states.update(|states| {
                         let state = states.entry(session_id.clone()).or_default();
                         state.busy = false;
                         state.active_workflow = None;
                         state.error = Some(error.clone());
                     });
                     if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
-                        side_chat_error.set(Some(error));
-                        side_chat_busy.set(false);
-                        side_chat_active_workflow.set(None);
+                        ask_agent_once_error.set(Some(error));
+                        ask_agent_once_busy.set(false);
+                        ask_agent_once_active_workflow.set(None);
                     }
                     return;
                 }
@@ -3380,7 +3319,7 @@ fn App() -> impl IntoView {
                 let blocked_receipt = (outcome.status == "blocked").then_some(outcome.receipt);
                 let error = outcome.error;
                 let card = outcome.card;
-                side_chat_session_states.update(|states| {
+                ask_agent_once_session_states.update(|states| {
                     let state = states.entry(session_id.clone()).or_default();
                     state.busy = false;
                     state.active_workflow = None;
@@ -3389,17 +3328,17 @@ fn App() -> impl IntoView {
                 });
                 if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
                     if let Some(card) = card {
-                        side_answers_generation
+                        ask_agent_once_answers_generation
                             .update(|value| *value = value.wrapping_add(1));
-                        side_answers.update(|cards| {
+                        ask_agent_once_answers.update(|cards| {
                             cards.retain(|existing| existing.attempt_id != card.attempt_id);
                             cards.insert(0, card);
                         });
                     }
-                    side_chat_error.set(error);
-                    side_chat_blocked_receipt.set(blocked_receipt);
-                    side_chat_busy.set(false);
-                    side_chat_active_workflow.set(None);
+                    ask_agent_once_error.set(error);
+                    ask_agent_once_blocked_receipt.set(blocked_receipt);
+                    ask_agent_once_busy.set(false);
+                    ask_agent_once_active_workflow.set(None);
                 }
                 return;
             }
@@ -3407,18 +3346,18 @@ fn App() -> impl IntoView {
             let accepted_id = outcome.workflow_id;
             if accepted_id != run_id {
                 let error = "Ask Agent once returned a mismatched workflow id.".to_string();
-                side_chat_session_states.update(|states| {
+                ask_agent_once_session_states.update(|states| {
                     let state = states.entry(session_id.clone()).or_default();
                     state.busy = false;
                     state.error = Some(error.clone());
                 });
                 if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
-                    side_chat_error.set(Some(error));
-                    side_chat_busy.set(false);
+                    ask_agent_once_error.set(Some(error));
+                    ask_agent_once_busy.set(false);
                 }
                 return;
             }
-            side_chat_session_states.update(|states| {
+            ask_agent_once_session_states.update(|states| {
                 let state = states.entry(session_id.clone()).or_default();
                 state.busy = true;
                 state.active_workflow = Some(accepted_id.clone());
@@ -3430,16 +3369,16 @@ fn App() -> impl IntoView {
                 }
             });
             if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
-                side_chat_active_workflow.set(Some(accepted_id.clone()));
+                ask_agent_once_active_workflow.set(Some(accepted_id.clone()));
                 if clear_draft {
-                    side_chat_input.set(String::new());
-                    side_chat_quotes.set(vec![]);
-                    side_chat_prior_results.set(vec![]);
-                    side_chat_artifact_ids.set(vec![]);
+                    ask_agent_once_input.set(String::new());
+                    ask_agent_once_quotes.set(vec![]);
+                    ask_agent_once_prior_results.set(vec![]);
+                    ask_agent_once_artifact_ids.set(vec![]);
                 }
             }
 
-            let polled = poll_ask_once(&session_id, &accepted_id).await;
+            let polled = poll_ask_agent_once(&session_id, &accepted_id).await;
             let (status, card, error) = match polled {
                 Ok(result) => {
                     let error = result.card.as_ref().and_then(|card| card.error.clone());
@@ -3452,7 +3391,7 @@ fn App() -> impl IntoView {
             } else {
                 error
             };
-            side_chat_session_states.update(|states| {
+            ask_agent_once_session_states.update(|states| {
                 let state = states.entry(session_id.clone()).or_default();
                 if state.active_workflow.as_deref() == Some(accepted_id.as_str()) {
                     state.busy = false;
@@ -3461,33 +3400,33 @@ fn App() -> impl IntoView {
                 }
             });
             if active_session.get_untracked().as_deref() == Some(session_id.as_str())
-                && side_chat_active_workflow.get_untracked().as_deref()
+                && ask_agent_once_active_workflow.get_untracked().as_deref()
                     == Some(accepted_id.as_str())
             {
                 if let Some(card) = card {
-                    side_answers_generation.update(|value| *value = value.wrapping_add(1));
-                    side_answers.update(|cards| {
+                    ask_agent_once_answers_generation.update(|value| *value = value.wrapping_add(1));
+                    ask_agent_once_answers.update(|cards| {
                         cards.retain(|existing| existing.attempt_id != card.attempt_id);
                         cards.insert(0, card);
                     });
                 }
-                side_chat_error.set(error);
-                side_chat_busy.set(false);
-                side_chat_active_workflow.set(None);
+                ask_agent_once_error.set(error);
+                ask_agent_once_busy.set(false);
+                ask_agent_once_active_workflow.set(None);
             }
         });
     };
-    let cancel_side_chat = move |_| {
+    let cancel_ask_agent_once_ui = move |_| {
         let Some(session_id) = active_session.get() else {
             return;
         };
-        let Some(workflow_id) = side_chat_active_workflow.get() else {
+        let Some(workflow_id) = ask_agent_once_active_workflow.get() else {
             return;
         };
-        side_chat_error.set(Some(t(locale.get(), "sidechat.cancelling").into()));
-        side_chat_session_states.update(|states| {
+        ask_agent_once_error.set(Some(t(locale.get(), "ask_agent_once.cancelling").into()));
+        ask_agent_once_session_states.update(|states| {
             states.entry(session_id.clone()).or_default().error =
-                Some(t(locale.get_untracked(), "sidechat.cancelling").into());
+                Some(t(locale.get_untracked(), "ask_agent_once.cancelling").into());
         });
         spawn_local(async move {
             let arg = to_value(&serde_json::json!({ "workflowId": workflow_id.clone() })).unwrap();
@@ -3500,17 +3439,17 @@ fn App() -> impl IntoView {
                 )),
             };
             if let Some(error) = error {
-                side_chat_session_states.update(|states| {
+                ask_agent_once_session_states.update(|states| {
                     let state = states.entry(session_id.clone()).or_default();
                     if state.active_workflow.as_deref() == Some(workflow_id.as_str()) {
                         state.error = Some(error.clone());
                     }
                 });
                 if active_session.get_untracked().as_deref() == Some(session_id.as_str())
-                    && side_chat_active_workflow.get_untracked().as_deref()
+                    && ask_agent_once_active_workflow.get_untracked().as_deref()
                         == Some(workflow_id.as_str())
                 {
-                    side_chat_error.set(Some(error));
+                    ask_agent_once_error.set(Some(error));
                 }
             }
         });
@@ -3564,6 +3503,12 @@ fn App() -> impl IntoView {
         if busy.get() {
             return;
         }
+        // Editing a message with later conversation after it would discard
+        // that conversation permanently — confirm first and offer a branch.
+        if items.with(|list| list.len() > ui_index + 1) {
+            edit_confirm.set(Some(ui_index));
+            return;
+        }
         rewind_to_user_item(ui_index);
     };
     let undo_message = Callback::new(move |assistant_ui_index: usize| {
@@ -3571,14 +3516,11 @@ fn App() -> impl IntoView {
             return;
         }
         let list = items.get();
-        let Some(user_ui_index) = list
-            .get(..assistant_ui_index)
-            .and_then(|prefix| {
-                prefix
-                    .iter()
-                    .rposition(|item| matches!(item, ChatItem::User(_)))
-            })
-        else {
+        let Some(user_ui_index) = list.get(..assistant_ui_index).and_then(|prefix| {
+            prefix
+                .iter()
+                .rposition(|item| matches!(item, ChatItem::User(_)))
+        }) else {
             return;
         };
         let Some(ChatItem::User(text)) = list.get(user_ui_index) else {
@@ -3601,24 +3543,22 @@ fn App() -> impl IntoView {
         spawn_local(async move {
             let args = to_value(&tauri_args::turn_undo(&session_id, user_index)).unwrap();
             match invoke_checked("preview_turn_undo", args).await {
-                Ok(value) => {
-                    match serde_wasm_bindgen::from_value::<TurnUndoPreview>(value) {
-                        Ok(preview)
-                            if active_session.get_untracked().as_deref()
-                                == Some(session_id.as_str()) =>
-                        {
-                            turn_undo_dialog.set(Some(TurnUndoDialog {
-                                session_id,
-                                user_index,
-                                user_ui_index,
-                                draft,
-                                preview,
-                            }));
-                        }
-                        Ok(_) => {}
-                        Err(error) => show_toast(&error.to_string()),
+                Ok(value) => match serde_wasm_bindgen::from_value::<TurnUndoPreview>(value) {
+                    Ok(preview)
+                        if active_session.get_untracked().as_deref()
+                            == Some(session_id.as_str()) =>
+                    {
+                        turn_undo_dialog.set(Some(TurnUndoDialog {
+                            session_id,
+                            user_index,
+                            user_ui_index,
+                            draft,
+                            preview,
+                        }));
                     }
-                }
+                    Ok(_) => {}
+                    Err(error) => show_toast(&error.to_string()),
+                },
                 Err(error) => show_toast(&localize_backend(
                     locale.get_untracked(),
                     &js_error_text(error),
@@ -3637,12 +3577,14 @@ fn App() -> impl IntoView {
         turn_undo_busy.set(true);
         turn_undo_error.set(None);
         spawn_local(async move {
-            let args =
-                to_value(&tauri_args::turn_undo(&dialog.session_id, dialog.user_index)).unwrap();
+            let args = to_value(&tauri_args::turn_undo(
+                &dialog.session_id,
+                dialog.user_index,
+            ))
+            .unwrap();
             match invoke_checked("undo_turn", args).await {
                 Ok(_) => {
-                    if active_session.get_untracked().as_deref()
-                        == Some(dialog.session_id.as_str())
+                    if active_session.get_untracked().as_deref() == Some(dialog.session_id.as_str())
                     {
                         let updated = items.with_untracked(|rows| {
                             rows.iter()
@@ -3830,10 +3772,9 @@ fn App() -> impl IntoView {
             QueueOp::MoveUp(id) | QueueOp::MoveDown(id) => {
                 let up = matches!(op, QueueOp::MoveUp(_));
                 route_items(active_session, items, transcripts, &sid, |rows| {
-                    let Some(i) = rows
-                        .iter()
-                        .position(|it| matches!(it, ChatItem::QueuedUser { id: qid, .. } if *qid == id))
-                    else {
+                    let Some(i) = rows.iter().position(
+                        |it| matches!(it, ChatItem::QueuedUser { id: qid, .. } if *qid == id),
+                    ) else {
                         return;
                     };
                     let target = if up {
@@ -3850,6 +3791,11 @@ fn App() -> impl IntoView {
                 (id, if up { "move_up" } else { "move_down" }, None)
             }
         };
+        if action != "cutin" {
+            transcript_projection_epoch.update(|revision| {
+                *revision = revision.wrapping_add(1);
+            });
+        }
         spawn_local(async move {
             let args = to_value(&QueuedTurnActionArgs {
                 session_id: sid,
@@ -3981,6 +3927,151 @@ fn App() -> impl IntoView {
         }
     };
 
+    let compact_context_recovery = Callback::new(move |id: String| {
+        if context_recovery_busy.get_untracked() {
+            return;
+        }
+        context_recovery_busy.set(true);
+        context_recovery_error.set(None);
+        spawn_local(async move {
+            let compact = to_value(&SendMessageArgs {
+                session_id: Some(id.clone()),
+                message: "/compact".into(),
+                attachments: vec![],
+                references: vec![],
+                resume: false,
+                acp_agent_id: None,
+                guide: None,
+                replace: None,
+            })
+            .unwrap();
+            if let Err(error) = invoke_checked("send_message", compact).await {
+                let message = localize_backend(locale.get_untracked(), &js_error_text(error));
+                context_recovery_error.set(Some(message));
+                context_recovery_busy.set(false);
+                return;
+            }
+
+            // /compact rewrites only the model context. The existing error row
+            // stays in the visual transcript until we remove it here; the
+            // completed tool rows remain and Resume continues after them.
+            if active_session.get_untracked().as_deref() == Some(id.as_str()) {
+                let model = session_model_label(
+                    &models.get_untracked(),
+                    &session_model_ids.get_untracked(),
+                    Some(&id),
+                );
+                items.update(|rows| {
+                    if let Some(index) = rows.iter().rposition(is_error_assistant) {
+                        rows.remove(index);
+                    }
+                    ensure_streaming_assistant(rows, model);
+                });
+            }
+            context_recovery_dialog.set(None);
+            context_recovery_error.set(None);
+            begin_pending_turn(pending_turns, running, &id);
+            force_chat_bottom();
+
+            let resume = to_value(&SendMessageArgs {
+                session_id: Some(id.clone()),
+                message: String::new(),
+                attachments: vec![],
+                references: vec![],
+                resume: true,
+                acp_agent_id: None,
+                guide: None,
+                replace: None,
+            })
+            .unwrap();
+            if let Err(error) = invoke_checked("send_message", resume).await {
+                let raw = js_error_text(error);
+                if raw.contains(NO_API_KEY_MARK) {
+                    needs_api_key.set(true);
+                }
+                status.set(tf(
+                    locale.get_untracked(),
+                    "status.send_failed",
+                    &[("msg", &localize_backend(locale.get_untracked(), &raw))],
+                ));
+            }
+            finish_pending_turn(pending_turns, running, &id);
+            context_recovery_busy.set(false);
+            refresh_session_history();
+        });
+    });
+
+    let new_session_context_recovery = Callback::new(move |source_id: String| {
+        if context_recovery_busy.get_untracked() {
+            return;
+        }
+        context_recovery_busy.set(true);
+        context_recovery_error.set(None);
+        spawn_local(async move {
+            let Some(id) = invoke("new_session", JsValue::UNDEFINED).await.as_string() else {
+                context_recovery_error.set(Some(t(locale.get_untracked(), "status.send_failed")));
+                context_recovery_busy.set(false);
+                return;
+            };
+
+            if active_session.get_untracked().as_deref() == Some(source_id.as_str()) {
+                transcripts.update(|all| {
+                    all.insert(source_id.clone(), items.get_untracked());
+                });
+            }
+            let prompt = t(locale.get_untracked(), "context_recovery.new_prompt");
+            let model = active_model_label(&models.get_untracked());
+            active_acp_agent_id.set(None);
+            active_session.set(Some(id.clone()));
+            transcript_pages.update(|pages| {
+                pages.entry(id.clone()).or_default().window_user_start = usize::MAX;
+            });
+            items.set(vec![
+                ChatItem::User(prompt.clone()),
+                ChatItem::Assistant {
+                    text: String::new(),
+                    model,
+                    resources: Vec::new(),
+                },
+            ]);
+            input.set(String::new());
+            attachments.set(vec![]);
+            composer_references.set(vec![]);
+            composer_quotes.set(vec![]);
+            context_recovery_dialog.set(None);
+            context_recovery_error.set(None);
+            begin_pending_turn(pending_turns, running, &id);
+            force_chat_bottom();
+            refresh_session_history();
+
+            let args = to_value(&SendMessageArgs {
+                session_id: Some(id.clone()),
+                message: prompt,
+                attachments: vec![],
+                references: vec![ComposerReferenceArg::Session { id: source_id }],
+                resume: false,
+                acp_agent_id: None,
+                guide: None,
+                replace: None,
+            })
+            .unwrap();
+            if let Err(error) = invoke_checked("send_message", args).await {
+                let raw = js_error_text(error);
+                if raw.contains(NO_API_KEY_MARK) {
+                    needs_api_key.set(true);
+                }
+                status.set(tf(
+                    locale.get_untracked(),
+                    "status.send_failed",
+                    &[("msg", &localize_backend(locale.get_untracked(), &raw))],
+                ));
+            }
+            finish_pending_turn(pending_turns, running, &id);
+            context_recovery_busy.set(false);
+            refresh_session_history();
+        });
+    });
+
     let pick_files = move |_| {
         if uploading.get() {
             return;
@@ -4075,7 +4166,7 @@ fn App() -> impl IntoView {
                         );
                         msg.set(Some((true, text.clone())));
                         status_msg.set(text);
-                        let next = if update.downloaded {
+                        let next = if update.downloaded && update.install_supported {
                             UpdateCheckModal::ReadyToInstall {
                                 version: update.latest_version,
                                 release_url: update.release_url,
@@ -4086,13 +4177,11 @@ fn App() -> impl IntoView {
                                 notes: update.notes,
                                 release_url: update.release_url,
                                 install_supported: update.install_supported,
+                                install_disabled_reason: update.install_disabled_reason,
                                 downloading: update.downloading,
                             }
                         };
-                        if matches!(
-                            modal.get_untracked(),
-                            Some(UpdateCheckModal::Checking)
-                        ) {
+                        if matches!(modal.get_untracked(), Some(UpdateCheckModal::Checking)) {
                             modal.set(Some(next));
                         }
                     }
@@ -4105,10 +4194,7 @@ fn App() -> impl IntoView {
                         );
                         msg.set(Some((true, text.clone())));
                         status_msg.set(text);
-                        if matches!(
-                            modal.get_untracked(),
-                            Some(UpdateCheckModal::Checking)
-                        ) {
+                        if matches!(modal.get_untracked(), Some(UpdateCheckModal::Checking)) {
                             modal.set(Some(UpdateCheckModal::UpToDate {
                                 version: update.current_version,
                             }));
@@ -4118,10 +4204,7 @@ fn App() -> impl IntoView {
                         let text = t(loc.get(), "status.update_check_complete").to_string();
                         msg.set(Some((true, text.clone())));
                         status_msg.set(text.clone());
-                        if matches!(
-                            modal.get_untracked(),
-                            Some(UpdateCheckModal::Checking)
-                        ) {
+                        if matches!(modal.get_untracked(), Some(UpdateCheckModal::Checking)) {
                             modal.set(Some(UpdateCheckModal::Failed {
                                 message: text,
                                 release_url: Some(
@@ -4135,10 +4218,7 @@ fn App() -> impl IntoView {
                     let text = localize_backend(loc.get(), &js_error_text(err));
                     msg.set(Some((false, text.clone())));
                     status_msg.set(text.clone());
-                    if matches!(
-                        modal.get_untracked(),
-                        Some(UpdateCheckModal::Checking)
-                    ) {
+                    if matches!(modal.get_untracked(), Some(UpdateCheckModal::Checking)) {
                         modal.set(Some(UpdateCheckModal::Failed {
                             message: text,
                             release_url: Some(
@@ -4164,6 +4244,28 @@ fn App() -> impl IntoView {
             }
         });
     };
+
+    let reload_skills = Callback::new(move |_: ()| {
+        spawn_local(async move {
+            match invoke_checked("reload_skills", JsValue::UNDEFINED).await {
+                Ok(value) => match serde_wasm_bindgen::from_value::<Vec<SkillRow>>(value) {
+                    Ok(rows) => {
+                        let total = rows.len().to_string();
+                        skills_list.set(rows);
+                        skills_msg.set(Some((
+                            true,
+                            tf(locale.get(), "skills.reloaded", &[("total", &total)]),
+                        )));
+                    }
+                    Err(error) => skills_msg.set(Some((false, error.to_string()))),
+                },
+                Err(error) => skills_msg.set(Some((
+                    false,
+                    localize_backend(locale.get(), &js_error_text(error)),
+                ))),
+            }
+        });
+    });
 
     let install_skill_from = move |path: String| {
         spawn_local(async move {
@@ -4339,6 +4441,8 @@ fn App() -> impl IntoView {
 
     let refresh_memory = move || {
         spawn_local(async move {
+            // Always load the window's active project when entering Memory;
+            // the picker can then browse another workspace without switching chat.
             let v = invoke("get_memory_view", JsValue::UNDEFINED).await;
             if let Ok(view) = serde_wasm_bindgen::from_value::<MemoryView>(v) {
                 memory_view.set(Some(view));
@@ -4364,8 +4468,16 @@ fn App() -> impl IntoView {
     let load_memory_file = move |name: String| {
         memory_selected.set(Some(name.clone()));
         memory_msg.set(None);
+        let project_id = memory_view
+            .get_untracked()
+            .map(|view| view.project_id)
+            .unwrap_or_default();
         spawn_local(async move {
-            let arg = to_value(&serde_json::json!({ "name": name })).unwrap();
+            let arg = to_value(&serde_json::json!({
+                "name": name,
+                "projectId": project_id,
+            }))
+            .unwrap();
             let v = invoke("read_memory_file", arg).await;
             memory_editor.set(v.as_string().unwrap_or_default());
         });
@@ -4395,6 +4507,14 @@ fn App() -> impl IntoView {
         match sec {
             "models" => refresh_models(),
             "specialists" => refresh_specialists(),
+            "quick-actions" => {
+                refresh_quick_actions();
+                refresh_workflow_templates();
+            }
+            "workflows" => {
+                refresh_workflow_templates();
+                refresh_agent_resources(workflow_studio_state, specialists);
+            }
             "memory" => refresh_memory(),
             "skills" => {
                 refresh_skills();
@@ -4423,6 +4543,8 @@ fn App() -> impl IntoView {
         refresh_conns();
         refresh_models();
         refresh_specialists();
+        refresh_quick_actions();
+        refresh_workflow_templates();
         refresh_memory();
         refresh_credentials();
         refresh_approval_grants();
@@ -4445,7 +4567,6 @@ fn App() -> impl IntoView {
     };
     let open_settings = move |_| open_settings_fn(None);
     let open_capability_settings = Callback::new(move |section: String| {
-        show_capability_memory.set(false);
         show_capabilities.set(false);
         open_settings_fn(Some(section));
     });
@@ -4489,6 +4610,7 @@ fn App() -> impl IntoView {
                 cfg.has_sync_relay_token = true;
                 cfg.sync_relay_token.clear();
             }
+            sync_actions_available.set(project_sync_backend_configured(&cfg));
             busy.set(false);
             show.set(false);
             status_msg.set(t(loc.get(), "status.settings_saved").into());
@@ -4861,8 +4983,130 @@ fn App() -> impl IntoView {
         }
     };
 
+    let start_issue_report = {
+        let items = items;
+        let running = running;
+        let status = status;
+        let locale = locale;
+        let demo_mode = demo_mode;
+        let center_file = center_file;
+        let active_session = active_session;
+        let sel_artifact = sel_artifact;
+        let right_tab = right_tab;
+        let models = models;
+        let busy = busy;
+        let needs_api_key = needs_api_key;
+        let transcripts = transcripts;
+        move |_| {
+            if busy.get() {
+                return;
+            }
+            demo_mode.set(false);
+            center_file.set(None);
+            if let Some(old) = active_session.get() {
+                transcripts.update(|m| {
+                    m.insert(old, items.get());
+                });
+            }
+            attachments.set(vec![]);
+            sel_artifact.set(0);
+            right_tab.set(RightTab::Artifacts);
+            spawn_local(async move {
+                let loc = locale.get_untracked();
+                let bootstrap = invoke("get_bootstrap_status", JsValue::UNDEFINED).await;
+                let bootstrap = serde_wasm_bindgen::from_value::<BootstrapStatus>(bootstrap)
+                    .unwrap_or(BootstrapStatus {
+                        skills_loaded: 0,
+                        python_ok: false,
+                        python_initializing: false,
+                        mcp_catalog: 0,
+                        uv_ok: false,
+                        node_ok: false,
+                        npm_ok: false,
+                        sci_ok: false,
+                        pixi_ok: false,
+                        app_version: String::new(),
+                        os: String::new(),
+                        arch: String::new(),
+                        workspace: String::new(),
+                        startup: String::new(),
+                        errors: vec![],
+                    });
+                let model = active_model_label(&models.get_untracked())
+                    .unwrap_or_else(|| "not configured".into());
+                let text = issue_report_chat_prompt(loc, &bootstrap, &model);
+                let turn_model = active_model_label(&models.get_untracked());
+                items.set(vec![
+                    ChatItem::User(text.clone()),
+                    ChatItem::Assistant {
+                        text: String::new(),
+                        model: turn_model,
+                        resources: Vec::new(),
+                    },
+                ]);
+                force_chat_bottom();
+                let Some(id) = invoke("new_session", JsValue::UNDEFINED)
+                    .await
+                    .as_string()
+                    .filter(|id| !id.is_empty())
+                else {
+                    status.set(t(loc, "status.send_failed").into());
+                    return;
+                };
+                active_session.set(Some(id.clone()));
+                running.update(|r| {
+                    r.insert(id.clone());
+                });
+                refresh_session_history();
+                let title = t(loc, "issue_report.session_title");
+                let rename = to_value(&serde_json::json!({ "id": id, "title": title })).unwrap();
+                let _ = invoke_checked("rename_session", rename).await;
+                refresh_session_history();
+                let arg = to_value(&SendMessageArgs {
+                    session_id: Some(id.clone()),
+                    message: text,
+                    attachments: vec![],
+                    references: vec![],
+                    resume: false,
+                    acp_agent_id: None,
+                    guide: None,
+                    replace: None,
+                })
+                .unwrap();
+                match invoke_checked("send_message", arg).await {
+                    Ok(_) => {
+                        running.update(|r| {
+                            r.remove(&id);
+                        });
+                        refresh_session_history();
+                    }
+                    Err(err) => {
+                        let raw = js_error_text(err);
+                        if raw.contains(NO_API_KEY_MARK) {
+                            needs_api_key.set(true);
+                        }
+                        status.set(tf(
+                            loc,
+                            "status.send_failed",
+                            &[("msg", &localize_backend(loc, &raw))],
+                        ));
+                        running.update(|r| {
+                            r.clear();
+                        });
+                    }
+                }
+            });
+        }
+    };
+
     let use_plugin = Callback::new(
-        move |(plugin_id, version, display_name, skill_names, enabled): (String, String, String, Vec<String>, bool)| {
+        move |(plugin_id, version, display_name, skill_names, enabled): (
+            String,
+            String,
+            String,
+            Vec<String>,
+            bool,
+        )| {
             let prompt = tf(
                 locale.get(),
                 if skill_names.is_empty() {
@@ -4975,13 +5219,21 @@ fn App() -> impl IntoView {
                 m.insert(old, items.get());
             });
         }
+        // Swap the visible transcript before changing the active id. Agent
+        // events are app-wide and route by `active_session`; publishing the new
+        // id while `items` still belongs to the old frame creates a transition
+        // window where the new frame can render over the old conversation
+        // (#595). A cached transcript gives running/recent sessions an
+        // immediate view; an uncached idle session intentionally shows empty
+        // until its persisted page arrives.
+        let cached = transcripts.with(|m| m.get(&id).cloned().unwrap_or_default());
+        items.set(cached);
         let is_running = running.get().contains(&id);
         active_session.set(Some(id.clone()));
         if is_running {
             // Mid-stream: render the cached transcript immediately, but still
             // reconcile the separately persisted Plan claim/status. This keeps
             // session switching and restart semantics identical.
-            items.set(transcripts.with(|m| m.get(&id).cloned().unwrap_or_default()));
             transcript_pages.update(|pages| {
                 pages.entry(id.clone()).or_default().window_user_start = usize::MAX;
             });
@@ -5013,6 +5265,12 @@ fn App() -> impl IntoView {
                 let mut chats: Vec<ChatItem> =
                     page.items.into_iter().map(LoadedItem::into_chat).collect();
                 settle_question_cards(&mut chats);
+                // The session may have started a turn while this idle-page
+                // request was in flight. Its live cache/items are newer than
+                // the page snapshot, so never replace them with the stale load.
+                if running.get_untracked().contains(&id) {
+                    return;
+                }
                 transcript_pages.update(|pages| {
                     pages.insert(
                         id.clone(),
@@ -5047,23 +5305,6 @@ fn App() -> impl IntoView {
             }
         });
     });
-    let refresh_agent_sessions = Callback::new(move |_: ()| refresh_session_history());
-
-    // Take-over from the Agents panel: load_session flips the right pane to
-    // Artifacts for the generic session-switch path, which made the panel (and
-    // the workflow being inspected) vanish mid-click (#442).
-    let takeover_session = Callback::new(move |id: String| {
-        load_session.call(id);
-        right_tab.set(RightTab::Agents);
-    });
-
-    // "Ask model to review" in the Agents panel drops the serialized workflow
-    // config into the composer so the user can send it to the current chat.
-    let agent_config_to_chat = Callback::new(move |text: String| {
-        input.set(text);
-        focus_composer();
-    });
-
     let load_earlier_messages = Callback::new(move |_: ()| {
         let Some(id) = active_session.get_untracked() else {
             return;
@@ -5182,6 +5423,21 @@ fn App() -> impl IntoView {
         }
     });
 
+    let request_session_review = Callback::new(move |session_id: String| {
+        let loc = locale.get_untracked();
+        status.set(t(loc, "status.reviewing"));
+        spawn_local(async move {
+            let arg = to_value(&tauri_args::review_session(&Some(session_id))).unwrap();
+            if let Err(err) = invoke_checked("review_session", arg).await {
+                status.set(tf(
+                    loc,
+                    "status.review_failed",
+                    &[("msg", &localize_backend(loc, &js_error_text(err)))],
+                ));
+            }
+        });
+    });
+
     let jump_to_conversation_outline =
         Callback::new(move |(target, before_seq): (usize, Option<i64>)| {
             let Some(id) = active_session.get_untracked() else {
@@ -5190,11 +5446,7 @@ fn App() -> impl IntoView {
             let user_offset = transcript_pages
                 .with_untracked(|pages| pages.get(&id).copied())
                 .map_or(0, |page| page.user_offset);
-            if conversation_outline_target_is_loaded(
-                &items.get_untracked(),
-                user_offset,
-                target,
-            ) {
+            if conversation_outline_target_is_loaded(&items.get_untracked(), user_offset, target) {
                 transcript_pages.update(|pages| {
                     pages.entry(id).or_default().window_user_start =
                         target.saturating_sub(user_offset);
@@ -5230,9 +5482,7 @@ fn App() -> impl IntoView {
                 let chats = chats;
                 let loaded_turns = chats
                     .iter()
-                    .filter(|item| {
-                        matches!(item, ChatItem::User(_) | ChatItem::QueuedUser { .. })
-                    })
+                    .filter(|item| matches!(item, ChatItem::User(_) | ChatItem::QueuedUser { .. }))
                     .count();
                 if target < page.user_offset || target_local >= loaded_turns {
                     return;
@@ -5286,17 +5536,23 @@ fn App() -> impl IntoView {
             )
             .await;
             if let Ok(demo) = serde_wasm_bindgen::from_value::<Demo>(v) {
-                let mut view = vec![ChatItem::User(demo.request.clone())];
-                if let Some(t) = &demo.thinking {
-                    if !t.is_empty() {
-                        view.push(ChatItem::Reasoning(t.clone()));
+                let mut view = if !demo.items.is_empty() {
+                    demo.items.into_iter().map(LoadedItem::into_chat).collect()
+                } else {
+                    let mut legacy = vec![ChatItem::User(demo.request.clone())];
+                    if let Some(t) = &demo.thinking {
+                        if !t.is_empty() {
+                            legacy.push(ChatItem::Reasoning(t.clone()));
+                        }
                     }
-                }
-                view.push(ChatItem::Assistant {
-                    text: demo.response.clone(),
-                    model: None,
-                    resources: Vec::new(),
-                });
+                    legacy.push(ChatItem::Assistant {
+                        text: demo.response.clone(),
+                        model: None,
+                        resources: Vec::new(),
+                    });
+                    legacy
+                };
+                settle_question_cards(&mut view);
                 items.set(view);
                 force_chat_bottom();
                 status_cb.set(tf(locale.get(), "status.demo", &[("title", &demo.title)]));
@@ -5351,9 +5607,8 @@ fn App() -> impl IntoView {
         let Some(session_id) = active_session.get() else {
             return false;
         };
-        acp_session_modes.with(|all| {
-            acp_current_mode_id(all.get(&session_id)).is_some_and(is_plan_mode_id)
-        })
+        acp_session_modes
+            .with(|all| acp_current_mode_id(all.get(&session_id)).is_some_and(is_plan_mode_id))
     });
 
     // Agents without a plan mode still push plan updates — a Claude Code todo
@@ -5430,8 +5685,8 @@ fn App() -> impl IntoView {
     // message on the normal send path — the agent reads it next turn. ACP
     // source: resolve the bridge's pending request; the answer returns inside
     // the agent's still-running turn.
-    let on_question_answer =
-        Callback::new(move |(ui_index, request_id, answer): (usize, Option<String>, String)| {
+    let on_question_answer = Callback::new(
+        move |(ui_index, request_id, answer): (usize, Option<String>, String)| {
             let answer = answer.trim().to_string();
             if answer.is_empty() {
                 return;
@@ -5463,7 +5718,8 @@ fn App() -> impl IntoView {
                     }
                 }
             }
-        });
+        },
+    );
 
     let on_sidebar_resize_start = move |ev: web_sys::MouseEvent| {
         ev.prevent_default();
@@ -5552,7 +5808,6 @@ fn App() -> impl IntoView {
     };
 
     let open_capabilities = move |_| {
-        show_capability_memory.set(false);
         show_capabilities.set(true);
         refresh_capabilities(caps);
     };
@@ -5736,6 +5991,8 @@ fn App() -> impl IntoView {
     let file_entry_busy = create_rw_signal(false);
     let file_entry_error = create_rw_signal::<Option<String>>(None);
     let ui_confirm = create_rw_signal::<Option<UiConfirm>>(None);
+    let full_permission_enabled = create_rw_signal(false);
+    let full_permission_busy = create_rw_signal(false);
     let compose_menu_open = create_rw_signal(false);
     let agent_menu_open = create_rw_signal(false);
     let reviewer_model_menu_open = create_rw_signal(false);
@@ -5750,6 +6007,8 @@ fn App() -> impl IntoView {
     create_effect(move |_| {
         delegation_enabled.set(false);
         delegation_setting_busy.set(false);
+        full_permission_enabled.set(false);
+        full_permission_busy.set(false);
         plan_mode_busy.set(false);
         // Reset before the fetch: otherwise the previous session's flag shows
         // on the new one for as long as the round trip takes.
@@ -5769,6 +6028,10 @@ fn App() -> impl IntoView {
                 .await
                 .ok()
                 .map(|value| value.as_bool());
+            let full_permission = invoke_checked("get_session_full_permission", args.clone())
+                .await
+                .ok()
+                .and_then(|value| value.as_bool());
             let completion = invoke_checked("get_session_agent_completion", args)
                 .await
                 .ok()
@@ -5777,11 +6040,71 @@ fn App() -> impl IntoView {
                 });
             if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
                 delegation_enabled.set(enabled.unwrap_or(false));
+                full_permission_enabled.set(full_permission.unwrap_or(false));
                 local_plan_mode.set(plan.unwrap_or(None));
                 agent_completion.set(completion.unwrap_or_default());
             }
         });
     });
+    let run_quick_action = {
+        let load_session = load_session.clone();
+        Callback::new(
+            move |(action_id, selection, source_path): (String, String, Option<String>)| {
+                selection_popup.set(None);
+                ctx_menu.set(None);
+                clear_selection();
+                let load_session = load_session.clone();
+                spawn_local(async move {
+                    let args = to_value(&serde_json::json!({
+                        "actionId": action_id,
+                        "input": {
+                            "selection": selection,
+                            "sourcePath": source_path,
+                        },
+                    }))
+                    .unwrap();
+                    match invoke_checked("run_quick_action", args).await {
+                        Ok(value) => {
+                            let Ok(run) = serde_wasm_bindgen::from_value::<QuickActionRun>(value)
+                            else {
+                                status.set(tf(
+                                    locale.get_untracked(),
+                                    "quick_action.failed",
+                                    &[("msg", "Invalid backend response")],
+                                ));
+                                return;
+                            };
+                            let name = quick_action_label(locale.get_untracked(), &run.action);
+                            load_session.call(run.session_id);
+                            delegation_enabled.set(true);
+                            ensure_right_tab(
+                                RightTab::Agents,
+                                show_right,
+                                open_right_tabs,
+                                right_tab,
+                            );
+                            refresh_agent_workflows(agent_panel);
+                            refresh_session_history();
+                            status.set(tf(
+                                locale.get_untracked(),
+                                if run.started {
+                                    "quick_action.started"
+                                } else {
+                                    "quick_action.created_draft"
+                                },
+                                &[("name", &name)],
+                            ));
+                        }
+                        Err(error) => {
+                            let loc = locale.get_untracked();
+                            let message = localize_backend(loc, &js_error_text(error));
+                            status.set(tf(loc, "quick_action.failed", &[("msg", &message)]));
+                        }
+                    }
+                });
+            },
+        )
+    };
     let save_agent_completion = Callback::new(move |next: AgentCompletionSettings| {
         let previous = agent_completion.get_untracked();
         let Some(session_id) = active_session.get_untracked() else {
@@ -5826,6 +6149,7 @@ fn App() -> impl IntoView {
     let runtime_object_states =
         create_rw_signal::<HashMap<String, RuntimeObjectState>>(HashMap::new());
     let run_records = create_rw_signal::<Vec<RunRecord>>(vec![]);
+    let run_clock = create_rw_signal(now_secs());
     let show_add_host = create_rw_signal(false);
     let host_alias = create_rw_signal(String::new());
     let host_hostname = create_rw_signal(String::new());
@@ -6070,12 +6394,11 @@ fn App() -> impl IntoView {
 
     let close_terminal_session = Callback::new(move |session_id: String| {
         spawn_local(async move {
-            let arg =
-                to_value(&serde_json::json!({ "sessionId": session_id.clone() })).unwrap();
+            let arg = to_value(&serde_json::json!({ "sessionId": session_id.clone() })).unwrap();
             match invoke_checked("close_terminal", arg).await {
                 Ok(_) => {
-                    let closing_active = active_terminal_id.get_untracked().as_deref()
-                        == Some(session_id.as_str());
+                    let closing_active =
+                        active_terminal_id.get_untracked().as_deref() == Some(session_id.as_str());
                     let mut next_active = None;
                     let mut sessions_empty = false;
                     let mut removed = false;
@@ -6135,6 +6458,7 @@ fn App() -> impl IntoView {
     {
         let ticks = Cell::new(0_u8);
         let refresh = Closure::wrap(Box::new(move || {
+            run_clock.set(now_secs());
             let tick = (ticks.get() + 1) % 5;
             ticks.set(tick);
             let transfer_active = run_records.get_untracked().iter().any(|run| {
@@ -6247,16 +6571,24 @@ fn App() -> impl IntoView {
             focus_and_select_soon("add-host-alias");
         }
     });
-    // Re-underline saved excerpts whenever the transcript or library changes.
+    // Re-underline saved excerpts when a structural/settled transcript revision
+    // or the library changes. Token batches deliberately do not rescan the DOM.
     create_effect(move |_| {
-        let _ = items.get();
+        let _ = transcript_projection_epoch.get();
+        if active_session
+            .get()
+            .is_some_and(|id| running.get().contains(&id))
+        {
+            return;
+        }
         let texts = match active_session.get() {
-            Some(session) => library_items
-                .get()
-                .iter()
-                .filter(|item| item.kind == "text" && item.source_session_id == session)
-                .map(|item| item.code.clone())
-                .collect::<Vec<_>>(),
+            Some(session) => library_items.with(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.kind == "text" && item.source_session_id == session)
+                    .map(|item| item.code.clone())
+                    .collect::<Vec<_>>()
+            }),
             None => Vec::new(),
         };
         set_saved_marks(&serde_json::to_string(&texts).unwrap_or_default());
@@ -6319,6 +6651,17 @@ fn App() -> impl IntoView {
                 ));
                 return;
             }
+            if action == "runQuickAction" {
+                let mut parts = payload.splitn(3, '\u{1e}');
+                let action_id = parts.next().unwrap_or_default().to_string();
+                let source = parts
+                    .next()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string);
+                let selection = parts.next().unwrap_or_default().to_string();
+                run_quick_action.call((action_id, selection, source));
+                return;
+            }
             if action == "downloadFile" {
                 download_artifact(payload);
                 return;
@@ -6335,7 +6678,10 @@ fn App() -> impl IntoView {
                 });
                 return;
             }
-            if action == "attachWorkspaceFile" {
+            if matches!(
+                action.as_str(),
+                "attachWorkspaceFile" | "attachWorkspaceDirectory"
+            ) {
                 let _ = attach_ready_path(attachments, payload);
                 focus_composer();
                 return;
@@ -6348,23 +6694,21 @@ fn App() -> impl IntoView {
                     }))
                     .unwrap();
                     match invoke_checked("register_artifact", arg).await {
-                        Ok(value) => {
-                            match serde_wasm_bindgen::from_value::<ArtifactInfo>(value) {
-                                Ok(artifact) => {
-                                    let name = artifact.name.clone();
-                                    db_artifacts.update(|items| {
-                                        items.retain(|item| item.id != artifact.id);
-                                        items.insert(0, artifact);
-                                    });
-                                    show_toast(&tf(
-                                        locale.get_untracked(),
-                                        "artifact.registered",
-                                        &[("name", &name)],
-                                    ));
-                                }
-                                Err(error) => show_warning_toast(&error.to_string()),
+                        Ok(value) => match serde_wasm_bindgen::from_value::<ArtifactInfo>(value) {
+                            Ok(artifact) => {
+                                let name = artifact.name.clone();
+                                db_artifacts.update(|items| {
+                                    items.retain(|item| item.id != artifact.id);
+                                    items.insert(0, artifact);
+                                });
+                                show_toast(&tf(
+                                    locale.get_untracked(),
+                                    "artifact.registered",
+                                    &[("name", &name)],
+                                ));
                             }
-                        }
+                            Err(error) => show_warning_toast(&error.to_string()),
+                        },
                         Err(error) => show_warning_toast(&localize_backend(
                             locale.get_untracked(),
                             &js_error_text(error),
@@ -6583,15 +6927,15 @@ fn App() -> impl IntoView {
                     }
                     context_menu::SessionAction::SetPinned { id, pinned } => {
                         spawn_local(async move {
-                            let arg =
-                                to_value(&serde_json::json!({ "id": id, "pinned": pinned })).unwrap();
+                            let arg = to_value(&serde_json::json!({ "id": id, "pinned": pinned }))
+                                .unwrap();
                             if invoke_checked("set_session_pinned", arg).await.is_ok() {
                                 refresh_session_history();
                             }
                         });
                     }
                     context_menu::SessionAction::Delete(id) => {
-                        ui_confirm.set(Some(UiConfirm::DeleteSession(id)));
+                        ui_confirm.set(Some(UiConfirm::DeleteSessions(vec![id])));
                     }
                 }
             }
@@ -6599,11 +6943,19 @@ fn App() -> impl IntoView {
         })
     };
     let on_context_menu = move |ev: web_sys::MouseEvent| {
+        if context_menu::uses_native_text_menu(&ev) {
+            ctx_menu.set(None);
+            return;
+        }
         let loc = locale.get();
         let center = center_file.get_untracked();
-        if let Some(menu) =
-            context_menu::build(&ev, loc, active_session.get().is_some(), center.as_deref())
-        {
+        if let Some(menu) = context_menu::build(
+            &ev,
+            loc,
+            active_session.get().is_some(),
+            center.as_deref(),
+            &quick_actions.get_untracked(),
+        ) {
             if !menu.items.is_empty() {
                 ev.prevent_default();
                 // The context menu supersedes the selection popup — never
@@ -6638,6 +6990,22 @@ fn App() -> impl IntoView {
         if ev.key() != "Escape" || ev.default_prevented() || ime_composing(ev) {
             return;
         }
+        if let Some(transfer) = project_transfer.get() {
+            if transfer.is_complete() {
+                project_transfer.set(None);
+            }
+            ev.prevent_default();
+            ev.stop_propagation();
+            return;
+        }
+        if context_recovery_dialog.get().is_some() {
+            ev.prevent_default();
+            if !context_recovery_busy.get() {
+                context_recovery_dialog.set(None);
+                context_recovery_error.set(None);
+            }
+            return;
+        }
         if selection_popup.get().is_some() {
             ev.prevent_default();
             selection_popup.set(None);
@@ -6668,6 +7036,11 @@ fn App() -> impl IntoView {
         if command_palette_open.get() {
             ev.prevent_default();
             command_palette_open.set(false);
+            return;
+        }
+        if scratch_open.get() {
+            ev.prevent_default();
+            close_scratch.call(());
             return;
         }
 
@@ -6708,6 +7081,12 @@ fn App() -> impl IntoView {
         if modal_artifact.get().is_some() {
             ev.prevent_default();
             modal_artifact.set(None);
+            return;
+        }
+        if show_publication_workspace.get() {
+            ev.prevent_default();
+            show_publication_workspace.set(false);
+            publication_binding_source.set(None);
             return;
         }
         if show_research_graph.get() {
@@ -6751,6 +7130,11 @@ fn App() -> impl IntoView {
             turn_undo_error.set(None);
             return;
         }
+        if edit_confirm.get().is_some() {
+            ev.prevent_default();
+            edit_confirm.set(None);
+            return;
+        }
         if ui_confirm.get().is_some() {
             ev.prevent_default();
             ui_confirm.set(None);
@@ -6783,11 +7167,6 @@ fn App() -> impl IntoView {
             show_proj_settings.set(false);
             return;
         }
-        if show_capability_memory.get() {
-            ev.prevent_default();
-            show_capability_memory.set(false);
-            return;
-        }
         if show_capabilities.get() {
             ev.prevent_default();
             show_capabilities.set(false);
@@ -6795,6 +7174,11 @@ fn App() -> impl IntoView {
         }
 
         // --- menus / popovers ---
+        if context_usage_open.get() {
+            ev.prevent_default();
+            context_usage_open.set(false);
+            return;
+        }
         if artifact_menu.get().is_some() {
             ev.prevent_default();
             artifact_menu.set(None);
@@ -6810,10 +7194,7 @@ fn App() -> impl IntoView {
             compose_menu_open.set(false);
             return;
         }
-        if reviewer_model_menu_open.get()
-            || compute_menu_open.get()
-            || specialist_menu_open.get()
-        {
+        if reviewer_model_menu_open.get() || compute_menu_open.get() || specialist_menu_open.get() {
             ev.prevent_default();
             reviewer_model_menu_open.set(false);
             compute_menu_open.set(false);
@@ -6843,9 +7224,14 @@ fn App() -> impl IntoView {
             right_tab_add_menu_open.set(false);
             return;
         }
-        if side_chat_model_menu_open.get() {
+        if right_tab.get() == RightTab::SideChat && side_chat_model_menu_open.get() {
             ev.prevent_default();
             side_chat_model_menu_open.set(false);
+            return;
+        }
+        if right_tab.get() == RightTab::AskAgentOnce && ask_agent_once_model_menu_open.get() {
+            ev.prevent_default();
+            ask_agent_once_model_menu_open.set(false);
             return;
         }
         if runtime_environment_pinned.get() {
@@ -7138,8 +7524,20 @@ fn App() -> impl IntoView {
                     }
                 };
 
-                // No await occurs after this final guard, so a newer transition
-                // cannot interleave before these current-project actions run.
+                let session_id = match session_id {
+                    Some(session_id) => Some(session_id),
+                    None if settings.get_untracked().resume_last_session => {
+                        let args = to_value(&serde_json::json!({ "cursor": null })).unwrap();
+                        invoke_checked("list_sessions_page", args)
+                            .await
+                            .ok()
+                            .and_then(|value| {
+                                serde_wasm_bindgen::from_value::<SessionPage>(value).ok()
+                            })
+                            .and_then(|page| page.items.into_iter().next().map(|item| item.id))
+                    }
+                    None => None,
+                };
                 if !project_transition_is_current(
                     &transition_epoch,
                     &transition_target,
@@ -7158,7 +7556,9 @@ fn App() -> impl IntoView {
         })
     };
     // Sent by the pet (to "main") and by `open_project_window` targeting a
-    // session in an already-open project window (#423).
+    // session in an already-open project window (#423). This listener must be
+    // window-scoped: the generic event listener is app-wide, so a targeted
+    // completion navigation would otherwise repoint every project window.
     let event_open_project = open_project_transition;
     let open_session_cb = Closure::wrap(Box::new(move |payload: JsValue| {
         let Ok(target) = serde_wasm_bindgen::from_value::<serde_json::Value>(payload) else {
@@ -7178,7 +7578,7 @@ fn App() -> impl IntoView {
         .clone();
     open_session_cb.forget();
     spawn_local(async move {
-        let _ = listen("open-session", &open_session_js).await;
+        let _ = listen_current_window("open-session", &open_session_js).await;
     });
     // Cross-project opens from inside a workspace go to the target project's
     // own window (#423). The landing (and a window with no project yet) keeps
@@ -7254,16 +7654,25 @@ fn App() -> impl IntoView {
         });
     };
 
-    let move_session_to = {
-        Callback::new(move |(session_id, folder_id): (String, Option<String>)| {
-            spawn_local(async move {
-                let arg = to_value(&serde_json::json!({ "id": session_id, "folderId": folder_id }))
-                    .unwrap();
-                if invoke_checked("move_session", arg).await.is_ok() {
-                    refresh_session_history();
-                }
-            });
-        })
+    let move_sessions_to = {
+        Callback::new(
+            move |(session_ids, folder_id): (Vec<String>, Option<String>)| {
+                spawn_local(async move {
+                    let mut moved = false;
+                    for session_id in session_ids {
+                        let arg = to_value(&serde_json::json!({
+                            "id": session_id,
+                            "folderId": folder_id,
+                        }))
+                        .unwrap();
+                        moved |= invoke_checked("move_session", arg).await.is_ok();
+                    }
+                    if moved {
+                        refresh_session_history();
+                    }
+                });
+            },
+        )
     };
 
     let new_folder = move |_| {
@@ -7540,16 +7949,34 @@ fn App() -> impl IntoView {
         if show_projects.get_untracked() || demo_mode.get_untracked() {
             return;
         }
+        if project_transfer.get_untracked().is_some() {
+            return;
+        }
         let Some(id) = project_info.get_untracked().map(|project| project.id) else {
             return;
         };
         project_open_error.set(None);
+        project_transfer.set(Some(ProjectTransferProgress::selecting("export")));
         spawn_local(async move {
             let args = to_value(&serde_json::json!({ "id": id })).unwrap();
-            if let Err(error) = invoke_checked("export_project", args).await {
-                let message = localize_backend(locale.get_untracked(), &js_error_text(error));
-                status.set(message.clone());
-                project_open_error.set(Some(message));
+            match invoke_checked("export_project", args).await {
+                Ok(value) => {
+                    if let Ok(Some(path)) = serde_wasm_bindgen::from_value::<Option<String>>(value)
+                    {
+                        project_transfer.set(Some(ProjectTransferProgress::complete(
+                            "export",
+                            Some(path),
+                        )));
+                    } else {
+                        project_transfer.set(None);
+                    }
+                }
+                Err(error) => {
+                    project_transfer.set(None);
+                    let message = localize_backend(locale.get_untracked(), &js_error_text(error));
+                    status.set(message.clone());
+                    project_open_error.set(Some(message));
+                }
             }
         });
     });
@@ -7564,12 +7991,14 @@ fn App() -> impl IntoView {
     });
     let palette_action = {
         let new_session = palette_new_session.clone();
+        let open_scratch = open_scratch.clone();
         let project_settings = palette_project_settings.clone();
         let manage_skills = palette_manage_skills.clone();
         let run_update_check = run_update_check.clone();
         let export_current_project = export_current_project.clone();
         Callback::new(move |action: &'static str| match action {
             "new" => new_session.call(()),
+            "scratch" => open_scratch.call(()),
             "search" => command_palette_open.set(true),
             "commands" => action_palette_open.set(true),
             "projects" => show_projects.set(true),
@@ -7628,6 +8057,9 @@ fn App() -> impl IntoView {
             "side-chat" => {
                 ensure_right_tab(RightTab::SideChat, show_right, open_right_tabs, right_tab)
             }
+            "ask-agent-once" => {
+                ensure_right_tab(RightTab::AskAgentOnce, show_right, open_right_tabs, right_tab)
+            }
             "close-panel" => show_right.set(false),
             "theme-light" => theme_mode.set("light".into()),
             "theme-dark" => theme_mode.set("dark".into()),
@@ -7670,6 +8102,7 @@ fn App() -> impl IntoView {
                         "provenance" => Some("provenance"),
                         "contexts" => Some("contexts"),
                         "side-chat" => Some("side-chat"),
+                        "ask-agent-once" => Some("ask-agent-once"),
                         "close-panel" => Some("close-panel"),
                         "theme-light" => Some("theme-light"),
                         "theme-dark" => Some("theme-dark"),
@@ -7692,7 +8125,8 @@ fn App() -> impl IntoView {
     }
     let palette_project_id = Signal::derive(move || project_info.get().map(|p| p.id));
     let has_current_project = Signal::derive(move || {
-        project_info.get().is_some() && !show_projects.get() && !demo_mode.get()
+        scratch_open.get()
+            || (project_info.get().is_some() && !show_projects.get() && !demo_mode.get())
     });
     let shortcut_action = palette_action.clone();
     window_event_listener(ev::keydown, move |ev| {
@@ -7716,7 +8150,11 @@ fn App() -> impl IntoView {
             }
             "n" => {
                 ev.prevent_default();
-                shortcut_action.call("new");
+                if ev.shift_key() {
+                    open_scratch.call(());
+                } else {
+                    shortcut_action.call("new");
+                }
             }
             "b" => {
                 ev.prevent_default();
@@ -7767,6 +8205,30 @@ fn App() -> impl IntoView {
         }
     });
 
+    // Undo eligibility changes at turn boundaries, but the assistant Markdown
+    // does not. Publish the one eligible index separately so adding/removing
+    // its button never remounts and reparses the whole message row.
+    let undo_assistant_index = create_memo(move |_| {
+        if busy.get() || active_acp_agent_id.get().is_some() {
+            return None;
+        }
+        items.with(|list| {
+            let queue_start = trailing_queue_start(list);
+            (queue_start == list.len())
+                .then(|| {
+                    list.iter().enumerate().rev().find_map(|(index, item)| {
+                        matches!(
+                            item,
+                            ChatItem::Assistant { text, .. }
+                                if !text.trim().is_empty() && !text.starts_with("Error: ")
+                        )
+                        .then_some(index)
+                    })
+                })
+                .flatten()
+        })
+    });
+
     view! {
         {is_windows().then(|| view! {
             <WindowTitlebar locale=locale has_current_project=has_current_project
@@ -7776,16 +8238,19 @@ fn App() -> impl IntoView {
         <CommandPalette open=command_palette_open current_project_id=palette_project_id
             on_open_project=command_palette_open_project on_open_session=command_palette_open_session on_open_artifact=palette_open_artifact
             on_command=palette_action
-            on_new_session=palette_new_session on_project_settings=palette_project_settings
+            on_new_session=palette_new_session on_open_scratch=open_scratch
+            on_project_settings=palette_project_settings
             on_manage_skills=palette_manage_skills on_attach=palette_attach />
+        <ProjectTransferOverlay state=ProjectTransferOverlayState { locale, project_transfer } />
         <ProjectLanding
             state=ProjectLandingState {
                 show_projects, demo_mode, items, active_session, project_open_error,
                 demos, modal_artifact, locale, running, approval_pending,
-                command_palette_open,
+                sync_actions_available, command_palette_open, project_transfer,
             }
             open_project=switch_project
             open_project_session=palette_open_session
+            open_scratch=open_scratch
             open_settings=Callback::new(move |section: Option<String>| open_settings_fn(section))
             open_library=Callback::new(move |_| show_library.set(true))
         />
@@ -7824,547 +8289,33 @@ fn App() -> impl IntoView {
                 on_close=Callback::new(move |_| show_research_graph.set(false))
             />
         })}
-        {move || ssh_connectivity_modal.get().map(|modal| {
-            let host = modal.label.clone();
-            let raw_detail = modal.detail.clone();
-            let context_id = modal.context_id.clone();
-            let enable_after = modal.enable_after_probe;
-            let failed = modal.phase == SshCheckPhase::Failed;
-            let fail_kind = classify_ssh_failure(&raw_detail);
-            let loc = locale.get();
-            let detail = localize_backend(loc, &raw_detail);
-            let title = if failed {
-                match fail_kind {
-                    SshFailKind::ProbeOutput => t(loc, "ssh_check.probe_output_title"),
-                    SshFailKind::PasswordAuth => t(loc, "ssh_check.password_title"),
-                    SshFailKind::KeyAuth => t(loc, "ssh_check.key_title"),
-                    _ => t(loc, "ssh_check.fail_title"),
-                }
-            } else {
-                t(loc, "ssh_check.title")
-            };
-            let body = if failed {
-                let key = match fail_kind {
-                    SshFailKind::ProbeOutput => "ssh_check.probe_output_body",
-                    SshFailKind::PasswordAuth => "ssh_check.password_body",
-                    SshFailKind::KeyAuth => "ssh_check.key_body",
-                    _ => "ssh_check.fail_body",
-                };
-                tf(loc, key, &[("host", &host)])
-            } else {
-                tf(loc, "ssh_check.body", &[("host", &host)])
-            };
-            let detail_line = tf(loc, "ssh_check.detail", &[("detail", &detail)]);
-            let cause_keys = ssh_fail_cause_keys(fail_kind);
-            let host_for_probe = host.clone();
-            let run_probe = Rc::new({
-                let context_id = context_id.clone();
-                move || {
-                    let context_id = context_id.clone();
-                    let host_for_probe = host_for_probe.clone();
-                    ssh_connectivity_busy.set(true);
-                    spawn_local(async move {
-                        let arg =
-                            to_value(&serde_json::json!({ "contextId": context_id.clone() }))
-                                .unwrap();
-                        match invoke_checked("probe_execution_context", arg).await {
-                            Ok(value) => {
-                                show_probe_stopped_toast(&value, locale);
-                                refresh_execution_contexts(execution_contexts);
-                                let Ok(updated) =
-                                    serde_wasm_bindgen::from_value::<ExecutionContext>(value)
-                                else {
-                                    ssh_connectivity_busy.set(false);
-                                    return;
-                                };
-                                if ssh_context_known_good(&updated) {
-                                    if enable_after {
-                                        apply_session_compute_resource
-                                            .call((context_id.clone(), true));
-                                        show_toast(&t(
-                                            locale.get_untracked(),
-                                            "ssh_check.enabled",
-                                        ));
-                                    } else {
-                                        show_toast(&t(
-                                            locale.get_untracked(),
-                                            "ssh_check.probed_ok",
-                                        ));
-                                    }
-                                    if file_source.get_untracked() == context_id {
-                                        refresh_remote_dir(
-                                            context_id.clone(),
-                                            remote_file_cwd,
-                                            remote_file_entries,
-                                            remote_file_loading,
-                                            remote_file_error,
-                                            file_source,
-                                        );
-                                    }
-                                    ssh_connectivity_modal.set(None);
-                                } else {
-                                    // Stop probing loop: switch to diagnosis + fix.
-                                    let detail = ssh_connectivity_gap(&updated)
-                                        .unwrap_or_else(|| "probe failed".into());
-                                    let label = if updated.label.trim().is_empty() {
-                                        updated.id.clone()
-                                    } else {
-                                        updated.label.clone()
-                                    };
-                                    ssh_connectivity_modal.set(Some(SshConnectivityModal::failed(
-                                        context_id.clone(),
-                                        label,
-                                        detail,
-                                        enable_after,
-                                    )));
-                                    show_warning_toast(&t(
-                                        locale.get_untracked(),
-                                        "ssh_check.still_failed",
-                                    ));
-                                }
-                            }
-                            Err(error) => {
-                                let message = localize_backend(
-                                    locale.get_untracked(),
-                                    &js_error_text(error),
-                                );
-                                show_toast(&message);
-                                ssh_connectivity_modal.set(Some(SshConnectivityModal::failed(
-                                    context_id.clone(),
-                                    host_for_probe,
-                                    message,
-                                    enable_after,
-                                )));
-                            }
-                        }
-                        ssh_connectivity_busy.set(false);
-                    });
-                }
-            });
-            let open_edit_host = Rc::new({
-                let context_id = context_id.clone();
-                move || {
-                    let alias = context_id
-                        .strip_prefix("ssh:")
-                        .unwrap_or(context_id.as_str())
-                        .to_string();
-                    edit_ssh_host.call(alias);
-                }
-            });
-            view! {
-                <div class="overlay" data-testid="ssh-connectivity-modal">
-                    <div class="modal confirm-modal update-check-modal ssh-check-modal"
-                        class:ssh-check-failed=failed role="dialog" aria-modal="true">
-                        <h2>{title}</h2>
-                        <div class="hint ssh-check-scroll">
-                            <p>{body}</p>
-                            <p class="ssh-check-error">{detail_line}</p>
-                            {failed.then(|| view! {
-                                <div class="ssh-check-causes" data-testid="ssh-check-causes">
-                                    <div class="ssh-check-causes-title">
-                                        {t(loc, "ssh_check.causes_title")}
-                                    </div>
-                                    <ul>
-                                        {cause_keys.iter().map(|key| view! {
-                                            <li>{t(loc, key)}</li>
-                                        }).collect_view()}
-                                    </ul>
-                                </div>
-                            })}
-                            {(!failed).then(|| view! {
-                                <p>{t(loc, "ssh_check.hint")}</p>
-                            })}
-                        </div>
-                        <div class="row ssh-check-actions">
-                            <button
-                                type="button"
-                                prop:disabled=move || ssh_connectivity_busy.get()
-                                on:click=move |_| {
-                                    ssh_connectivity_modal.set(None);
-                                    ssh_connectivity_busy.set(false);
-                                }
-                            >
-                                {t(loc, "ssh_check.cancel")}
-                            </button>
-                            {if failed {
-                                let edit = open_edit_host.clone();
-                                let reprobe = run_probe.clone();
-                                view! {
-                                    <button
-                                        type="button"
-                                        data-testid="ssh-connectivity-settings"
-                                        prop:disabled=move || ssh_connectivity_busy.get()
-                                        on:click=move |_| {
-                                            ssh_connectivity_modal.set(None);
-                                            open_settings_fn(Some("environments".into()));
-                                        }
-                                    >
-                                        {t(loc, "ssh_check.jump")}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        class="primary"
-                                        data-testid="ssh-connectivity-fix-host"
-                                        prop:disabled=move || ssh_connectivity_busy.get()
-                                        on:click=move |_| edit()
-                                    >
-                                        {t(loc, "ssh_check.fix_host")}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        data-testid="ssh-connectivity-reprobe"
-                                        prop:disabled=move || ssh_connectivity_busy.get()
-                                        on:click=move |_| reprobe()
-                                    >
-                                        {move || if ssh_connectivity_busy.get() {
-                                            t(locale.get(), "ssh_check.probing")
-                                        } else {
-                                            t(locale.get(), "ssh_check.reprobe_after_fix")
-                                        }}
-                                    </button>
-                                }.into_view()
-                            } else {
-                                let probe = run_probe.clone();
-                                view! {
-                                    <button
-                                        type="button"
-                                        class="primary"
-                                        data-testid="ssh-connectivity-probe"
-                                        prop:disabled=move || ssh_connectivity_busy.get()
-                                        on:click=move |_| probe()
-                                    >
-                                        {move || if ssh_connectivity_busy.get() {
-                                            t(locale.get(), "ssh_check.probing")
-                                        } else {
-                                            t(locale.get(), "ssh_check.probe")
-                                        }}
-                                    </button>
-                                }.into_view()
-                            }}
-                        </div>
-                    </div>
-                </div>
-            }
-            .into_view()
+        {move || show_publication_workspace.get().then(|| view! {
+            <PublicationWorkspaceModal
+                locale=locale.read_only()
+                binding_source=publication_binding_source
+                on_close=Callback::new(move |_| {
+                    publication_binding_source.set(None);
+                    show_publication_workspace.set(false);
+                })
+            />
         })}
-        {move || update_check_modal.get().map(|modal| match modal {
-            UpdateCheckModal::Checking => view! {
-                <div class="overlay">
-                    <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                        <h2>{move || t(locale.get(), "update_modal.checking_title")}</h2>
-                        <div class="hint">{move || t(locale.get(), "update_modal.checking_body")}</div>
-                    </div>
-                </div>
+        <SshConnectivityOverlay
+            state=SshConnectivityOverlayState {
+                locale, ssh_connectivity_modal, ssh_connectivity_busy, execution_contexts,
+                remote_file_cwd, remote_file_entries, remote_file_loading, remote_file_error,
+                file_source,
             }
-            .into_view(),
-            UpdateCheckModal::Available {
-                version,
-                notes,
-                release_url,
-                install_supported,
-                downloading,
-            } => {
-                let body = tf(locale.get(), "update_modal.available_body", &[("version", &version)]);
-                let notes_html = (!notes.trim().is_empty()).then(|| md_to_html(&notes));
-                let release_for_open = release_url.clone();
-                let version_for_download = version.clone();
-                let release_for_download = release_url.clone();
-                view! {
-                    <div class="overlay">
-                        <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                            <h2>{move || t(locale.get(), "update_modal.available_title")}</h2>
-                            <div class="hint">{body}</div>
-                            {notes_html.map(|html| view! {
-                                <div class="update-notes md markdown" inner_html=html></div>
-                            })}
-                            <div class="row">
-                                <button
-                                    type="button"
-                                    class="update-modal-dismiss"
-                                    data-testid="update-check-dismiss"
-                                    on:click=move |_| {
-                                        update_check_enabled.set(false);
-                                        update_banner.set(None);
-                                        update_check_modal.set(None);
-                                        spawn_local(async {
-                                            let arg = to_value(&serde_json::json!({ "enabled": false })).unwrap_or(JsValue::NULL);
-                                            let _ = invoke("set_update_check_enabled", arg).await;
-                                        });
-                                    }
-                                >
-                                    {move || t(locale.get(), "update_modal.never")}
-                                </button>
-                                <button
-                                    type="button"
-                                    on:click=move |_| update_check_modal.set(None)
-                                >
-                                    {move || t(locale.get(), "update_modal.later")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class:primary=move || !install_supported
-                                    data-testid="update-check-open-releases"
-                                    on:click=move |_| {
-                                        open_external_url(release_for_open.clone());
-                                        update_check_modal.set(None);
-                                    }
-                                >
-                                    {move || t(locale.get(), "update_modal.open_releases")}
-                                </button>
-                                {install_supported.then(|| view! {
-                                    <button
-                                        type="button"
-                                        class="primary"
-                                        data-testid="update-check-download"
-                                        prop:disabled=downloading
-                                        on:click=move |_| {
-                                            let version = version_for_download.clone();
-                                            let release_url = release_for_download.clone();
-                                            update_check_modal.set(Some(UpdateCheckModal::Downloading {
-                                                version: version.clone(),
-                                                downloaded_bytes: 0,
-                                                total_bytes: None,
-                                            }));
-                                            spawn_local(async move {
-                                                let downloaded = Rc::new(Cell::new(0_u64));
-                                                let total = Rc::new(Cell::new(None::<u64>));
-                                                let event_downloaded = downloaded.clone();
-                                                let event_total = total.clone();
-                                                let event_version = version.clone();
-                                                let callback = Closure::<dyn FnMut(JsValue)>::wrap(Box::new(
-                                                    move |value: JsValue| {
-                                                        let Ok(event) = serde_wasm_bindgen::from_value::<UpdateDownloadEvent>(value) else {
-                                                            return;
-                                                        };
-                                                        match event {
-                                                            UpdateDownloadEvent::Started { content_length } => {
-                                                                event_total.set(content_length);
-                                                            }
-                                                            UpdateDownloadEvent::Progress { chunk_length } => {
-                                                                event_downloaded.set(
-                                                                    event_downloaded.get().saturating_add(chunk_length),
-                                                                );
-                                                            }
-                                                            UpdateDownloadEvent::Verified => {}
-                                                        }
-                                                        update_check_modal.set(Some(UpdateCheckModal::Downloading {
-                                                            version: event_version.clone(),
-                                                            downloaded_bytes: event_downloaded.get(),
-                                                            total_bytes: event_total.get(),
-                                                        }));
-                                                    },
-                                                ));
-                                                let result = download_app_update(
-                                                    callback.as_ref().unchecked_ref(),
-                                                ).await;
-                                                drop(callback);
-                                                match result {
-                                                    Ok(_) => update_check_modal.set(Some(
-                                                        UpdateCheckModal::ReadyToInstall {
-                                                            version,
-                                                            release_url,
-                                                        },
-                                                    )),
-                                                    Err(error) => update_check_modal.set(Some(
-                                                        UpdateCheckModal::Failed {
-                                                            message: localize_backend(
-                                                                locale.get_untracked(),
-                                                                &js_error_text(error),
-                                                            ),
-                                                            release_url: Some(release_url),
-                                                        },
-                                                    )),
-                                                }
-                                            });
-                                        }
-                                    >
-                                        {move || if downloading {
-                                            t(locale.get(), "transfer.downloading")
-                                        } else {
-                                            t(locale.get(), "update_modal.download")
-                                        }}
-                                    </button>
-                                })}
-                            </div>
-                        </div>
-                    </div>
-                }
-                .into_view()
-            }
-            UpdateCheckModal::Downloading {
-                version,
-                downloaded_bytes,
-                total_bytes,
-            } => {
-                let title = tf(
-                    locale.get(),
-                    "update_modal.downloading_title",
-                    &[("version", &version)],
-                );
-                let progress = if let Some(total) = total_bytes {
-                    format!("{} / {}", format_bytes(downloaded_bytes), format_bytes(total))
-                } else {
-                    format_bytes(downloaded_bytes)
-                };
-                view! {
-                    <div class="overlay">
-                        <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                            <h2>{title}</h2>
-                            <div class="hint">{move || t(locale.get(), "update_modal.downloading_body")}</div>
-                            <div class="update-download-progress" role="status" aria-live="polite">
-                                <progress
-                                    max=total_bytes.unwrap_or(1).to_string()
-                                    value=total_bytes.map(|_| downloaded_bytes.to_string())
-                                ></progress>
-                                <span>{progress}</span>
-                            </div>
-                        </div>
-                    </div>
-                }
-                .into_view()
-            }
-            UpdateCheckModal::ReadyToInstall { version, release_url } => {
-                let body = tf(
-                    locale.get(),
-                    "update_modal.ready_body",
-                    &[("version", &version)],
-                );
-                let release_for_open = release_url.clone();
-                let version_for_install = version.clone();
-                let release_for_install = release_url.clone();
-                view! {
-                    <div class="overlay">
-                        <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                            <h2>{move || t(locale.get(), "update_modal.ready_title")}</h2>
-                            <div class="hint">{body}</div>
-                            <div class="row">
-                                <button
-                                    type="button"
-                                    on:click=move |_| update_check_modal.set(None)
-                                >
-                                    {move || t(locale.get(), "update_modal.later")}
-                                </button>
-                                <button
-                                    type="button"
-                                    data-testid="update-check-open-releases"
-                                    on:click=move |_| {
-                                        open_external_url(release_for_open.clone());
-                                        update_check_modal.set(None);
-                                    }
-                                >
-                                    {move || t(locale.get(), "update_modal.open_releases")}
-                                </button>
-                                <button
-                                    type="button"
-                                    class="primary"
-                                    data-testid="update-check-install"
-                                    on:click=move |_| {
-                                        let version = version_for_install.clone();
-                                        let release_url = release_for_install.clone();
-                                        update_check_modal.set(Some(UpdateCheckModal::Installing {
-                                            version: version.clone(),
-                                        }));
-                                        spawn_local(async move {
-                                            if let Err(error) = invoke_checked(
-                                                "install_update",
-                                                JsValue::UNDEFINED,
-                                            ).await {
-                                                update_check_modal.set(Some(UpdateCheckModal::Failed {
-                                                    message: localize_backend(
-                                                        locale.get_untracked(),
-                                                        &js_error_text(error),
-                                                    ),
-                                                    release_url: Some(release_url),
-                                                }));
-                                            }
-                                        });
-                                    }
-                                >
-                                    {move || t(locale.get(), "update_modal.install")}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                }
-                .into_view()
-            }
-            UpdateCheckModal::Installing { version } => {
-                let title = tf(
-                    locale.get(),
-                    "update_modal.installing_title",
-                    &[("version", &version)],
-                );
-                view! {
-                    <div class="overlay">
-                        <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                            <h2>{title}</h2>
-                            <div class="hint">{move || t(locale.get(), "update_modal.installing_body")}</div>
-                        </div>
-                    </div>
-                }
-                .into_view()
-            }
-            UpdateCheckModal::UpToDate { version } => {
-                let body = tf(locale.get(), "update_modal.up_to_date_body", &[("version", &version)]);
-                view! {
-                    <div class="overlay">
-                        <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                            <h2>{move || t(locale.get(), "update_modal.up_to_date_title")}</h2>
-                            <div class="hint">{body}</div>
-                            <div class="row">
-                                <button
-                                    type="button"
-                                    class="primary"
-                                    on:click=move |_| update_check_modal.set(None)
-                                >
-                                    {move || t(locale.get(), "update_modal.ok")}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                }
-                .into_view()
-            }
-            UpdateCheckModal::Failed { message, release_url } => {
-                let has_release = release_url.is_some();
-                view! {
-                    <div class="overlay">
-                        <div class="modal confirm-modal update-check-modal" data-testid="update-check-modal">
-                            <h2>{move || t(locale.get(), "update_modal.failed_title")}</h2>
-                            <div class="hint" role="alert">{message}</div>
-                            <div class="row">
-                                <button
-                                    type="button"
-                                    class:primary=move || !has_release
-                                    on:click=move |_| update_check_modal.set(None)
-                                >
-                                    {move || t(locale.get(), "update_modal.ok")}
-                                </button>
-                                {release_url.map(|url| view! {
-                                    <button
-                                        type="button"
-                                        class="primary"
-                                        data-testid="update-check-open-releases"
-                                        on:click=move |_| {
-                                            open_external_url(url.clone());
-                                            update_check_modal.set(None);
-                                        }
-                                    >
-                                        {move || t(locale.get(), "update_modal.open_releases")}
-                                    </button>
-                                })}
-                            </div>
-                        </div>
-                    </div>
-                }
-                .into_view()
-            }
-        })}
+            apply_session_compute_resource=apply_session_compute_resource
+            edit_ssh_host=edit_ssh_host
+            open_settings=Callback::new(move |section: Option<String>| open_settings_fn(section))
+        />
+        <UpdateCheckOverlay state=UpdateCheckOverlayState { locale, update_check_modal, update_check_enabled, update_banner } />
         <div class="app"
             class:app-entering=move || app_shell_entering.get()
+            class:scratch-mode=move || scratch_open.get()
             // Onboarding lives in this shell, so hiding it on the projects
             // landing swallowed the first-run overlay entirely.
-            class:app-hidden=move || show_projects.get() && !show_settings.get() && !show_onboarding.get() && modal_artifact.get().is_none()
+            class:app-hidden=move || show_projects.get() && !scratch_open.get() && !show_settings.get() && !show_onboarding.get() && modal_artifact.get().is_none()
             on:contextmenu=on_context_menu>
         <Sidebar
             state=SidebarState {
@@ -8388,6 +8339,10 @@ fn App() -> impl IntoView {
                 show_research_graph.set(true);
                 refresh_research_graph(research_graph);
             })
+            open_publication_workspace=Callback::new(move |_| {
+                publication_binding_source.set(None);
+                show_publication_workspace.set(true);
+            })
             open_library=Callback::new(move |_| show_library.set(true))
             load_demo=Callback::new(load_demo)
             load_session=load_session
@@ -8398,7 +8353,10 @@ fn App() -> impl IntoView {
                 session_history_cursor,
                 session_history_loading,
             ))
-            move_session_to=move_session_to
+            move_sessions_to=move_sessions_to
+            delete_sessions=Callback::new(move |ids: Vec<String>| {
+                ui_confirm.set(Some(UiConfirm::DeleteSessions(ids)));
+            })
             open_session_actions=Callback::new(move |(ev, id, title, pinned): (web_sys::MouseEvent, String, String, bool)| {
                 ctx_menu.set(Some(context_menu::session_menu(
                     ev.client_x() as f64,
@@ -8419,6 +8377,7 @@ fn App() -> impl IntoView {
                 )));
             })
             open_capabilities=Callback::new(open_capabilities)
+            open_issue_report=Callback::new(start_issue_report)
             open_settings=Callback::new(open_settings)
             on_sidebar_resize_start=Callback::new(on_sidebar_resize_start)
         />
@@ -8427,33 +8386,22 @@ fn App() -> impl IntoView {
         <div class="workspace-main">
         <main class="center" class:split=move || center_split_on.get()>
             <div class="topbar">
-                {move || (!show_sidebar.get()).then(|| view! {
+                <div class="scratch-topbar">
+                    <span class="scratch-title">{move || t(locale.get(), "scratch.title")}</span>
+                    <button type="button" class="icon-btn scratch-close"
+                        title=move || t(locale.get(), "scratch.close")
+                        aria-label=move || t(locale.get(), "scratch.close")
+                        on:click=move |_| close_scratch.call(())>
+                        {compose_icon("close")}
+                    </button>
+                </div>
+                {move || (!scratch_open.get() && !show_sidebar.get()).then(|| view! {
                     <button class="icon-btn" title=move || t(locale.get(), "sidebar.show") on:click=move |_| show_sidebar.set(true)>{compose_icon("chevron")}</button>
                 })}
                 <div class="center-tabs" role="tablist">
                     <button type="button" class="center-tab" class:active=move || center_file.get().is_none()
                         on:click=move |_| center_file.set(None)>
-                        <span class="center-tab-label">{move || {
-                            let loc = locale.get();
-                            if let Some(id) = active_session.get() {
-                                if let Some(s) = sessions.get().iter().find(|s| s.id == id) {
-                                    let clean = user_message_presentation(&s.title).body;
-                                    let title = clean.trim();
-                                    if !title.is_empty() { return clean; }
-                                }
-                            }
-                            items.get().iter().find_map(|i| match i {
-                                ChatItem::User(msg) => {
-                                    let clean = user_message_presentation(msg).body;
-                                    let t = clean.trim();
-                                    if t.is_empty() { None }
-                                    else if t.chars().count() > 48 {
-                                        Some(format!("{}…", t.chars().take(48).collect::<String>()))
-                                    } else { Some(t.to_string()) }
-                                }
-                                _ => None,
-                            }).unwrap_or_else(|| i18n::t(loc, "center.new_session").into())
-                        }}</span>
+                        <span class="center-tab-label">{move || center_conversation_title.get()}</span>
                     </button>
                     <For
                         each=move || center_files.get()
@@ -8487,20 +8435,38 @@ fn App() -> impl IntoView {
                         }
                     />
                 </div>
-                {move || session_specialist.get().map(|s| view! { <span class="session-specialist">{s.name}</span> })}
-                {move || if needs_api_key.get() {
-                    view! {
-                        <span class="hint hint-action">
-                            {move || t(locale.get(), "err.no_api_key")}" "
-                            <button type="button" class="link-inline" on:click=move |_| open_settings_fn(Some("models".into()))>
-                                {move || t(locale.get(), "status.open_settings")}
-                            </button>
-                        </span>
-                    }.into_view()
-                } else {
-                    view! { <span class="hint">{move || status.get()}</span> }.into_view()
+                {move || session_specialist.get().map(|s| view! {
+                    <span class="session-specialist" title=s.name.clone()>{s.name}</span>
+                })}
+                {move || {
+                    if needs_api_key.get() {
+                        Some(view! {
+                            <span class="hint hint-action">
+                                {move || t(locale.get(), "err.no_api_key")}" "
+                                <button type="button" class="link-inline" on:click=move |_| open_settings_fn(Some("models".into()))>
+                                    {move || t(locale.get(), "status.open_settings")}
+                                </button>
+                            </span>
+                        }.into_view())
+                    } else if compaction_active.get() {
+                        Some(view! {
+                            <div class="context-compaction-live" role="status" data-testid="context-compaction-live">
+                                <span class="context-compaction-spectrum" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+                                <span class="context-compaction-live-copy">
+                                    <strong>{move || t(locale.get(), "chat.compacting_title")}</strong>
+                                    <span>{move || t(locale.get(), "chat.compacting_note")}</span>
+                                </span>
+                            </div>
+                        }.into_view())
+                    } else {
+                        let s = status.get();
+                        (!s.is_empty()).then(|| {
+                            view! { <span class="hint" title=s.clone()>{s}</span> }.into_view()
+                        })
+                    }
                 }}
                 <div class="spacer"></div>
+                <div class="topbar-actions">
                 <div class="inbox-wrap">
                     <button class="icon-btn"
                         class:active=move || inbox_open.get()
@@ -8550,6 +8516,7 @@ fn App() -> impl IntoView {
                 </div>
                 <button class="icon-btn" title=move || t(locale.get(), "contexts.open_terminal")
                     class:active=move || terminal_panel_open.get()
+                    disabled=move || scratch_open.get()
                     on:click=move |_| {
                         if terminal_sessions.get_untracked().is_empty() {
                             open_terminal_for_context.call("local".into());
@@ -8566,6 +8533,7 @@ fn App() -> impl IntoView {
                     }>{compose_icon("terminal")}</button>
                 <button class="icon-btn" title=move || t(locale.get(), "center.toggle_panel")
                     class:active=move || show_right.get()
+                    disabled=move || scratch_open.get()
                     on:click=move |_| {
                         show_right.update(|open| {
                             if *open {
@@ -8579,6 +8547,7 @@ fn App() -> impl IntoView {
                             }
                         });
                     }><span class="gi panel"></span></button>
+                </div>
             </div>
 
             {move || center_file.get().and_then(|path| {
@@ -8777,14 +8746,21 @@ fn App() -> impl IntoView {
                 }
             })}
             {move || selection_popup.get().map(|(text, source, x, y)| {
+                let x = selection_popup_x(x);
+                let y = selection_popup_y(y);
                 let quote = text.clone();
                 let quote_source = source.clone();
                 let quote_source_for_click = quote_source.clone();
                 let side_quote = text.clone();
                 let side_quote_source = source.clone();
                 let explain = text.clone();
+                let ask_quote = text.clone();
+                let ask_quote_source = source.clone();
+                let ask_explain = text.clone();
                 let annotate_text = text.clone();
                 let annotate_source = source.clone();
+                let action_selection = text.clone();
+                let action_source = source.clone();
                 // Only chat-transcript selections (no source path) can be saved
                 // as a highlight; file-preview selections have their own actions.
                 let star_text = source.is_none().then(|| text.clone());
@@ -8853,6 +8829,29 @@ fn App() -> impl IntoView {
                                 </button>
                             }
                         })}
+                        {quick_actions.get().into_iter()
+                            .filter(|action| action.enabled && action.context == "selection")
+                            .map(|action| {
+                            let action_id = action.id.clone();
+                            let selection = action_selection.clone();
+                            let source = action_source.clone();
+                            let label = quick_action_label(locale.get(), &action);
+                            view! {
+                                <button type="button" class="selection-popup-btn"
+                                    data-quick-action=action.id
+                                    title=action.description
+                                    on:click=move |_| {
+                                        run_quick_action.call((
+                                            action_id.clone(),
+                                            selection.clone(),
+                                            source.clone(),
+                                        ));
+                                    }>
+                                    {compose_icon(&action.icon)}
+                                    <span>{label}</span>
+                                </button>
+                            }
+                            }).collect_view()}
                         <button type="button" class="selection-popup-btn"
                             on:click=move |_| {
                                 composer_quotes.update(|items| items.push(
@@ -8915,6 +8914,40 @@ fn App() -> impl IntoView {
                             }>
                             {compose_icon("chat")}
                             <span>{t(locale.get(), "selection.explain")}</span>
+                        </button>
+                        <button type="button" class="selection-popup-btn"
+                            on:click=move |_| {
+                                ask_agent_once_quotes.update(|items| items.push(
+                                    ComposerQuote::from_selection(
+                                        ask_quote.clone(),
+                                        ask_quote_source.clone(),
+                                    )
+                                ));
+                                selection_popup.set(None);
+                                clear_selection();
+                                ensure_right_tab(
+                                    RightTab::AskAgentOnce,
+                                    show_right,
+                                    open_right_tabs,
+                                    right_tab,
+                                );
+                                focus_element_soon(ASK_AGENT_ONCE_INPUT_ID);
+                            }>
+                            {compose_icon("branch")}
+                            <span>{t(locale.get(), "selection.quote_ask_agent_once")}</span>
+                        </button>
+                        <button type="button" class="selection-popup-btn"
+                            on:click=move |_| {
+                                selection_popup.set(None);
+                                clear_selection();
+                                send_ask_agent_once((
+                                    t(locale.get(), "selection.explain_prompt").into(),
+                                    vec![ComposerQuote::plain(ask_explain.clone())],
+                                    false,
+                                ));
+                            }>
+                            {compose_icon("branch")}
+                            <span>{t(locale.get(), "composer.ask_agent_once")}</span>
                         </button>
                         // Annotate → append the passage to reviews/<file>.md, which the
                         // agent reads back with its ordinary tools. Only offered when the
@@ -9032,50 +9065,43 @@ fn App() -> impl IntoView {
                     <For
                         each=move || {
                             use std::hash::{Hash, Hasher};
-                            let arts_fp = artifacts.with(|a| artifacts_fingerprint(a));
+                            let arts_fp = artifact_render_fingerprint.get();
                             let busy_now = busy.get();
-                            let native_session = active_acp_agent_id.get().is_none();
-                            let outline = conversation_outline.get();
-                            let user_offset = active_session
-                                .get()
-                                .and_then(|id| transcript_pages.get().get(&id).copied())
+                            // `load_session` deliberately swaps the visible rows before
+                            // publishing their session id. Carry the id in every keyed row
+                            // so that second update rebuilds callbacks which must target the
+                            // newly active session (notably background approval cards).
+                            let thread_session_id = active_session.get().unwrap_or_default();
+                            let user_offset = transcript_pages
+                                .with(|pages| pages.get(&thread_session_id).copied())
                                 .map_or(0, |page| page.user_offset);
                             let requested_start = if busy_now {
                                 usize::MAX
                             } else {
-                                active_session.get().and_then(|id| {
-                                    transcript_pages
-                                        .get()
-                                        .get(&id)
+                                transcript_pages.with(|pages| {
+                                    pages
+                                        .get(&thread_session_id)
                                         .map(|page| page.window_user_start)
-                                }).unwrap_or(usize::MAX)
+                                        .unwrap_or(usize::MAX)
+                                })
                             };
-                            // `with` avoids deep-cloning every message per flush;
-                            // only rows being built clone their item below.
-                            items.with(|list| {
+                            // Rows carry message indices, never cloned messages;
+                            // `children` clones lazily, so a flush only pays for
+                            // rows whose fingerprint key actually changed.
+                            conversation_outline.with(|outline| items.with(|list| {
                             // Queued user turns live after the active turn and
                             // must not make its process group look historical.
                             let queue_start = trailing_queue_start(list);
                             let last = queue_start.saturating_sub(1);
-                            let undo_index = (!busy_now
-                                && native_session
-                                && queue_start == list.len())
-                                .then(|| {
-                                    list.iter().enumerate().rev().find_map(|(index, item)| {
-                                        matches!(
-                                            item,
-                                            ChatItem::Assistant { text, .. }
-                                                if !text.trim().is_empty()
-                                                    && !text.starts_with("Error: ")
-                                        )
-                                        .then_some(index)
-                                    })
-                                })
-                                .flatten();
+                            let live_assistant_index = busy_now.then(|| {
+                                list[..queue_start]
+                                    .iter()
+                                    .rposition(|item| matches!(item, ChatItem::Assistant { .. }))
+                            }).flatten();
                             // Keep process layers separate while the turn runs;
                             // once complete, fold commentary + reasoning + tools
                             // into one activity summary before the final answer.
-                            let mut rows: Vec<(usize, u64, ThreadRow)> = Vec::new();
+                            let mut rows: Vec<(String, usize, bool, u64, ThreadRow)> = Vec::new();
                             let (window, _, _) = transcript_render_window(
                                 list,
                                 requested_start,
@@ -9086,33 +9112,43 @@ fn App() -> impl IntoView {
                                 if renders_nothing(&list[i]) { i += 1; continue; }
                                 if let Some(end) = completed_activity_end(list, i, busy_now) {
                                     let start = i;
-                                    let mut run: Vec<(usize, ChatItem)> = Vec::new();
+                                    let mut indices: Vec<usize> = Vec::new();
                                     for j in i..end {
                                         if is_turn_activity_at(list, j) {
-                                            run.push((j, list[j].clone()));
+                                            indices.push(j);
                                         }
                                     }
                                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                                    for (idx, it) in &run { (idx, it.fingerprint()).hash(&mut h); }
+                                    for idx in &indices { (idx, list[*idx].fingerprint()).hash(&mut h); }
                                     true.hash(&mut h);
-                                    let ui_indices = run
+                                    let ui_indices = indices
                                         .iter()
-                                        .map(|(index, _)| index.to_string())
+                                        .map(|index| index.to_string())
                                         .collect::<Vec<_>>()
                                         .join(" ");
-                                    let items_only = run.into_iter().map(|(_, item)| item).collect();
-                                    rows.push((start, h.finish(), ThreadRow::Activity {
-                                        items: items_only,
+                                    let user_index = list[..start]
+                                        .iter()
+                                        .filter(|item| matches!(item, ChatItem::User(_)))
+                                        .count()
+                                        .checked_sub(1)
+                                        .map(|index| index + user_offset);
+                                    let duration_ms = user_index
+                                        .and_then(|index| outline.iter().find(|entry| entry.user_index == index))
+                                        .and_then(|entry| turn_duration_ms(entry.sent_at, entry.response_at));
+                                    duration_ms.hash(&mut h);
+                                    rows.push((thread_session_id.clone(), start, false, h.finish(), ThreadRow::Activity {
+                                        indices,
                                         ui_indices,
+                                        duration_ms,
                                     }));
                                     i = end;
                                 } else if is_tool_activity(&list[i]) {
                                     let start = i;
-                                    let mut run: Vec<(usize, ChatItem)> = Vec::new();
+                                    let mut indices: Vec<usize> = Vec::new();
                                     let mut j = i;
                                     while j < window.end {
                                         if renders_nothing(&list[j]) { j += 1; continue; }
-                                        if is_tool_activity(&list[j]) { run.push((j, list[j].clone())); j += 1; }
+                                        if is_tool_activity(&list[j]) { indices.push(j); j += 1; }
                                         else { break; }
                                     }
                                     // Usage is metadata for the whole reply, not
@@ -9121,91 +9157,110 @@ fn App() -> impl IntoView {
                                         renders_nothing(item) || matches!(item, ChatItem::Usage { .. })
                                     }));
                                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                                    for (idx, it) in &run { (idx, it.fingerprint()).hash(&mut h); }
+                                    for idx in &indices { (idx, list[*idx].fingerprint()).hash(&mut h); }
                                     live.hash(&mut h);
-                                    let ui_indices = run
+                                    let ui_indices = indices
                                         .iter()
-                                        .map(|(index, _)| index.to_string())
+                                        .map(|index| index.to_string())
                                         .collect::<Vec<_>>()
                                         .join(" ");
-                                    let items_only: Vec<ChatItem> = run.into_iter().map(|(_, c)| c).collect();
-                                    rows.push((start, h.finish(), ThreadRow::Steps {
-                                        items: items_only,
+                                    rows.push((thread_session_id.clone(), start, false, h.finish(), ThreadRow::Steps {
+                                        indices,
                                         live,
                                         ui_indices,
                                     }));
                                     i = j;
                                 } else {
                                     let commentary = is_commentary_at(list, i);
-                                    // A text row can become commentary when the
-                                    // next tool event arrives. Keep streaming
-                                    // assistant rows lightweight so replacing
-                                    // one cannot strand async markdown effects
-                                    // under a disposed Leptos owner.
+                                    // A live assistant row keeps one stable owner while
+                                    // its Markdown prefix advances on a separate budget.
+                                    // A following tool turns it into settled commentary
+                                    // and deliberately remounts the compact row.
+                                    let streaming_assistant = live_assistant_index == Some(i)
+                                        && !commentary
+                                        && matches!(
+                                            &list[i],
+                                            ChatItem::Assistant { text, .. }
+                                                if !text.starts_with("Error: ")
+                                        );
                                     let compact_assistant = commentary
-                                        || (busy_now
-                                            && matches!(&list[i], ChatItem::Assistant { .. }));
-                                    let can_undo = !compact_assistant && undo_index == Some(i);
+                                        || live_assistant_index == Some(i);
                                     let timestamp = transcript_item_timestamp(
                                         list,
                                         i,
                                         user_offset,
                                         &outline,
                                     );
-                                    let mut fp = list[i].fingerprint();
+                                    let mut fp = if streaming_assistant {
+                                        0
+                                    } else {
+                                        list[i].fingerprint()
+                                    };
                                     // Assistant markdown embeds artifact chips (index + label).
-                                    if matches!(&list[i], ChatItem::Assistant { .. }) { fp ^= arts_fp; }
+                                    if !streaming_assistant
+                                        && matches!(&list[i], ChatItem::Assistant { .. })
+                                    {
+                                        fp ^= arts_fp;
+                                    }
                                     fp ^= (commentary as u64) << 63;
                                     fp ^= (compact_assistant as u64) << 62;
-                                    fp ^= (can_undo as u64) << 61;
                                     fp ^= timestamp.unwrap_or_default() as u64;
-                                    rows.push((i, fp, ThreadRow::Item {
+                                    rows.push((thread_session_id.clone(), i, streaming_assistant, fp, ThreadRow::Item {
                                         i,
-                                        item: list[i].clone(),
                                         timestamp,
                                         commentary,
                                         compact_assistant,
-                                        can_undo,
+                                        streaming_assistant,
                                     }));
                                     i += 1;
                                 }
                             }
                             rows
-                            })
+                            }))
                         }
-                        key=|(start, fp, _)| (*start, *fp)
-                        children=move |(start, _, row)| {
+                        key=|(session_id, start, streaming, fp, _)| {
+                            (session_id.clone(), *start, *streaming, *fp)
+                        }
+                        children=move |(session_id, start, _, _, row)| {
                             match row {
                                 ThreadRow::Item {
                                     i,
-                                    item,
                                     timestamp,
                                     commentary,
                                     compact_assistant,
-                                    can_undo,
+                                    streaming_assistant,
                                 } => {
-                                    let arts = artifacts.get_untracked();
-                                    let sid = active_session.get().unwrap_or_default();
+                                    // Rebuilt only when the fingerprint key changed,
+                                    // so this is the one clone that actually pays off.
+                                    let item = items.with_untracked(|list| list[i].clone());
+                                    let arts = if matches!(&item, ChatItem::Assistant { .. })
+                                        && !compact_assistant
+                                    {
+                                        artifacts.get_untracked()
+                                    } else {
+                                        Vec::new()
+                                    };
                                     let on_resume = Callback::new(resume_turn);
                                     let class = if commentary {
                                         "msg assistant commentary"
                                     } else {
                                         class_for(&item)
                                     };
-                                    let user_index =
-                                        user_turn_index(&items.get_untracked(), i).map(|index| {
+                                    let user_index = items
+                                        .with_untracked(|rows| user_turn_index(rows, i))
+                                        .map(|index| {
                                             index
-                                                + active_session
-                                                    .get_untracked()
-                                                    .and_then(|id| {
-                                                        transcript_pages.with_untracked(|pages| {
-                                                            pages.get(&id).copied()
-                                                        })
+                                                + transcript_pages
+                                                    .with_untracked(|pages| {
+                                                        pages.get(&session_id).copied()
                                                     })
                                                     .map_or(0, |page| page.user_offset)
                                         });
                                     let data_user_index =
                                         user_index.map(|index| index.to_string());
+                                    let can_undo = Signal::derive(move || {
+                                        !compact_assistant && undo_assistant_index.get() == Some(i)
+                                    });
                                     view! {
                                         <div class=class
                                             class:outline-target=move || user_index.is_some_and(|index| {
@@ -9213,42 +9268,56 @@ fn App() -> impl IntoView {
                                             })
                                             data-ui-index=i.to_string()
                                             data-user-index=data_user_index>
-                                            {render_item(
-                                                i, &item, timestamp, &arts, on_artifact_select, on_file_link,
-                                                run_records, busy.read_only(), compact_assistant, active_acp_agent_id.get().is_none(), can_undo, edit_message, branch_message, undo_message, sid,
-                                                respond_confirm, on_resume, on_queue,
-                                                plan_mode_active, plan_compat, on_plan_decision,
-                                                on_question_answer, jump_to_review_message,
-                                            )}
+                                            {if streaming_assistant {
+                                                view! {
+                                                    <StreamingAssistantMessage
+                                                        items=items
+                                                        source_item=i
+                                                        on_artifact=on_artifact_select
+                                                        on_file=on_file_link
+                                                    />
+                                                }.into_view()
+                                            } else {
+                                                render_item(
+                                                    i, &item, timestamp, &arts, on_artifact_select, on_file_link,
+                                                    run_records, run_clock.read_only(), busy.read_only(), compact_assistant, active_acp_agent_id.get().is_none(), can_undo, edit_message, branch_message, undo_message, session_id,
+                                                    request_session_review, respond_confirm, on_resume, on_queue,
+                                                    step_disclosure_state,
+                                                    plan_mode_active, plan_compat, on_plan_decision,
+                                                    on_question_answer, jump_to_review_message,
+                                                ).into_view()
+                                            }}
                                         </div>
                                     }.into_view()
                                 }
-                                ThreadRow::Steps { items, live, ui_indices } => {
-                                    let sid = active_session.get().unwrap_or_default();
+                                ThreadRow::Steps { indices, live, ui_indices } => {
                                     // ponytail: position-keyed; move to stable
                                     // row ids if mid-list edits ever shift groups.
-                                    let group_id = format!("{sid}:steps:{start}");
+                                    let group_id = format!("{session_id}:steps:{start}");
                                     view! {
                                         <div class="steps-wrap" data-ui-indices=ui_indices>{
                                             render_steps_group(
+                                                indices,
                                                 items,
                                                 live,
                                                 false,
+                                                None,
                                                 group_id,
                                                 step_disclosure_state,
                                             )
                                         }</div>
                                     }.into_view()
                                 },
-                                ThreadRow::Activity { items, ui_indices } => {
-                                    let sid = active_session.get().unwrap_or_default();
-                                    let group_id = format!("{sid}:activity:{start}");
+                                ThreadRow::Activity { indices, ui_indices, duration_ms } => {
+                                    let group_id = format!("{session_id}:activity:{start}");
                                     view! {
                                         <div class="steps-wrap" data-ui-indices=ui_indices>{
                                             render_steps_group(
+                                                indices,
                                                 items,
                                                 false,
                                                 true,
+                                                duration_ms,
                                                 group_id,
                                                 step_disclosure_state,
                                             )
@@ -9258,6 +9327,73 @@ fn App() -> impl IntoView {
                             }
                         }
                     />
+                    {move || active_session.get().and_then(|frame_id| {
+                        follow_up_questions.with(|all| all.get(&frame_id).cloned()).map(|questions| {
+                            let close_frame_id = frame_id.clone();
+                            view! {
+                                <section class="follow-up-questions" data-testid="follow-up-questions">
+                                    <div class="follow-up-questions-head">
+                                        <span>{move || compose_icon("review")}</span>
+                                        <strong>{move || t(locale.get(), "follow_up.title")}</strong>
+                                        <button type="button" class="follow-up-close"
+                                            title=move || t(locale.get(), "follow_up.close")
+                                            aria-label=move || t(locale.get(), "follow_up.close")
+                                            on:click=move |_| follow_up_questions.update(|all| {
+                                                all.remove(&close_frame_id);
+                                            })>
+                                            {compose_icon("chevron-down")}
+                                        </button>
+                                    </div>
+                                    <div class="follow-up-options">
+                                        {questions.into_iter().map(|question| {
+                                            let selected = question.clone();
+                                            view! {
+                                                <button type="button" on:click=move |_| {
+                                                    input.set(selected.clone());
+                                                    focus_composer();
+                                                }>
+                                                    <span aria-hidden="true">"↳"</span>
+                                                    <span>{question}</span>
+                                                </button>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                </section>
+                            }
+                        })
+                    })}
+                    {move || {
+                        let Some(frame_id) = active_session.get() else {
+                            return Vec::<View>::new().into_view();
+                        };
+                        let monitored = monitored_run_ids.get();
+                        let now = js_sys::Date::now() as i64 / 1000;
+                        run_records.with(|runs| runs
+                            .iter()
+                            .filter(|run| run.frame_id.as_deref() == Some(frame_id.as_str()))
+                            .filter(|run| !monitored.contains(&run.id))
+                            .filter(|run| {
+                                matches!(run.status.as_str(), "submitted" | "running" | "cancelling")
+                                    || run.ended_at.is_some_and(|ended| now.saturating_sub(ended) <= 60)
+                            })
+                            .map(|run| {
+                                let run_id = run.id.clone();
+                                view! {
+                                    <div class="tool-wrap run-monitor-wrap auto-run-monitor"
+                                        data-testid="auto-run-monitor">
+                                        <RunMonitorCard
+                                            run_id=run_id
+                                            runs=run_records
+                                            clock=run_clock.read_only()
+                                            tool_ok=None
+                                            tool_output=String::new()
+                                        />
+                                    </div>
+                                }
+                            })
+                            .collect_view()
+                            .into_view())
+                    }}
                     {move || (!busy.get()).then(|| active_session.get()).flatten().and_then(|id| {
                         transcript_pages.get().get(&id).copied().and_then(|page| {
                             let (_, start, total) = items.with(|rows| {
@@ -9319,18 +9455,9 @@ fn App() -> impl IntoView {
                                             if !busy.get() {
                                                 return false;
                                             }
-                                            let offset = active_session
+                                            !loaded_conversation_user_range
                                                 .get()
-                                                .and_then(|id| transcript_pages
-                                                    .get()
-                                                    .get(&id)
-                                                    .copied())
-                                                .map_or(0, |page| page.user_offset);
-                                            !conversation_outline_target_is_loaded(
-                                                &items.get(),
-                                                offset,
-                                                target,
-                                            )
+                                                .contains(&target)
                                         }
                                         on:click=move |_| {
                                             jump_to_conversation_outline.call((target, before_seq));
@@ -9437,7 +9564,15 @@ fn App() -> impl IntoView {
                     <div class="transfer-tray" aria-live="polite">
                         {transfers.into_iter().map(|(run, progress)| {
                             let run_id = run.id.clone();
-                            let cancellable = matches!(run.status.as_str(), "submitted" | "running");
+                            let cancellable = matches!(
+                                run.status.as_str(),
+                                "submitted" | "running" | "cancelling"
+                            );
+                            let cancel_label = if run.status == "cancelling" {
+                                t(locale.get(), "runs.force_cancel")
+                            } else {
+                                t(locale.get(), "runs.cancel")
+                            };
                             let direction = progress.direction.clone();
                             let icon = match direction.as_str() {
                                 "download" => "↓",
@@ -9450,10 +9585,12 @@ fn App() -> impl IntoView {
                                         <span class="transfer-card-icon">{icon}</span>
                                         <strong>{run.title}</strong>
                                         <span>{run.context_id}</span>
-                                        {cancellable.then(|| view! {
+                                        {cancellable.then(|| {
+                                            let tip = cancel_label.clone();
+                                            view! {
                                             <button type="button" class="icon-btn transfer-cancel"
-                                                title=t(locale.get(), "runs.cancel")
-                                                aria-label=t(locale.get(), "runs.cancel")
+                                                title=tip.clone()
+                                                aria-label=tip
                                                 on:click=move |_| {
                                                     let run_id = run_id.clone();
                                                     spawn_local(async move {
@@ -9462,6 +9599,7 @@ fn App() -> impl IntoView {
                                                         refresh_runs(run_records, locale);
                                                     });
                                                 }>{compose_icon("close")}</button>
+                                            }
                                         })}
                                     </div>
                                     {run_progress_meter(progress, locale.get())}
@@ -9698,7 +9836,7 @@ fn App() -> impl IntoView {
                             let title = match mode {
                                 ComposerPickerMode::Artifact => "composer.ref_artifacts",
                                 ComposerPickerMode::Session => "composer.ref_sessions",
-                                ComposerPickerMode::Skill => "composer.ref_skills",
+                                ComposerPickerMode::Skill => "composer.ref_slash",
                             };
                             view! {
                                 <div class="mention-backdrop" on:mousedown=move |_| picker_mode.set(None)></div>
@@ -9729,6 +9867,11 @@ fn App() -> impl IntoView {
                                                 "folder",
                                             ),
                                             ComposerPickerItem::Skill(s) => (s.name, s.description, "skill"),
+                                            ComposerPickerItem::Workflow(workflow) => (
+                                                workflow.name,
+                                                workflow.description,
+                                                "branch",
+                                            ),
                                             ComposerPickerItem::Context { id, label } => (label, id, "server"),
                                             ComposerPickerItem::Runtime { context_id, context_label, language } => (
                                                 format!("{} runtime", language_display(&language)),
@@ -9855,7 +9998,7 @@ fn App() -> impl IntoView {
                                 {compose_icon("controls")}
                             </button>
                             {move || agent_menu_open.get().then(|| {
-                                let locked = items.with(|rows| !rows.is_empty());
+                                let locked = session_has_items.get();
                                 view! {
                                 <div class="compose-backdrop" on:click=move |_| {
                                     agent_menu_open.set(false);
@@ -9950,6 +10093,57 @@ fn App() -> impl IntoView {
                                             </label>
                                         })
                                     }}
+                                    <label class="agent-menu-row"
+                                        title=move || t(locale.get(), "full_permission.confirm_body")>
+                                        <span>{move || t(locale.get(), "composer.full_permission")}</span>
+                                        <span class="toggle agent-menu-toggle">
+                                            <input type="checkbox"
+                                                data-testid="full-permission-toggle"
+                                                prop:checked=move || full_permission_enabled.get()
+                                                disabled=move || full_permission_busy.get()
+                                                on:change=move |event| {
+                                                    let enabled = event_target_checked(&event);
+                                                    if enabled {
+                                                        // The mode is not active until the warning
+                                                        // is confirmed. Keep the underlying input in
+                                                        // sync while the modal is open.
+                                                        if let Some(target) = event.target() {
+                                                            if let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>() {
+                                                                input.set_checked(false);
+                                                            }
+                                                        }
+                                                        ui_confirm.set(Some(UiConfirm::EnableFullPermission));
+                                                        return;
+                                                    }
+                                                    let Some(session_id) = active_session.get_untracked() else {
+                                                        full_permission_enabled.set(false);
+                                                        return;
+                                                    };
+                                                    full_permission_enabled.set(false);
+                                                    full_permission_busy.set(true);
+                                                    let loc = locale.get_untracked();
+                                                    spawn_local(async move {
+                                                        let args = to_value(&serde_json::json!({
+                                                            "sessionId": session_id.clone(),
+                                                            "enabled": false,
+                                                        })).unwrap();
+                                                        let disabled = invoke_checked("set_session_full_permission", args)
+                                                            .await
+                                                            .ok()
+                                                            .and_then(|value| value.as_bool())
+                                                            == Some(false);
+                                                        if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
+                                                            full_permission_enabled.set(!disabled);
+                                                        }
+                                                        full_permission_busy.set(false);
+                                                        if disabled {
+                                                            show_toast(&t(loc, "full_permission.disabled"));
+                                                        }
+                                                    });
+                                                } />
+                                            <span class="toggle-track" aria-hidden="true"></span>
+                                        </span>
+                                    </label>
                                     <label class="agent-menu-row">
                                         <span>{move || t(locale.get(), "composer.delegation")}</span>
                                         <span class="toggle agent-menu-toggle">
@@ -10794,8 +10988,11 @@ fn App() -> impl IntoView {
                                             disabled=move || side_chat_busy.get()
                                             on:click=move |_| {
                                                 send_mode_menu_open.set(false);
-                                                let q = message_with_attachments(&input.get(), &attachment_paths(&attachments.get()));
-                                                if q.trim().is_empty() {
+                                                let question = message_with_attachments(
+                                                    &input.get(),
+                                                    &attachment_paths(&attachments.get()),
+                                                );
+                                                if question.trim().is_empty() {
                                                     ensure_right_tab(
                                                         RightTab::SideChat,
                                                         show_right,
@@ -10805,11 +11002,32 @@ fn App() -> impl IntoView {
                                                 } else {
                                                     input.set(String::new());
                                                     attachments.set(vec![]);
-                                                    send_side_chat((q, vec![], false));
+                                                    send_side_chat((question, vec![], false));
                                                 }
                                             }>
                                             <span class="compose-item-icon">{compose_icon("chat")}</span>
                                             <span>{move || t(locale.get(), "composer.side_chat")}</span>
+                                        </button>
+                                        <button type="button" class="send-mode-item"
+                                            disabled=move || ask_agent_once_busy.get()
+                                            on:click=move |_| {
+                                                send_mode_menu_open.set(false);
+                                                let q = message_with_attachments(&input.get(), &attachment_paths(&attachments.get()));
+                                                if q.trim().is_empty() {
+                                                    ensure_right_tab(
+                                                        RightTab::AskAgentOnce,
+                                                        show_right,
+                                                        open_right_tabs,
+                                                        right_tab,
+                                                    );
+                                                } else {
+                                                    input.set(String::new());
+                                                    attachments.set(vec![]);
+                                                    send_ask_agent_once((q, vec![], false));
+                                                }
+                                            }>
+                                            <span class="compose-item-icon">{compose_icon("chat")}</span>
+                                            <span>{move || t(locale.get(), "composer.ask_agent_once")}</span>
                                         </button>
                                         <button type="button" class="send-mode-item"
                                             on:click=move |_| {
@@ -10824,22 +11042,154 @@ fn App() -> impl IntoView {
                             </div>
                         </div>
                     </div>
-                    <div class="composer-hint">{move || {
-                        if send_with_modifier.get() {
-                            tf(
-                                locale.get(),
-                                "composer.hint_modifier",
-                                &[("modifier", if is_mac() { "Cmd" } else { "Ctrl" })],
-                            )
-                        } else {
-                            t(locale.get(), "composer.hint").into()
-                        }
-                    }}</div>
+                    <div class="composer-footer">
+                        <div class="composer-hint">{move || {
+                            if send_with_modifier.get() {
+                                tf(
+                                    locale.get(),
+                                    "composer.hint_modifier",
+                                    &[("modifier", if is_mac() { "Cmd" } else { "Ctrl" })],
+                                )
+                            } else {
+                                t(locale.get(), "composer.hint").into()
+                            }
+                        }}</div>
+                        {move || active_context_usage.get().map(|snapshot| {
+                            let pct = context_percent(snapshot.used, snapshot.max);
+                            let panel_snapshot = snapshot.clone();
+                            view! {
+                                <div class="context-usage-wrap">
+                                    <button type="button" class="context-usage-trigger"
+                                        data-testid="context-usage-trigger"
+                                        title=move || t(locale.get(), "context_usage.open")
+                                        aria-label=move || t(locale.get(), "context_usage.open")
+                                        aria-expanded=move || context_usage_open.get().to_string()
+                                        aria-controls="context-usage-panel"
+                                        on:click=move |event| {
+                                            event.stop_propagation();
+                                            let opening = !context_usage_open.get_untracked();
+                                            context_usage_open.set(opening);
+                                            if opening && active_acp_agent_id.get_untracked().is_none()
+                                                && context_usage_details.get_untracked().is_none()
+                                            {
+                                                if let Some(session_id) = active_session.get_untracked() {
+                                                    spawn_local(async move {
+                                                        let arg = to_value(&serde_json::json!({
+                                                            "sessionId": session_id,
+                                                        })).unwrap();
+                                                        if let Ok(value) = invoke_checked("get_context_usage_details", arg).await {
+                                                            if let Ok(details) = from_value::<ContextUsageDetails>(value) {
+                                                                context_usage_details.set(Some(details));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }>
+                                        {compose_icon("gauge")}
+                                        <span>{format!("{pct}%")}</span>
+                                    </button>
+                                    {move || context_usage_open.get().then(|| {
+                                        let snapshot = panel_snapshot.clone();
+                                        let loc = locale.get();
+                                        let pct = context_percent(snapshot.used, snapshot.max);
+                                        let used = fmt_context_tokens(snapshot.used);
+                                        let total = if snapshot.max == 0 {
+                                            tf(loc, "context_usage.total_used", &[("used", &used)])
+                                        } else {
+                                            let max = fmt_context_limit(snapshot.max);
+                                            tf(
+                                                loc,
+                                                if snapshot.estimated {
+                                                    "context_usage.total_estimated"
+                                                } else {
+                                                    "context_usage.total_exact"
+                                                },
+                                                &[("used", &used), ("max", &max)],
+                                            )
+                                        };
+                                        let rows = context_usage_rows(&snapshot, loc);
+                                        let segments = rows.clone();
+                                        let denominator = snapshot.max.max(snapshot.used).max(1);
+                                        view! {
+                                            <div class="context-usage-backdrop"
+                                                aria-hidden="true"
+                                                on:click=move |_| context_usage_open.set(false)></div>
+                                            <section id="context-usage-panel" class="context-usage-panel"
+                                                data-testid="context-usage-panel"
+                                                role="dialog" aria-modal="true"
+                                                aria-labelledby="context-usage-title"
+                                                on:click=|event| event.stop_propagation()>
+                                                <div class="context-usage-head">
+                                                    <h2 id="context-usage-title">{t(loc, "context_usage.title")}</h2>
+                                                    <button type="button" class="context-usage-close"
+                                                        title=t(loc, "context_usage.close")
+                                                        aria-label=t(loc, "context_usage.close")
+                                                        on:click=move |_| context_usage_open.set(false)>
+                                                        {compose_icon("close")}
+                                                    </button>
+                                                </div>
+                                                <div class="context-usage-summary">
+                                                    <span>{tf(loc, "context_usage.full", &[("pct", &pct.to_string())])}</span>
+                                                    <span>{total}</span>
+                                                </div>
+                                                <div class="context-usage-bar" role="img"
+                                                    aria-label=tf(loc, "context_usage.full", &[("pct", &pct.to_string())])>
+                                                    {segments.into_iter().filter(|row| row.tokens > 0).map(|row| {
+                                                        let width = row.tokens as f64 * 100.0 / denominator as f64;
+                                                        view! {
+                                                            <span class=format!("context-usage-segment {}", row.color)
+                                                                style=format!("width:{width:.4}%")></span>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                                <div class="context-usage-list">
+                                                    {rows.into_iter().map(|row| {
+                                                        let expandable = row.color != "conversation";
+                                                        let color = row.color.to_string();
+                                                        let detail_color = color.clone();
+                                                        let open_color = color.clone();
+                                                        view! {
+                                                            <div class="context-usage-item">
+                                                                <button type="button" class="context-usage-row"
+                                                                    class:expandable=expandable
+                                                                    disabled=!expandable
+                                                                    aria-expanded=move || (expandable && context_usage_detail_open.get().as_deref() == Some(open_color.as_str())).to_string()
+                                                                    on:click=move |_| {
+                                                                        if expandable {
+                                                                            context_usage_detail_open.update(|active| {
+                                                                                *active = (active.as_deref() != Some(color.as_str())).then(|| color.clone());
+                                                                            });
+                                                                        }
+                                                                    }>
+                                                                    <span class=format!("context-usage-swatch {}", row.color)
+                                                                        aria-hidden="true"></span>
+                                                                    <span class="context-usage-label">{row.label}</span>
+                                                                    <span class="context-usage-value">{fmt_context_tokens(row.tokens)}</span>
+                                                                    {expandable.then(|| view! { <span class="context-usage-chevron">{"⌄"}</span> })}
+                                                                </button>
+                                                                {move || (context_usage_detail_open.get().as_deref() == Some(detail_color.as_str())).then(|| {
+                                                                    let content = context_usage_details.get()
+                                                                        .map(|details| context_usage_detail_text(&details, &detail_color))
+                                                                        .unwrap_or_else(|| t(locale.get(), "context_usage.loading").into());
+                                                                    view! { <pre class="context-usage-detail">{content}</pre> }
+                                                                })}
+                                                            </div>
+                                                        }
+                                                    }).collect_view()}
+                                                </div>
+                                            </section>
+                                        }
+                                    })}
+                                </div>
+                            }
+                        })}
+                    </div>
                 </div>
             </div>
         </main>
 
-        {move || show_right.get().then(|| view! {
+        {move || (show_right.get() && !scratch_open.get()).then(|| view! {
             <div class="resizer" on:mousedown=on_resize_start></div>
             <button type="button" class="rightpane-backdrop"
                 aria-label=move || t(locale.get(), "right.close")
@@ -10855,10 +11205,10 @@ fn App() -> impl IntoView {
                         {move || {
                             let loc = locale.get();
                             let active = right_tab.get();
-                            let art_n = artifacts.get().len();
-                            let notebook_n = notebook_cells.get().len();
-                            let prov_n = items.get().iter().filter(|i| matches!(i, ChatItem::Tool { .. })).count();
-                            let highlight_n = session_highlight_count(active_session.get(), &library_items.get());
+                            let art_n = artifact_count.get();
+                            let notebook_n = notebook_count.get();
+                            let prov_n = provenance_count.get();
+                            let highlight_n = highlight_count.get();
                             open_right_tabs.get().into_iter().map(|tab| {
                                 let label = match tab {
                                     RightTab::Artifacts => tab_count(loc, "right.artifacts", art_n),
@@ -10869,6 +11219,7 @@ fn App() -> impl IntoView {
                                     RightTab::File => t(loc, "right.file").into(),
                                     RightTab::Hosts => t(loc, "contexts.title").into(),
                                     RightTab::SideChat => t(loc, "sidechat.title").into(),
+                                    RightTab::AskAgentOnce => t(loc, "ask_agent_once.title").into(),
                                 };
                                 let is_active = active == tab;
                                 view! {
@@ -10965,10 +11316,10 @@ fn App() -> impl IntoView {
                                 {move || {
                                     let loc = locale.get();
                                     let open = open_right_tabs.get();
-                                    let art_n = artifacts.get().len();
-                                    let notebook_n = notebook_cells.get().len();
-                                    let prov_n = items.get().iter().filter(|i| matches!(i, ChatItem::Tool { .. })).count();
-                                    let highlight_n = session_highlight_count(active_session.get(), &library_items.get());
+                                    let art_n = artifact_count.get();
+                                    let notebook_n = notebook_count.get();
+                                    let prov_n = provenance_count.get();
+                                    let highlight_n = highlight_count.get();
                                     ALL_RIGHT_TABS.iter().copied().map(|tab| {
                                         let label = match tab {
                                             RightTab::Artifacts => tab_count(loc, "right.artifacts", art_n),
@@ -10979,6 +11330,7 @@ fn App() -> impl IntoView {
                                             RightTab::File => t(loc, "right.file").into(),
                                             RightTab::Hosts => t(loc, "contexts.title").into(),
                                             RightTab::SideChat => t(loc, "sidechat.title").into(),
+                                            RightTab::AskAgentOnce => t(loc, "ask_agent_once.title").into(),
                                         };
                                         let is_open = open.contains(&tab);
                                         view! {
@@ -11050,7 +11402,11 @@ fn App() -> impl IntoView {
                                 // resetting its scroll to the top (#25). Selection is
                                 // isolated to the `.active` class and the nested `.rp-view`
                                 // closure below, so the scroll container is preserved.
-                                let groups = group_artifact_indices(&arts);
+                                let project_root = project_info
+                                    .get()
+                                    .map(|project| project.root)
+                                    .unwrap_or_default();
+                                let groups = group_artifact_indices(&arts, &project_root);
                                 let tile_groups = groups.into_iter().map(|(key, indices)| {
                                     let label = artifact_group_label(&key, loc);
                                     let count = indices.len();
@@ -11070,8 +11426,16 @@ fn App() -> impl IntoView {
                                         let file_click = file.clone();
                                         let context_path = file.as_ref().map(|(path, _)| path.clone()).unwrap_or_default();
                                         let name_click = name.clone();
+                                        let publication_source = db_artifacts.get().iter()
+                                            .find(|artifact| artifact.id == a.id)
+                                            .map(|artifact| PublicationEvidenceSource {
+                                                kind: "artifact",
+                                                id: artifact.id.clone(),
+                                                label: artifact.name.clone(),
+                                            });
                                         let tools = file.map(|(path, fkind)| {
                                         let (dl, vn) = (path.clone(), name.clone());
+                                        let publication_source = publication_source.clone();
                                         view! {
                                             <div class="rp-tile-tools">
                                                 <button type="button" class="rp-tile-tool"
@@ -11091,6 +11455,7 @@ fn App() -> impl IntoView {
                                                 let (p, n, k) = (path.clone(), vn.clone(), fkind.clone());
                                                 let (mv, sp, dw) = (p.clone(), p.clone(), p.clone());
                                                 let rv = p.clone();
+                                                let at = p.clone();
                                                 let oc = CenterFileTab::new(p.clone(), n.clone(), k.clone());
                                                 let (mvn, mvk) = (n.clone(), k.clone());
                                                 view! {
@@ -11114,6 +11479,13 @@ fn App() -> impl IntoView {
                                                         <button type="button" class="rp-tile-menu-item"
                                                             on:click=move |_| {
                                                                 artifact_menu.set(None);
+                                                                let _ = attach_ready_path(attachments, at.clone());
+                                                                focus_composer();
+                                                            }>
+                                                            {move || t(locale.get(), "ctx.attach_file")}</button>
+                                                        <button type="button" class="rp-tile-menu-item"
+                                                            on:click=move |_| {
+                                                                artifact_menu.set(None);
                                                                 reveal_in_files(&sp, file_source, file_cwd, file_query, file_entries, show_right, open_right_tabs, right_tab);
                                                             }>
                                                             {move || t(locale.get(), "artifact.reveal_in_files")}</button>
@@ -11128,6 +11500,16 @@ fn App() -> impl IntoView {
                                                                 );
                                                             }>
                                                             {move || t(locale.get(), "artifact.provenance")}</button>
+                                                        {publication_source.clone().map(|source| view! {
+                                                            <button type="button" class="rp-tile-menu-item"
+                                                                on:click=move |_| {
+                                                                    artifact_menu.set(None);
+                                                                    publication_binding_source.set(Some(source.clone()));
+                                                                    show_publication_workspace.set(true);
+                                                                }>
+                                                                {move || t(locale.get(), "publication.use")}
+                                                            </button>
+                                                        })}
                                                         <button type="button" class="rp-tile-menu-item"
                                                             on:click=move |_| { artifact_menu.set(None); download_artifact(dw.clone()); }>
                                                             {move || t(locale.get(), "artifact.download")}</button>
@@ -11229,14 +11611,13 @@ fn App() -> impl IntoView {
                         }
                         RightTab::Agents => agent_workflows_panel(
                             agent_panel,
-                            specialists,
-                            models,
                             sessions,
                             delegation_enabled,
                             locale,
-                            takeover_session.clone(),
-                            refresh_agent_sessions.clone(),
-                            agent_config_to_chat.clone(),
+                            Callback::new(move |_: ()| {
+                                open_settings_fn(Some("workflows".into()));
+                                refresh_agent_resources(workflow_studio_state, specialists);
+                            }),
                         ).into_view(),
                         RightTab::Notebook => {
                             view! {
@@ -11629,45 +12010,10 @@ fn App() -> impl IntoView {
                             }.into_view()
                         }
                         RightTab::Provenance => {
-                            let loc = locale.get();
-                            let tools: Vec<_> = items.get().iter().filter_map(|it| match it {
-                                ChatItem::Tool { name, ok, input, output, .. } => Some((name.clone(), *ok, input.clone(), output.clone())),
-                                _ => None,
-                            }).collect();
-                            if tools.is_empty() {
-                                view! {
-                                    <div class="rp-empty">
-                                        <span class="rp-empty-icon"></span>
-                                        <div class="rp-empty-title">{t(loc, "right.no_tools.title")}</div>
-                                        <p>{t(loc, "right.no_tools.body")}</p>
-                                    </div>
-                                }.into_view()
-                            } else {
-                                view! {
-                                    <div class="prov-list">
-                                        {tools.into_iter().map(|(name, ok, input, output)| view! {
-                                            <details class="prov-item" open=ok != Some(true)>
-                                                <summary class="prov-head">
-                                                    <span class="prov-name">{name.clone()}</span>
-                                                    {match ok {
-                                                        Some(true) => view! { <span class="ok">"✓"</span> }.into_view(),
-                                                        Some(false) => view! { <span class="fail">"✗"</span> }.into_view(),
-                                                        None => view! { <span class="run">"…"</span> }.into_view(),
-                                                    }}
-                                                </summary>
-                                                {(!input.is_empty()).then(|| view! {
-                                                    <div class="prov-label">{move || t(locale.get(), "right.input")}</div>
-                                                    <pre class="prov-body">{input.clone()}</pre>
-                                                })}
-                                                {(!output.is_empty()).then(|| view! {
-                                                    <div class="prov-label">{move || t(locale.get(), "right.output")}</div>
-                                                    <pre class="prov-body">{output.clone()}</pre>
-                                                })}
-                                            </details>
-                                        }).collect_view()}
-                                    </div>
-                                }.into_view()
+                            view! {
+                                <ProvenancePane items=items rows=provenance_rows />
                             }
+                            .into_view()
                         }
                         RightTab::Hosts => {
                             let loc = locale.get();
@@ -11768,7 +12114,7 @@ fn App() -> impl IntoView {
                                                                                 }
                                                                             }
                                                                         });
-                                                                    }>"↻"</button>
+                                                                    }>{compose_icon("sync")}</button>
                                                                 <button type="button" class="context-terminal"
                                                                     title=t(loc, "contexts.open_terminal")
                                                                     aria-label=t(loc, "contexts.open_terminal")
@@ -11812,12 +12158,185 @@ fn App() -> impl IntoView {
                                     </div>
                                     <div class="sidechat-log" id=SIDE_CHAT_SCROLLER_ID>
                                         {move || {
-                                            let cards = side_answers.get();
-                                            if cards.is_empty()
-                                                && !side_chat_busy.get()
-                                                && side_chat_error.get().is_none()
-                                            {
+                                            let rows = side_chat_items.get();
+                                            if rows.is_empty() && !side_chat_busy.get() {
                                                 view! { <div class="sidechat-empty">{move || t(locale.get(), "sidechat.empty")}</div> }.into_view()
+                                            } else {
+                                                rows.into_iter().map(|item| match item {
+                                                    ChatItem::User(text) => view! {
+                                                        <div class="sidechat-row user"><div class="sidechat-bubble">{text}</div></div>
+                                                    }.into_view(),
+                                                    ChatItem::Assistant { text, model, .. } => {
+                                                        let error = text.starts_with("Error: ");
+                                                        view! {
+                                                            <div class="sidechat-row assistant">
+                                                                {model.filter(|_| !error).map(|m| view! { <div class="sidechat-model-label">{m}</div> })}
+                                                                <div class="sidechat-answer" class:error=error inner_html=md_to_html(&text)></div>
+                                                            </div>
+                                                        }.into_view()
+                                                    }
+                                                    _ => view! {}.into_view(),
+                                                }).collect_view()
+                                            }
+                                        }}
+                                        {move || side_chat_busy.get().then(|| view! {
+                                            <div class="sidechat-thinking">{move || t(locale.get(), "sidechat.thinking")}</div>
+                                        })}
+                                    </div>
+                                    <div class="sidechat-composer">
+                                        {move || (!side_chat_quotes.get().is_empty()).then(|| view! {
+                                            <div class="composer-attachments composer-reference-chips sidechat-quotes">
+                                                {side_chat_quotes.get().into_iter().enumerate().map(|(idx, quote)| {
+                                                    let label = quote_label(&quote.text);
+                                                    let title = quote.source.as_ref().map_or_else(
+                                                        || quote.text.clone(),
+                                                        |source| format!("{source}\n\n{}", quote.text),
+                                                    );
+                                                    let source = quote.source.clone();
+                                                    view! {
+                                                        <div class="composer-attachment-row composer-reference-card quote"
+                                                            data-testid="sidechat-quote" title=title>
+                                                            <span class="composer-attachment-icon">{compose_icon("chat")}</span>
+                                                            <span class="composer-attachment-copy">
+                                                                <span class="composer-attachment ready">{label}</span>
+                                                                <span class="composer-attachment-meta">{move || source.clone().unwrap_or_else(|| t(locale.get(), "attachment.quote").into())}</span>
+                                                            </span>
+                                                            <button type="button" class="composer-attachment-remove"
+                                                                title=move || t(locale.get(), "composer.remove_attachment")
+                                                                aria-label=move || t(locale.get(), "composer.remove_attachment")
+                                                                on:click=move |_| side_chat_quotes.update(|items| {
+                                                                    if idx < items.len() {
+                                                                        items.remove(idx);
+                                                                    }
+                                                                })>{compose_icon("close")}</button>
+                                                        </div>
+                                                    }
+                                                }).collect_view()}
+                                            </div>
+                                        })}
+                                        <textarea
+                                            id=SIDE_CHAT_INPUT_ID
+                                            prop:value=move || side_chat_input.get()
+                                            prop:placeholder=move || t(locale.get(), "sidechat.placeholder")
+                                            on:input=move |ev| side_chat_input.set(event_target_value(&ev))
+                                            on:keydown=move |ev: web_sys::KeyboardEvent| {
+                                                if ime_composing(&ev) { return; }
+                                                if ev.key() == "Enter" && !ev.shift_key() {
+                                                    ev.prevent_default();
+                                                    send_side_chat((
+                                                        side_chat_input.get(),
+                                                        side_chat_quotes.get(),
+                                                        true,
+                                                    ));
+                                                }
+                                            }
+                                        ></textarea>
+                                        <div class="sidechat-actions">
+                                            {move || (!models.get().is_empty() || !acp_agents.get().is_empty()).then(|| view! {
+                                                <div class="sidechat-model">
+                                                    <button type="button" class="sidechat-model-btn"
+                                                        class:active=move || side_chat_model_menu_open.get()
+                                                        on:click=move |_| side_chat_model_menu_open.update(|o| *o = !*o)>
+                                                        {move || {
+                                                            if let Some(id) = side_chat_acp_agent.get() {
+                                                                acp_agents.get().into_iter().find(|agent| agent.id == id).map(|agent| agent.label).unwrap_or_else(|| "ACP Agent".into())
+                                                            } else {
+                                                                let l = models.get();
+                                                                l.iter()
+                                                                    .find(|m| m.active && m.is_chat_model())
+                                                                    .or_else(|| l.iter().find(|m| m.is_chat_model()))
+                                                                    .map(|m| m.label.clone())
+                                                                    .unwrap_or_default()
+                                                            }
+                                                        }}
+                                                        <span>"▾"</span>
+                                                    </button>
+                                                    {move || side_chat_model_menu_open.get().then(|| view! {
+                                                        <div class="sidechat-model-backdrop" on:click=move |_| side_chat_model_menu_open.set(false)></div>
+                                                        <div class="sidechat-model-menu">
+                                                            {move || models.get().into_iter().filter(ModelProfile::is_chat_model).map(|m| {
+                                                                let pick_id = m.id.clone();
+                                                                let is_active = m.active && side_chat_acp_agent.get().is_none();
+                                                                view! {
+                                                                    <button type="button" class="sidechat-model-row" class:active=is_active
+                                                                        on:click=move |_| {
+                                                                            side_chat_model_menu_open.set(false);
+                                                                            side_chat_acp_agent.set(None);
+                                                                            let id = pick_id.clone();
+                                                                            spawn_local(async move {
+                                                                                let arg = to_value(&serde_json::json!({ "id": id })).unwrap();
+                                                                                if let Ok(v) = invoke_checked("set_active_model", arg).await {
+                                                                                    if let Ok(list) = serde_wasm_bindgen::from_value::<Vec<ModelProfile>>(v) {
+                                                                                        models.set(list);
+                                                                                    }
+                                                                                }
+                                                                            });
+                                                                        }>
+                                                                        <span>{m.label.clone()}</span>
+                                                                        {is_active.then(|| view! { <span>"✓"</span> })}
+                                                                    </button>
+                                                                }
+                                                            }).collect_view()}
+                                                            {move || (!acp_agents.get().is_empty()).then(|| view! {
+                                                                <div class="sidechat-model-group">"ACP Agents"</div>
+                                                                {acp_agents.get().into_iter().map(|agent| {
+                                                                    let id = agent.id.clone();
+                                                                    let selected = side_chat_acp_agent.get().as_deref() == Some(agent.id.as_str());
+                                                                    view! {
+                                                                        <button type="button" class="sidechat-model-row" class:active=selected
+                                                                            on:click=move |_| {
+                                                                                side_chat_model_menu_open.set(false);
+                                                                                side_chat_acp_agent.set(Some(id.clone()));
+                                                                            }>
+                                                                            <span>{agent.label.clone()}</span>
+                                                                            {selected.then(|| view! { <span>"✓"</span> })}
+                                                                        </button>
+                                                                    }
+                                                                }).collect_view()}
+                                                            })}
+                                                        </div>
+                                                    })}
+                                                </div>
+                                            })}
+                                            <button type="button" class="sidechat-send"
+                                                disabled=move || side_chat_busy.get()
+                                                    || (side_chat_input.get().trim().is_empty()
+                                                        && side_chat_quotes.get().is_empty())
+                                                on:click=move |_| send_side_chat((
+                                                    side_chat_input.get(),
+                                                    side_chat_quotes.get(),
+                                                    true,
+                                                ))>
+                                                {move || t(locale.get(), "composer.send")}
+                                            </button>
+                                        </div>
+                                    </div>
+                                </div>
+                            }.into_view()
+                        }
+                        RightTab::AskAgentOnce => {
+                            view! {
+                                <div class="ask-agent-once-in-pane">
+                                    <div class="ask-agent-once-head">
+                                        <span class="ask-agent-once-title">{move || t(locale.get(), "ask_agent_once.title")}</span>
+                                        <button type="button" class="icon-btn"
+                                            title=move || t(locale.get(), "ask_agent_once.close")
+                                            aria-label=move || t(locale.get(), "ask_agent_once.close")
+                                            on:click=move |_| close_right_tab(
+                                                RightTab::AskAgentOnce,
+                                                show_right,
+                                                open_right_tabs,
+                                                right_tab,
+                                            )>{compose_icon("close")}</button>
+                                    </div>
+                                    <div class="ask-agent-once-log" id=ASK_AGENT_ONCE_SCROLLER_ID>
+                                        {move || {
+                                            let cards = ask_agent_once_answers.get();
+                                            if cards.is_empty()
+                                                && !ask_agent_once_busy.get()
+                                                && ask_agent_once_error.get().is_none()
+                                            {
+                                                view! { <div class="ask-agent-once-empty">{move || t(locale.get(), "ask_agent_once.empty")}</div> }.into_view()
                                             } else {
                                                 cards.into_iter().map(|card| {
                                                     let attempt_id = card.attempt_id.clone();
@@ -11874,33 +12393,33 @@ fn App() -> impl IntoView {
                                                                 <span class="side-answer-status">{status}</span>
                                                             </header>
                                                             {answer.clone().map(|text| view! {
-                                                                <div class="sidechat-answer" inner_html=md_to_html(&text)></div>
+                                                                <div class="ask-agent-once-answer" inner_html=md_to_html(&text)></div>
                                                             })}
                                                             {card.error.map(|error| view! {
-                                                                <div class="sidechat-answer error">{error}</div>
+                                                                <div class="ask-agent-once-answer error">{error}</div>
                                                             })}
                                                             <details class="side-answer-receipt" data-testid="context-receipt">
-                                                                <summary>{move || t(locale.get(), "sidechat.receipt")}</summary>
+                                                                <summary>{move || t(locale.get(), "ask_agent_once.receipt")}</summary>
                                                                 <dl>
-                                                                    <dt>{move || t(locale.get(), "sidechat.context_status")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.context_status")}</dt>
                                                                     <dd>{receipt.status.clone()}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.scope")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.scope")}</dt>
                                                                     <dd>{receipt.scope.clone()}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.context_size")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.context_size")}</dt>
                                                                     <dd>{format!("{} chars · ~{} tokens", receipt.char_count, receipt.estimated_tokens)}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.messages")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.messages")}</dt>
                                                                     <dd>{format!("{:?}", receipt.included_message_sequences)}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.references")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.references")}</dt>
                                                                     <dd>{format!("{} · artifacts {} · Agent results {}", receipt.included_reference_ids.len(), receipt.artifact_ids.len(), receipt.prior_result_attempt_ids.len())}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.excluded")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.excluded")}</dt>
                                                                     <dd>{format!("{} hidden/raw · {} redacted", excluded_count, receipt.excluded.secret_fragments)}</dd>
                                                                     <dt>"SHA-256"</dt>
                                                                     <dd class="side-answer-hash">{receipt.content_hash.clone()}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.executor")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.executor")}</dt>
                                                                     <dd>{format!("{executor} · {requested_model} → {resolved_model}")}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.reasoning")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.reasoning")}</dt>
                                                                     <dd>{format!("{requested_reasoning} → {resolved_reasoning}")}</dd>
-                                                                    <dt>{move || t(locale.get(), "sidechat.permissions")}</dt>
+                                                                    <dt>{move || t(locale.get(), "ask_agent_once.permissions")}</dt>
                                                                     <dd>{format!(
                                                                         "{} · {} · tools={} · write={} · execute={} · network={}",
                                                                         resolution.session_policy,
@@ -11933,12 +12452,12 @@ fn App() -> impl IntoView {
                                                                                     }
                                                                                 });
                                                                             }>
-                                                                            {move || t(locale.get(), "sidechat.add_to_discussion")}
+                                                                            {move || t(locale.get(), "ask_agent_once.add_to_discussion")}
                                                                         </button>
                                                                         <button type="button"
-                                                                            class:active=move || side_chat_prior_results.with(|ids| ids.contains(&attempt_for_input_state))
+                                                                            class:active=move || ask_agent_once_prior_results.with(|ids| ids.contains(&attempt_for_input_state))
                                                                             on:click=move |_| {
-                                                                                side_chat_prior_results.update(|ids| {
+                                                                                ask_agent_once_prior_results.update(|ids| {
                                                                                     if let Some(index) = ids.iter().position(|id| id == &attempt_for_input_click) {
                                                                                         ids.remove(index);
                                                                                     } else {
@@ -11946,20 +12465,20 @@ fn App() -> impl IntoView {
                                                                                     }
                                                                                 });
                                                                             }>
-                                                                            {move || t(locale.get(), "sidechat.use_as_input")}
+                                                                            {move || t(locale.get(), "ask_agent_once.use_as_input")}
                                                                         </button>
                                                                         <button type="button"
                                                                             data-testid="side-answer-save-artifact"
-                                                                            disabled=move || side_chat_adoption_pending.with(|pending| pending.contains(&artifact_pending_check))
+                                                                            disabled=move || ask_agent_once_adoption_pending.with(|pending| pending.contains(&artifact_pending_check))
                                                                             on:click=move |_| {
                                                                                 let Some(session_id) = active_session.get_untracked() else {
                                                                                     return;
                                                                                 };
                                                                                 let pending_key = artifact_pending_click.clone();
-                                                                                if side_chat_adoption_pending.with_untracked(|pending| pending.contains(&pending_key)) {
+                                                                                if ask_agent_once_adoption_pending.with_untracked(|pending| pending.contains(&pending_key)) {
                                                                                     return;
                                                                                 }
-                                                                                side_chat_adoption_pending.update(|pending| {
+                                                                                ask_agent_once_adoption_pending.update(|pending| {
                                                                                     pending.insert(pending_key.clone());
                                                                                 });
                                                                                 let attempt_id = attempt_for_artifact.clone();
@@ -11986,32 +12505,32 @@ fn App() -> impl IntoView {
                                                                                                     }
                                                                                                 }
                                                                                             }
-                                                                                            show_toast(&t(locale.get_untracked(), "sidechat.artifact_saved"));
+                                                                                            show_toast(&t(locale.get_untracked(), "ask_agent_once.artifact_saved"));
                                                                                         }
                                                                                         Err(error) => show_toast(&localize_backend(
                                                                                             locale.get_untracked(),
                                                                                             &js_error_text(error),
                                                                                         )),
                                                                                     }
-                                                                                    side_chat_adoption_pending.update(|pending| {
+                                                                                    ask_agent_once_adoption_pending.update(|pending| {
                                                                                         pending.remove(&pending_key);
                                                                                     });
                                                                                 });
                                                                             }>
-                                                                            {move || t(locale.get(), "sidechat.save_artifact")}
+                                                                            {move || t(locale.get(), "ask_agent_once.save_artifact")}
                                                                         </button>
                                                                         <button type="button"
                                                                             data-testid="side-answer-record-decision"
-                                                                            disabled=move || side_chat_adoption_pending.with(|pending| pending.contains(&decision_pending_check))
+                                                                            disabled=move || ask_agent_once_adoption_pending.with(|pending| pending.contains(&decision_pending_check))
                                                                             on:click=move |_| {
                                                                                 let Some(session_id) = active_session.get_untracked() else {
                                                                                     return;
                                                                                 };
                                                                                 let pending_key = decision_pending_click.clone();
-                                                                                if side_chat_adoption_pending.with_untracked(|pending| pending.contains(&pending_key)) {
+                                                                                if ask_agent_once_adoption_pending.with_untracked(|pending| pending.contains(&pending_key)) {
                                                                                     return;
                                                                                 }
-                                                                                side_chat_adoption_pending.update(|pending| {
+                                                                                ask_agent_once_adoption_pending.update(|pending| {
                                                                                     pending.insert(pending_key.clone());
                                                                                 });
                                                                                 let attempt_id = attempt_for_decision.clone();
@@ -12021,18 +12540,18 @@ fn App() -> impl IntoView {
                                                                                         "attemptId": attempt_id,
                                                                                     })).unwrap();
                                                                                     match invoke_checked("record_ask_agent_once_decision", arg).await {
-                                                                                        Ok(_) => show_toast(&t(locale.get_untracked(), "sidechat.decision_recorded")),
+                                                                                        Ok(_) => show_toast(&t(locale.get_untracked(), "ask_agent_once.decision_recorded")),
                                                                                         Err(error) => show_toast(&localize_backend(
                                                                                             locale.get_untracked(),
                                                                                             &js_error_text(error),
                                                                                         )),
                                                                                     }
-                                                                                    side_chat_adoption_pending.update(|pending| {
+                                                                                    ask_agent_once_adoption_pending.update(|pending| {
                                                                                         pending.remove(&pending_key);
                                                                                     });
                                                                                 });
                                                                             }>
-                                                                            {move || t(locale.get(), "sidechat.record_decision")}
+                                                                            {move || t(locale.get(), "ask_agent_once.record_decision")}
                                                                         </button>
                                                                     </div>
                                                                 }
@@ -12042,58 +12561,58 @@ fn App() -> impl IntoView {
                                                 }).collect_view()
                                             }
                                         }}
-                                        {move || side_chat_error.get().map(|error| view! {
-                                            <div class="sidechat-answer error" role="alert">{error}</div>
+                                        {move || ask_agent_once_error.get().map(|error| view! {
+                                            <div class="ask-agent-once-answer error" role="alert">{error}</div>
                                         })}
-                                        {move || side_chat_blocked_receipt.get().map(|receipt| view! {
+                                        {move || ask_agent_once_blocked_receipt.get().map(|receipt| view! {
                                             <div class="side-answer-blocked" data-testid="context-receipt-blocked">
                                                 <strong>{receipt.status}</strong>
                                                 <span>{receipt.reasons.join(" ")}</span>
                                                 <code>{receipt.content_hash}</code>
                                             </div>
                                         })}
-                                        {move || side_chat_busy.get().then(|| view! {
-                                            <div class="sidechat-thinking">
-                                                <span>{move || t(locale.get(), "sidechat.thinking")}</span>
-                                                {move || side_chat_active_workflow.get().is_some().then(|| view! {
-                                                    <button type="button" class="sidechat-cancel"
-                                                        on:click=cancel_side_chat>
+                                        {move || ask_agent_once_busy.get().then(|| view! {
+                                            <div class="ask-agent-once-thinking">
+                                                <span>{move || t(locale.get(), "ask_agent_once.thinking")}</span>
+                                                {move || ask_agent_once_active_workflow.get().is_some().then(|| view! {
+                                                    <button type="button" class="ask-agent-once-cancel"
+                                                        on:click=cancel_ask_agent_once_ui>
                                                         {move || t(locale.get(), "composer.stop")}
                                                     </button>
                                                 })}
                                             </div>
                                         })}
                                     </div>
-                                    <div class="sidechat-composer">
-                                        <label class="sidechat-specialist">
-                                            <span>{move || t(locale.get(), "sidechat.scope")}</span>
-                                            <select aria-label=move || t(locale.get(), "sidechat.scope")
-                                                disabled=move || side_chat_busy.get()
-                                                on:change=move |event| side_chat_context_scope.set(dom_value(&event))>
+                                    <div class="ask-agent-once-composer">
+                                        <label class="ask-agent-once-specialist">
+                                            <span>{move || t(locale.get(), "ask_agent_once.scope")}</span>
+                                            <select aria-label=move || t(locale.get(), "ask_agent_once.scope")
+                                                disabled=move || ask_agent_once_busy.get()
+                                                on:change=move |event| ask_agent_once_context_scope.set(dom_value(&event))>
                                                 <option value="question_only"
-                                                    prop:selected=move || side_chat_context_scope.get() == "question_only">
-                                                    {move || t(locale.get(), "sidechat.scope_question")}
+                                                    prop:selected=move || ask_agent_once_context_scope.get() == "question_only">
+                                                    {move || t(locale.get(), "ask_agent_once.scope_question")}
                                                 </option>
                                                 <option value="recent_visible_8"
-                                                    prop:selected=move || side_chat_context_scope.get() == "recent_visible_8">
-                                                    {move || t(locale.get(), "sidechat.scope_recent")}
+                                                    prop:selected=move || ask_agent_once_context_scope.get() == "recent_visible_8">
+                                                    {move || t(locale.get(), "ask_agent_once.scope_recent")}
                                                 </option>
                                                 <option value="full_visible"
-                                                    prop:selected=move || side_chat_context_scope.get() == "full_visible">
-                                                    {move || t(locale.get(), "sidechat.scope_full")}
+                                                    prop:selected=move || ask_agent_once_context_scope.get() == "full_visible">
+                                                    {move || t(locale.get(), "ask_agent_once.scope_full")}
                                                 </option>
                                             </select>
                                         </label>
-                                        <label class="sidechat-specialist">
-                                            <span>{move || t(locale.get(), "sidechat.specialist")}</span>
-                                            <select aria-label=move || t(locale.get(), "sidechat.specialist")
-                                                disabled=move || side_chat_busy.get()
+                                        <label class="ask-agent-once-specialist">
+                                            <span>{move || t(locale.get(), "ask_agent_once.specialist")}</span>
+                                            <select aria-label=move || t(locale.get(), "ask_agent_once.specialist")
+                                                disabled=move || ask_agent_once_busy.get()
                                                 on:change=move |event| {
                                                     let value = dom_value(&event);
-                                                    side_chat_specialist_id.set((!value.is_empty()).then_some(value));
+                                                    ask_agent_once_specialist_id.set((!value.is_empty()).then_some(value));
                                                 }>
                                                 {move || specialists.get().into_iter().map(|specialist| {
-                                                    let selected = side_chat_specialist_id.get().as_deref()
+                                                    let selected = ask_agent_once_specialist_id.get().as_deref()
                                                         == Some(specialist.id.as_str());
                                                     view! {
                                                         <option value=specialist.id prop:selected=selected>
@@ -12107,18 +12626,18 @@ fn App() -> impl IntoView {
                                             let artifacts = db_artifacts.get();
                                             (!artifacts.is_empty()).then(|| {
                                                 view! {
-                                                    <details class="sidechat-artifacts">
+                                                    <details class="ask-agent-once-artifacts">
                                                         <summary>{move || {
-                                                            let selected = side_chat_artifact_ids.get().len().to_string();
+                                                            let selected = ask_agent_once_artifact_ids.get().len().to_string();
                                                             tf(
                                                                 locale.get(),
-                                                                "sidechat.selected_artifacts",
+                                                                "ask_agent_once.selected_artifacts",
                                                                 &[("count", &selected)],
                                                             )
                                                         }}</summary>
-                                                        <div class="sidechat-artifact-options">
-                                                            <p class="sidechat-artifact-note">
-                                                                {move || t(locale.get(), "sidechat.artifact_limit")}
+                                                        <div class="ask-agent-once-artifact-options">
+                                                            <p class="ask-agent-once-artifact-note">
+                                                                {move || t(locale.get(), "ask_agent_once.artifact_limit")}
                                                             </p>
                                                             {artifacts.into_iter().map(|artifact| {
                                                                 let checked_id = artifact.id.clone();
@@ -12128,8 +12647,8 @@ fn App() -> impl IntoView {
                                                                     <label>
                                                                         <input type="checkbox"
                                                                             aria-label=format!("Include Artifact {label}")
-                                                                            prop:checked=move || side_chat_artifact_ids.with(|ids| ids.contains(&checked_id))
-                                                                            on:change=move |_| side_chat_artifact_ids.update(|ids| {
+                                                                            prop:checked=move || ask_agent_once_artifact_ids.with(|ids| ids.contains(&checked_id))
+                                                                            on:change=move |_| ask_agent_once_artifact_ids.update(|ids| {
                                                                                 if let Some(index) = ids.iter().position(|id| id == &toggle_id) {
                                                                                     ids.remove(index);
                                                                                 } else {
@@ -12145,20 +12664,20 @@ fn App() -> impl IntoView {
                                                 }
                                             })
                                         }}
-                                        {move || (!side_chat_prior_results.get().is_empty()).then(|| view! {
-                                            <div class="sidechat-prior-results">
-                                                <span>{move || t(locale.get(), "sidechat.selected_inputs")}</span>
-                                                {side_chat_prior_results.get().into_iter().map(|attempt_id| {
-                                                    let label = side_answers
+                                        {move || (!ask_agent_once_prior_results.get().is_empty()).then(|| view! {
+                                            <div class="ask-agent-once-prior-results">
+                                                <span>{move || t(locale.get(), "ask_agent_once.selected_inputs")}</span>
+                                                {ask_agent_once_prior_results.get().into_iter().map(|attempt_id| {
+                                                    let label = ask_agent_once_answers
                                                         .get()
                                                         .into_iter()
                                                         .find(|card| card.attempt_id == attempt_id)
                                                         .map(|card| card.specialist_name)
                                                         .unwrap_or_else(|| attempt_id.clone());
                                                     view! {
-                                                        <button type="button" data-testid="sidechat-prior-result"
+                                                        <button type="button" data-testid="ask-agent-once-prior-result"
                                                             title=move || t(locale.get(), "composer.remove_attachment")
-                                                            on:click=move |_| side_chat_prior_results.update(|ids| {
+                                                            on:click=move |_| ask_agent_once_prior_results.update(|ids| {
                                                                 ids.retain(|id| id != &attempt_id);
                                                             })>
                                                             <span>{label}</span>
@@ -12168,9 +12687,9 @@ fn App() -> impl IntoView {
                                                 }).collect_view()}
                                             </div>
                                         })}
-                                        {move || (!side_chat_quotes.get().is_empty()).then(|| view! {
-                                            <div class="composer-attachments composer-reference-chips sidechat-quotes">
-                                                {side_chat_quotes.get().into_iter().enumerate().map(|(idx, quote)| {
+                                        {move || (!ask_agent_once_quotes.get().is_empty()).then(|| view! {
+                                            <div class="composer-attachments composer-reference-chips ask-agent-once-quotes">
+                                                {ask_agent_once_quotes.get().into_iter().enumerate().map(|(idx, quote)| {
                                                     let label = quote_label(&quote.text);
                                                     let title = quote.source.as_ref().map_or_else(
                                                         || quote.text.clone(),
@@ -12179,7 +12698,7 @@ fn App() -> impl IntoView {
                                                     let source = quote.source.clone();
                                                     view! {
                                                         <div class="composer-attachment-row composer-reference-card quote"
-                                                            data-testid="sidechat-quote" title=title>
+                                                            data-testid="ask-agent-once-quote" title=title>
                                                             <span class="composer-attachment-icon">{compose_icon("chat")}</span>
                                                             <span class="composer-attachment-copy">
                                                                 <span class="composer-attachment ready">{label}</span>
@@ -12188,7 +12707,7 @@ fn App() -> impl IntoView {
                                                             <button type="button" class="composer-attachment-remove"
                                                                 title=move || t(locale.get(), "composer.remove_attachment")
                                                                 aria-label=move || t(locale.get(), "composer.remove_attachment")
-                                                                on:click=move |_| side_chat_quotes.update(|items| {
+                                                                on:click=move |_| ask_agent_once_quotes.update(|items| {
                                                                     if idx < items.len() {
                                                                         items.remove(idx);
                                                                     }
@@ -12199,35 +12718,35 @@ fn App() -> impl IntoView {
                                             </div>
                                         })}
                                         <textarea
-                                            id=SIDE_CHAT_INPUT_ID
-                                            prop:value=move || side_chat_input.get()
-                                            prop:placeholder=move || t(locale.get(), "sidechat.placeholder")
-                                            on:input=move |ev| side_chat_input.set(event_target_value(&ev))
+                                            id=ASK_AGENT_ONCE_INPUT_ID
+                                            prop:value=move || ask_agent_once_input.get()
+                                            prop:placeholder=move || t(locale.get(), "ask_agent_once.placeholder")
+                                            on:input=move |ev| ask_agent_once_input.set(event_target_value(&ev))
                                             on:keydown=move |ev: web_sys::KeyboardEvent| {
                                                 if ime_composing(&ev) { return; }
                                                 if ev.key() == "Enter" && !ev.shift_key() {
                                                     ev.prevent_default();
-                                                    send_side_chat((
-                                                        side_chat_input.get(),
-                                                        side_chat_quotes.get(),
+                                                    send_ask_agent_once((
+                                                        ask_agent_once_input.get(),
+                                                        ask_agent_once_quotes.get(),
                                                         true,
                                                     ));
                                                 }
                                             }
                                         ></textarea>
-                                        <div class="sidechat-actions">
+                                        <div class="ask-agent-once-actions">
                                             {move || (!models.get().is_empty() || !acp_agents.get().is_empty()).then(|| view! {
-                                                <div class="sidechat-model">
-                                                    <button type="button" class="sidechat-model-btn"
-                                                        class:active=move || side_chat_model_menu_open.get()
-                                                        on:click=move |_| side_chat_model_menu_open.update(|o| *o = !*o)>
+                                                <div class="ask-agent-once-model">
+                                                    <button type="button" class="ask-agent-once-model-btn"
+                                                        class:active=move || ask_agent_once_model_menu_open.get()
+                                                        on:click=move |_| ask_agent_once_model_menu_open.update(|o| *o = !*o)>
                                                         {move || {
-                                                            if let Some(id) = side_chat_acp_agent.get() {
+                                                            if let Some(id) = ask_agent_once_acp_agent.get() {
                                                                 acp_agents.get().into_iter().find(|agent| agent.id == id).map(|agent| acp_profile_display_label(&agent)).unwrap_or_else(|| "ACP Agent".into())
                                                             } else {
                                                                 let l = models.get();
                                                                 l.iter()
-                                                                    .find(|m| side_chat_model_id.get().as_deref() == Some(m.id.as_str()))
+                                                                    .find(|m| ask_agent_once_model_id.get().as_deref() == Some(m.id.as_str()))
                                                                     .or_else(|| l.iter().find(|m| m.active && m.is_chat_model()))
                                                                     .or_else(|| l.iter().find(|m| m.is_chat_model()))
                                                                     .map(|m| format!("Native · {}", m.label))
@@ -12236,19 +12755,19 @@ fn App() -> impl IntoView {
                                                         }}
                                                         <span>"▾"</span>
                                                     </button>
-                                                    {move || side_chat_model_menu_open.get().then(|| view! {
-                                                        <div class="sidechat-model-backdrop" on:click=move |_| side_chat_model_menu_open.set(false)></div>
-                                                        <div class="sidechat-model-menu">
+                                                    {move || ask_agent_once_model_menu_open.get().then(|| view! {
+                                                        <div class="ask-agent-once-model-backdrop" on:click=move |_| ask_agent_once_model_menu_open.set(false)></div>
+                                                        <div class="ask-agent-once-model-menu">
                                                             {move || models.get().into_iter().filter(ModelProfile::is_chat_model).map(|m| {
                                                                 let pick_id = m.id.clone();
-                                                                let is_active = side_chat_acp_agent.get().is_none()
-                                                                    && side_chat_model_id.get().as_deref() == Some(m.id.as_str());
+                                                                let is_active = ask_agent_once_acp_agent.get().is_none()
+                                                                    && ask_agent_once_model_id.get().as_deref() == Some(m.id.as_str());
                                                                 view! {
-                                                                    <button type="button" class="sidechat-model-row" class:active=is_active
+                                                                    <button type="button" class="ask-agent-once-model-row" class:active=is_active
                                                                         on:click=move |_| {
-                                                                            side_chat_model_menu_open.set(false);
-                                                                            side_chat_acp_agent.set(None);
-                                                                            side_chat_model_id.set(Some(pick_id.clone()));
+                                                                            ask_agent_once_model_menu_open.set(false);
+                                                                            ask_agent_once_acp_agent.set(None);
+                                                                            ask_agent_once_model_id.set(Some(pick_id.clone()));
                                                                         }>
                                                                         <span>{m.label.clone()}</span>
                                                                         {is_active.then(|| view! { <span>"✓"</span> })}
@@ -12256,17 +12775,17 @@ fn App() -> impl IntoView {
                                                                 }
                                                             }).collect_view()}
                                                             {move || (!acp_agents.get().is_empty()).then(|| view! {
-                                                                <div class="sidechat-model-group">"ACP Agents"</div>
+                                                                <div class="ask-agent-once-model-group">"ACP Agents"</div>
                                                                 {acp_agents.get().into_iter().map(|agent| {
                                                                     let id = agent.id.clone();
                                                                     let display_label = acp_profile_display_label(&agent);
-                                                                    let selected = side_chat_acp_agent.get().as_deref() == Some(agent.id.as_str());
+                                                                    let selected = ask_agent_once_acp_agent.get().as_deref() == Some(agent.id.as_str());
                                                                     view! {
-                                                                        <button type="button" class="sidechat-model-row" class:active=selected
+                                                                        <button type="button" class="ask-agent-once-model-row" class:active=selected
                                                                             on:click=move |_| {
-                                                                                side_chat_model_menu_open.set(false);
-                                                                                side_chat_acp_agent.set(Some(id.clone()));
-                                                                                side_chat_model_id.set(None);
+                                                                                ask_agent_once_model_menu_open.set(false);
+                                                                                ask_agent_once_acp_agent.set(Some(id.clone()));
+                                                                                ask_agent_once_model_id.set(None);
                                                                             }>
                                                                             <span>{display_label}</span>
                                                                             {selected.then(|| view! { <span>"✓"</span> })}
@@ -12278,16 +12797,16 @@ fn App() -> impl IntoView {
                                                     })}
                                                 </div>
                                             })}
-                                            <button type="button" class="sidechat-send"
-                                                disabled=move || side_chat_busy.get()
-                                                    || side_chat_input.get().trim().is_empty()
-                                                    || side_chat_specialist_id.get().is_none()
-                                                on:click=move |_| send_side_chat((
-                                                    side_chat_input.get(),
-                                                    side_chat_quotes.get(),
+                                            <button type="button" class="ask-agent-once-send"
+                                                disabled=move || ask_agent_once_busy.get()
+                                                    || ask_agent_once_input.get().trim().is_empty()
+                                                    || ask_agent_once_specialist_id.get().is_none()
+                                                on:click=move |_| send_ask_agent_once((
+                                                    ask_agent_once_input.get(),
+                                                    ask_agent_once_quotes.get(),
                                                     true,
                                                 ))>
-                                                {move || t(locale.get(), "sidechat.ask_once")}
+                                                {move || t(locale.get(), "ask_agent_once.ask_once")}
                                             </button>
                                         </div>
                                     </div>
@@ -12429,350 +12948,62 @@ fn App() -> impl IntoView {
                 on:mouseup=move |_| terminal_dragging.set(false)></div>
         })}
 
-        {move || session_transfer.get().map(|transfer| {
-            let active_project_id = project_info
-                .get()
-                .map(|project| project.id)
-                .unwrap_or_default();
-            let targets = proj_list
-                .get()
-                .into_iter()
-                .filter(|project| project.id != active_project_id)
-                .collect::<Vec<_>>();
-            let has_target = !targets.is_empty() && !transfer.target_project_id.is_empty();
-            let target_project_id = transfer.target_project_id.clone();
-            let title_key = if transfer.mode == SessionTransferMode::Copy {
-                "session.copy_title"
-            } else {
-                "session.move_title"
-            };
-            let action_key = if transfer.mode == SessionTransferMode::Copy {
-                "session.copy_action"
-            } else {
-                "session.move_action"
-            };
-            view! {
-            <div class="overlay">
-                <div class="modal session-transfer-modal">
-                    <h2>{move || t(locale.get(), title_key)}</h2>
-                    <div class="hint">{tf(locale.get(), "session.transfer_hint", &[("title", &transfer.title)])}</div>
-                    <label>
-                        {move || t(locale.get(), "session.target_project")}
-                        <select
-                            disabled=move || session_transfer_busy.get()
-                            on:change=move |ev| {
-                                let value = event_target_value(&ev);
-                                session_transfer.update(|transfer| {
-                                    if let Some(transfer) = transfer {
-                                        transfer.target_project_id = value;
-                                    }
-                                });
-                            }>
-                            {targets.into_iter().map(|project| {
-                                let selected = project.id == target_project_id;
-                                view! {
-                                    <option value=project.id prop:selected=selected>{project.name}</option>
-                                }
-                            }).collect_view()}
-                        </select>
-                    </label>
-                    {(!has_target).then(|| view! {
-                        <div class="hint session-transfer-error">{move || t(locale.get(), "session.no_target_project")}</div>
-                    })}
-                    {move || session_transfer_error.get().map(|error| view! {
-                        <div class="hint session-transfer-error">{error}</div>
-                    })}
-                    <div class="row">
-                        <button type="button"
-                            disabled=move || session_transfer_busy.get()
-                            on:click=move |_| {
-                                session_transfer.set(None);
-                                session_transfer_error.set(None);
-                            }>{move || t(locale.get(), "settings.cancel")}</button>
-                        <button type="button" class="primary"
-                            disabled=move || !has_target || session_transfer_busy.get()
-                            on:click=save_session_transfer>{move || t(locale.get(), action_key)}</button>
-                    </div>
-                </div>
-            </div>
-        }.into_view()
-        })}
+        <SessionTransferOverlay
+            state=SessionTransferOverlayState {
+                locale, session_transfer, session_transfer_busy, session_transfer_error,
+                project_info, proj_list,
+            }
+            on_save=Callback::new(save_session_transfer)
+        />
 
-        {move || rename_session_target.get().map(|(id, _)| {
-            let id_key = id.clone();
-            let id_btn = id.clone();
-            view! {
-            <div class="overlay">
-                <div class="modal">
-                    <h2>{move || t(locale.get(), "session.rename_title")}</h2>
-                    <label>
-                        <input
-                            id="rename-session-input"
-                            type="text"
-                            autofocus=true
-                            prop:value=move || rename_session_input.get()
-                            on:input=move |ev| rename_session_input.set(dom_value(&ev))
-                            on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                if (ev.ctrl_key() || ev.meta_key())
-                                    && ev.key().eq_ignore_ascii_case("a")
-                                {
-                                    ev.prevent_default();
-                                    if let Some(target) = ev.target() {
-                                        if let Ok(input) = target.dyn_into::<web_sys::HtmlInputElement>() {
-                                            input.select();
-                                        }
-                                    }
-                                    return;
-                                }
-                                if ev.key() == "Enter" {
-                                    ev.prevent_default();
-                                    let title = rename_session_input.get().trim().to_string();
-                                    if title.is_empty() { return; }
-                                    let id = id_key.clone();
-                                    rename_session_target.set(None);
-                                    spawn_local(async move {
-                                        let arg = to_value(&serde_json::json!({ "id": id, "title": title })).unwrap();
-                                        if invoke_checked("rename_session", arg).await.is_ok() {
-                                            refresh_session_history();
-                                        }
-                                    });
-                                }
-                            }
-                        />
-                    </label>
-                    <div class="row">
-                        <button on:click=move |_| rename_session_target.set(None)>{move || t(locale.get(), "settings.cancel")}</button>
-                        <button class="primary" on:click=move |_| {
-                            let title = rename_session_input.get().trim().to_string();
-                            if title.is_empty() { return; }
-                            let id = id_btn.clone();
-                            rename_session_target.set(None);
-                            spawn_local(async move {
-                                let arg = to_value(&serde_json::json!({ "id": id, "title": title })).unwrap();
-                                if invoke_checked("rename_session", arg).await.is_ok() {
-                                    refresh_session_history();
-                                }
-                            });
-                        }>{move || t(locale.get(), "settings.save")}</button>
-                    </div>
-                </div>
-            </div>
-        }.into_view()
-        })}
+        <RenameSessionOverlay
+            state=RenameSessionOverlayState { locale, rename_session_target, rename_session_input }
+            on_renamed=Callback::new(move |_: ()| refresh_session_history())
+        />
 
-        {move || folder_modal.get().map(|mode| {
-            let mode_save = mode.clone();
-            let mode_enter = mode.clone();
-            let title_key = match &mode {
-                FolderModal::Create => "folder.new_title",
-                FolderModal::Rename(_) => "folder.rename_prompt",
-            };
-            let label_key = match &mode {
-                FolderModal::Create => "folder.new_prompt",
-                FolderModal::Rename(_) => "folder.new_prompt",
-            };
-            view! {
-            <div class="overlay">
-                <div class="modal">
-                    <h2>{move || t(locale.get(), title_key)}</h2>
-                    <label>
-                        {move || t(locale.get(), label_key)}
-                        <input
-                            id="folder-modal-input"
-                            type="text"
-                            autofocus=true
-                            prop:value=move || folder_modal_input.get()
-                            on:input=move |ev| folder_modal_input.set(dom_value(&ev))
-                            on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                if ev.key() == "Enter" {
-                                    ev.prevent_default();
-                                    save_folder_modal(mode_enter.clone());
-                                }
-                            }
-                        />
-                    </label>
-                    <div class="row">
-                        <button on:click=move |_| folder_modal.set(None)>{move || t(locale.get(), "settings.cancel")}</button>
-                        <button class="primary" on:click=move |_| save_folder_modal(mode_save.clone())>{move || t(locale.get(), "settings.save")}</button>
-                    </div>
-                </div>
-            </div>
-        }.into_view()
-        })}
+        <FolderModalOverlay
+            state=FolderModalOverlayState { locale, folder_modal, folder_modal_input }
+            on_save=Callback::new(save_folder_modal)
+        />
 
-        {move || file_entry_modal.get().map(|mode| {
-            let mode_save = mode.clone();
-            let mode_enter = mode.clone();
-            let (title_key, action_key, location) = match &mode {
-                FileEntryModal::CreateFile => (
-                    "files.new_file",
-                    "files.create",
-                    file_cwd.get_untracked(),
-                ),
-                FileEntryModal::CreateDirectory => (
-                    "files.new_directory",
-                    "files.create",
-                    file_cwd.get_untracked(),
-                ),
-                FileEntryModal::Rename { path, is_dir } => (
-                    if *is_dir { "files.rename_directory" } else { "files.rename_file" },
-                    "files.rename",
-                    parent_path(path),
-                ),
-            };
-            view! {
-                <div class="overlay">
-                    <div class="modal file-entry-modal">
-                        <h2>{move || t(locale.get(), title_key)}</h2>
-                        <div class="hint file-entry-location">
-                            {move || tf(locale.get(), "files.location", &[("path", &location)])}
-                        </div>
-                        <label>
-                            {move || t(locale.get(), "files.name")}
-                            <input
-                                id="file-entry-modal-input"
-                                type="text"
-                                autofocus=true
-                                disabled=move || file_entry_busy.get()
-                                prop:value=move || file_entry_input.get()
-                                on:input=move |ev| {
-                                    file_entry_input.set(dom_value(&ev));
-                                    file_entry_error.set(None);
-                                }
-                                on:keydown=move |ev: web_sys::KeyboardEvent| {
-                                    if ev.key() == "Enter" {
-                                        ev.prevent_default();
-                                        save_file_entry_modal.call(mode_enter.clone());
-                                    }
-                                }
-                            />
-                        </label>
-                        {move || file_entry_error.get().map(|error| view! {
-                            <div class="settings-error" role="alert">{error}</div>
-                        })}
-                        <div class="row">
-                            <button disabled=move || file_entry_busy.get() on:click=move |_| {
-                                file_entry_modal.set(None);
-                                file_entry_error.set(None);
-                            }>{move || t(locale.get(), "settings.cancel")}</button>
-                            <button class="primary" disabled=move || file_entry_busy.get()
-                                on:click=move |_| save_file_entry_modal.call(mode_save.clone())>
-                                {move || if file_entry_busy.get() {
-                                    t(locale.get(), "files.working")
-                                } else {
-                                    t(locale.get(), action_key)
-                                }}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            }.into_view()
-        })}
+        <FileEntryOverlay
+            state=FileEntryOverlayState {
+                locale, file_entry_modal, file_entry_input, file_entry_busy,
+                file_entry_error, file_cwd,
+            }
+            on_save=save_file_entry_modal
+        />
 
-        {move || turn_undo_dialog.get().map(|dialog| {
-            let restore_files = dialog.preview.restore_files.clone();
-            let remove_files = dialog.preview.remove_files.clone();
-            let remove_artifacts = dialog.preview.remove_artifacts.clone();
-            let unsupported_files = dialog.preview.unsupported_files.clone();
-            let conflicts = dialog.preview.conflicts.clone();
-            let has_text_changes = !restore_files.is_empty() || !remove_files.is_empty();
-            let can_confirm = conflicts.is_empty();
-            view! {
-                <div class="overlay">
-                    <div
-                        class="modal confirm-modal turn-undo-modal"
-                        role="dialog"
-                        aria-modal="true"
-                        aria-labelledby="turn-undo-title"
-                        data-testid="turn-undo-modal"
-                    >
-                        <h2 id="turn-undo-title">{move || t(locale.get(), "undo.title")}</h2>
-                        <div class="turn-undo-scroll">
-                            <p class="turn-undo-body">{move || t(locale.get(), "undo.body")}</p>
-                            <div class="turn-undo-warning">
-                                {move || t(locale.get(), "undo.binary_warning")}
-                            </div>
-                            {(!has_text_changes).then(|| view! {
-                                <p class="turn-undo-empty">
-                                    {move || t(locale.get(), "undo.no_text_changes")}
-                                </p>
-                            })}
-                            {(!restore_files.is_empty()).then(|| view! {
-                                <section class="turn-undo-section">
-                                    <h3>{move || t(locale.get(), "undo.restore_files")}</h3>
-                                    <ul>{restore_files.into_iter().map(|path| view! {
-                                        <li><code>{path}</code></li>
-                                    }).collect_view()}</ul>
-                                </section>
-                            })}
-                            {(!remove_files.is_empty()).then(|| view! {
-                                <section class="turn-undo-section">
-                                    <h3>{move || t(locale.get(), "undo.remove_files")}</h3>
-                                    <ul>{remove_files.into_iter().map(|path| view! {
-                                        <li><code>{path}</code></li>
-                                    }).collect_view()}</ul>
-                                </section>
-                            })}
-                            {(!remove_artifacts.is_empty()).then(|| view! {
-                                <section class="turn-undo-section">
-                                    <h3>{move || t(locale.get(), "undo.remove_artifacts")}</h3>
-                                    <ul>{remove_artifacts.into_iter().map(|name| view! {
-                                        <li><code>{name}</code></li>
-                                    }).collect_view()}</ul>
-                                </section>
-                            })}
-                            {(!unsupported_files.is_empty()).then(|| view! {
-                                <section class="turn-undo-section unsupported">
-                                    <h3>{move || t(locale.get(), "undo.unsupported_files")}</h3>
-                                    <ul>{unsupported_files.into_iter().map(|path| view! {
-                                        <li><code>{path}</code></li>
-                                    }).collect_view()}</ul>
-                                </section>
-                            })}
-                            {(!conflicts.is_empty()).then(|| view! {
-                                <section class="turn-undo-section conflicts">
-                                    <h3>{move || t(locale.get(), "undo.conflicts")}</h3>
-                                    <ul>{conflicts.into_iter().map(|path| view! {
-                                        <li><code>{path}</code></li>
-                                    }).collect_view()}</ul>
-                                </section>
-                            })}
-                            {move || turn_undo_error.get().map(|error| view! {
-                                <div class="turn-undo-error" role="alert">{error}</div>
-                            })}
-                        </div>
-                        <div class="row">
-                            <button
-                                disabled=move || turn_undo_busy.get()
-                                on:click=move |_| {
-                                    turn_undo_dialog.set(None);
-                                    turn_undo_error.set(None);
-                                }
-                            >
-                                {move || t(locale.get(), "settings.cancel")}
-                            </button>
-                            <button
-                                class="primary"
-                                disabled=move || turn_undo_busy.get() || !can_confirm
-                                on:click=move |_| confirm_turn_undo.call(())
-                            >
-                                {move || if turn_undo_busy.get() {
-                                    t(locale.get(), "undo.working")
-                                } else {
-                                    t(locale.get(), "undo.confirm")
-                                }}
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            }.into_view()
-        })}
+        <TurnUndoOverlay
+            state=TurnUndoOverlayState {
+                locale, turn_undo_dialog, turn_undo_busy, turn_undo_error,
+            }
+            on_confirm=confirm_turn_undo
+        />
+
+        <EditConfirmOverlay
+            state=EditConfirmOverlayState { locale, edit_confirm }
+            on_branch=Callback::new(branch_message)
+            on_rewind=Callback::new(rewind_to_user_item)
+        />
 
         {move || ui_confirm.get().map(|action| {
             let action_ok = action.clone();
+            let is_full_permission = matches!(&action, UiConfirm::EnableFullPermission);
+            let title_key = if is_full_permission {
+                "full_permission.confirm_title"
+            } else {
+                "confirm.title"
+            };
             let message = match &action {
+                UiConfirm::EnableFullPermission => t(locale.get(), "full_permission.confirm_body").to_string(),
                 UiConfirm::DeleteFolder(_) => t(locale.get(), "folder.delete_confirm").to_string(),
-                UiConfirm::DeleteSession(_) => t(locale.get(), "session.delete_confirm").to_string(),
+                UiConfirm::DeleteSessions(ids) if ids.len() == 1 => t(locale.get(), "session.delete_confirm").to_string(),
+                UiConfirm::DeleteSessions(ids) => tf(
+                    locale.get(),
+                    "session.delete_many_confirm",
+                    &[("n", &ids.len().to_string())],
+                ),
                 UiConfirm::DeleteFileEntry { path, is_dir } => tf(
                     locale.get(),
                     if *is_dir { "files.delete_directory_confirm" } else { "files.delete_file_confirm" },
@@ -12780,21 +13011,59 @@ fn App() -> impl IntoView {
                 ),
             };
             let action_key = match &action {
+                UiConfirm::EnableFullPermission => "full_permission.confirm_action",
                 UiConfirm::DeleteFolder(_) => "ctx.delete_folder",
-                UiConfirm::DeleteSession(_) => "ctx.delete_session",
+                UiConfirm::DeleteSessions(_) => "ctx.delete_session",
                 UiConfirm::DeleteFileEntry { is_dir: true, .. } => "files.delete_directory",
                 UiConfirm::DeleteFileEntry { is_dir: false, .. } => "files.delete_file",
             };
             view! {
             <div class="overlay">
                 <div class="modal confirm-modal">
-                    <h2>{move || t(locale.get(), "confirm.title")}</h2>
+                    <h2>{move || t(locale.get(), title_key)}</h2>
                     <div class="hint">{message}</div>
                     <div class="row">
                         <button on:click=move |_| ui_confirm.set(None)>{move || t(locale.get(), "settings.cancel")}</button>
-                        <button class="primary" on:click=move |_| {
+                        <button class="primary" class:danger=is_full_permission on:click=move |_| {
                             ui_confirm.set(None);
                             match action_ok.clone() {
+                                UiConfirm::EnableFullPermission => {
+                                    full_permission_busy.set(true);
+                                    let loc = locale.get_untracked();
+                                    spawn_local(async move {
+                                        let (session_id, created_session) = match active_session.get_untracked() {
+                                            Some(session_id) => (session_id, false),
+                                            None => {
+                                                let Some(session_id) = invoke("new_session", JsValue::UNDEFINED).await.as_string() else {
+                                                    full_permission_busy.set(false);
+                                                    return;
+                                                };
+                                                (session_id, true)
+                                            }
+                                        };
+                                        let args = to_value(&serde_json::json!({
+                                            "sessionId": session_id.clone(),
+                                            "enabled": true,
+                                        })).unwrap();
+                                        let enabled = invoke_checked("set_session_full_permission", args)
+                                            .await
+                                            .ok()
+                                            .and_then(|value| value.as_bool())
+                                            .unwrap_or(false);
+                                        if created_session && enabled {
+                                            active_session.set(Some(session_id.clone()));
+                                            items.set(vec![]);
+                                            refresh_session_history();
+                                        }
+                                        if active_session.get_untracked().as_deref() == Some(session_id.as_str()) {
+                                            full_permission_enabled.set(enabled);
+                                        }
+                                        full_permission_busy.set(false);
+                                        if enabled {
+                                            show_toast(&t(loc, "full_permission.enabled"));
+                                        }
+                                    });
+                                }
                                 UiConfirm::DeleteFolder(id) => {
                                     let folders = folders;
                                     spawn_local(async move {
@@ -12805,19 +13074,31 @@ fn App() -> impl IntoView {
                                         }
                                     });
                                 }
-                                UiConfirm::DeleteSession(id) => {
+                                UiConfirm::DeleteSessions(ids) => {
                                     let active_session = active_session;
                                     let items = items;
                                     let transcripts = transcripts;
                                     let running = running;
                                     let pending_turns = pending_turns;
                                     spawn_local(async move {
-                                        let arg = to_value(&serde_json::json!({ "id": id.clone() })).unwrap();
-                                        if invoke_checked("delete_session", arg).await.is_ok() {
-                                            transcripts.update(|m| { m.remove(&id); });
-                                            running.update(|r| { r.remove(&id); });
-                                            pending_turns.update(|m| { m.remove(&id); });
-                                            if active_session.get().as_deref() == Some(id.as_str()) {
+                                        let mut deleted = HashSet::new();
+                                        for id in ids {
+                                            let arg = to_value(&serde_json::json!({ "id": id.clone() })).unwrap();
+                                            if invoke_checked("delete_session", arg).await.is_ok() {
+                                                deleted.insert(id);
+                                            }
+                                        }
+                                        if !deleted.is_empty() {
+                                            transcripts.update(|stored| {
+                                                stored.retain(|id, _| !deleted.contains(id));
+                                            });
+                                            running.update(|stored| {
+                                                stored.retain(|id| !deleted.contains(id));
+                                            });
+                                            pending_turns.update(|stored| {
+                                                stored.retain(|id, _| !deleted.contains(id));
+                                            });
+                                            if active_session.get().is_some_and(|id| deleted.contains(&id)) {
                                                 active_session.set(None);
                                                 items.set(vec![]);
                                             }
@@ -12864,91 +13145,17 @@ fn App() -> impl IntoView {
         }.into_view()
         })}
 
-        {move || model_switch_confirm.get().map(|(id, label, ignores_images)| {
-            let switch_yes = switch_http_model.clone();
-            let switch_without_future_warning = switch_http_model.clone();
-            let yes_id = id.clone();
-            let dont_ask_id = id.clone();
-            let hint_key = if ignores_images {
-                "models.switch_confirm_image_hint"
-            } else {
-                "models.switch_confirm_hint"
-            };
-            let yes_key = if ignores_images {
-                "models.switch_ignore_images"
-            } else {
-                "models.switch_yes"
-            };
-            let dont_ask_key = if ignores_images {
-                "models.switch_ignore_images_dont_ask"
-            } else {
-                "models.switch_dont_ask"
-            };
-            view! {
-                <div class="overlay" data-testid="model-switch-confirm-overlay">
-                    <div class="modal confirm-modal" data-testid="model-switch-confirm">
-                        <h2>{move || t(locale.get(), "models.switch_confirm_title")}</h2>
-                        <div class="hint">{move || tf(
-                            locale.get(),
-                            hint_key,
-                            &[("model", &label)],
-                        )}</div>
-                        <div class="row">
-                            <button on:click=move |_| model_switch_confirm.set(None)>
-                                {move || t(locale.get(), "models.switch_no")}
-                            </button>
-                            <button on:click=move |_| {
-                                model_switch_confirm.set(None);
-                                switch_without_future_warning.call((dont_ask_id.clone(), true));
-                            }>{move || t(locale.get(), dont_ask_key)}</button>
-                            <button class="primary" on:click=move |_| {
-                                model_switch_confirm.set(None);
-                                switch_yes.call((yes_id.clone(), false));
-                            }>{move || t(locale.get(), yes_key)}</button>
-                        </div>
-                    </div>
-                </div>
-            }.into_view()
-        })}
+        <ModelSwitchConfirmOverlay
+            state=ModelSwitchConfirmOverlayState { locale, model_switch_confirm }
+            on_switch=switch_http_model
+        />
 
-        {move || show_proj_settings.get().then(|| view! {
-            <div class="overlay">
-                <div class="modal proj-settings-modal">
-                    <div class="ps-head">
-                        <h2>{move || t(locale.get(), "proj_settings.title")}</h2>
-                        <button type="button" class="ps-close"
-                            title=move || t(locale.get(), "settings.cancel")
-                            on:click=move |_| show_proj_settings.set(false)>{compose_icon("close")}</button>
-                    </div>
-                    <label>
-                        {move || t(locale.get(), "proj_settings.name")}
-                        <input prop:value=move || proj_settings.get().name
-                            on:input=move |ev| { let v = event_target_value(&ev); proj_settings.update(|s| s.name = v); } />
-                    </label>
-                    <label>
-                        {move || t(locale.get(), "proj_settings.description")}
-                        <span class="ps-hint">{move || t(locale.get(), "proj_settings.description_hint")}</span>
-                        <textarea class="ps-textarea" rows="2"
-                            prop:value=move || proj_settings.get().description
-                            on:input=move |ev| { let v = event_target_value(&ev); proj_settings.update(|s| s.description = v); }></textarea>
-                    </label>
-                    <label>
-                        {move || t(locale.get(), "proj_settings.agent_context")}
-                        <span class="ps-hint">{move || t(locale.get(), "proj_settings.agent_context_hint")}</span>
-                        <textarea class="ps-textarea ps-ctx" rows="8"
-                            prop:value=move || proj_settings.get().agent_context
-                            on:input=move |ev| { let v = event_target_value(&ev); proj_settings.update(|s| s.agent_context = v); }></textarea>
-                    </label>
-                    <div class="row">
-                        <button type="button" disabled=move || proj_settings_busy.get()
-                            on:click=move |_| show_proj_settings.set(false)>{move || t(locale.get(), "settings.cancel")}</button>
-                        <button type="button" class="primary"
-                            disabled=move || proj_settings_busy.get() || proj_settings.get().name.trim().is_empty()
-                            on:click=save_proj_settings>{move || t(locale.get(), "settings.save")}</button>
-                    </div>
-                </div>
-            </div>
-        })}
+        <ProjSettingsOverlay
+            state=ProjSettingsOverlayState {
+                locale, show_proj_settings, proj_settings, proj_settings_busy,
+            }
+            on_save=Callback::new(save_proj_settings)
+        />
 
         {move || modal_artifact.get().map(|(path, name, kind)| {
             let session = active_session.get();
@@ -13002,6 +13209,8 @@ fn App() -> impl IntoView {
                 settings_busy, model_form_open, model_form_key, models, model_form_msg, show_acp_agents,
                 acp_agents, active_acp_agent_id, acp_form, acp_form_msg, acp_infos,
                 acp_default_options, acp_default_options_loading, specialists,
+                quick_actions, workflow_templates, workflow_studio: workflow_studio_state,
+                selected_workflow_template,
                 specialist_form_open, memory_view, memory_editor, memory_msg, skills_list,
                 skill_filter_tag, skills_search, skills_msg, plugins_list, plugins_msg, plugin_install_open, cred_status, cred_inputs,
                 custom_credentials, cred_msg, approval_grants, conns_view, conn_form_open,
@@ -13022,6 +13231,7 @@ fn App() -> impl IntoView {
             start_specialist_chat=start_specialist_chat
             refresh_conns=Callback::new(move |_: ()| refresh_conns())
             refresh_skills=Callback::new(move |_: ()| refresh_skills())
+            reload_skills=reload_skills
             refresh_approval_grants=Callback::new(move |_: ()| refresh_approval_grants())
             load_memory_file=Callback::new(load_memory_file)
             load_custom_conn_tools=Callback::new(load_custom_conn_tools)
@@ -13178,6 +13388,10 @@ fn App() -> impl IntoView {
             active_project=project_info projects=proj_list
             runtime_interpreter_form=runtime_interpreter_form object_states=runtime_object_states
             locale=locale selection_popup=selection_popup
+            on_use_in_publication=Callback::new(move |source| {
+                publication_binding_source.set(Some(source));
+                show_publication_workspace.set(true);
+            })
         />
         {move || runtime_environment_pinned.get().then(|| view! {
             <RuntimeEnvironmentPanel selected=runtime_environment pinned=runtime_environment_pinned
@@ -13190,7 +13404,7 @@ fn App() -> impl IntoView {
             runtimes=runtime_infos
         />
         <CapabilitiesOverlay
-            locale=locale show_capabilities=show_capabilities show_memory_files=show_capability_memory
+            locale=locale show_capabilities=show_capabilities
             bootstrap=bootstrap caps=caps busy=busy open_settings_section=open_capability_settings
             start_env_setup=Callback::new(start_env_setup)
         />
@@ -13200,1089 +13414,15 @@ fn App() -> impl IntoView {
             save_onboard_key=save_onboard_key
             dismiss_onboard=Callback::new(dismiss_onboard)
         />
+        <ContextRecoveryOverlay
+            state=ContextRecoveryOverlayState {
+                locale, context_recovery_dialog, context_recovery_busy, context_recovery_error,
+            }
+            on_compact=compact_context_recovery
+            on_new_session=new_session_context_recovery
+        />
         <ContextMenuPortal menu=ctx_menu.read_only() set_menu=ctx_menu.write_only() on_pick=on_ctx_pick />
         </div>
-    }
-}
-
-/// True for items whose `render_item` produces an empty view, so the thread
-/// loop can drop their wrapper `<div>` and avoid a dangling `.thread` gap (#19).
-fn renders_nothing(item: &ChatItem) -> bool {
-    matches!(item, ChatItem::Assistant { text, .. } if text.trim().is_empty())
-        || matches!(item, ChatItem::Tool { name, .. } if name == "attempt_completion")
-}
-
-fn class_for(item: &ChatItem) -> &'static str {
-    match item {
-        ChatItem::User(_) => "msg user",
-        ChatItem::QueuedUser { .. } => "msg user queued",
-        ChatItem::Assistant { text, .. } if text.starts_with("Error: ") => "tool-wrap",
-        ChatItem::Assistant { .. } => "msg assistant",
-        ChatItem::Reasoning(_) => "msg reasoning",
-        ChatItem::Tool { name, .. } if is_run_monitor_tool(name) => "tool-wrap run-monitor-wrap",
-        ChatItem::Tool { name, .. } if is_image_generation_tool(name) => {
-            "tool-wrap image-generation-wrap"
-        }
-        ChatItem::Tool { .. } => "tool-wrap",
-        ChatItem::ApprovalPending { .. } => "tool-wrap approval-wrap-row",
-        ChatItem::AcpPermission { .. } => "tool-wrap approval-wrap-row",
-        ChatItem::AcpTool { .. } => "tool-wrap",
-        ChatItem::Usage { .. } => "usage-row",
-        ChatItem::ReviewTransition { .. } => "review-transition-row",
-        ChatItem::Review(_) => "tool-wrap",
-        ChatItem::Plan(_) => "tool-wrap plan-wrap",
-        ChatItem::Question(_) => "tool-wrap plan-question-wrap",
-    }
-}
-
-/// "482" below 1k, "12.3k" above — same scale the status bar uses.
-fn fmt_tokens(n: u64) -> String {
-    if n < 1000 {
-        n.to_string()
-    } else {
-        format!("{:.1}k", n as f64 / 1000.0)
-    }
-}
-
-#[cfg(test)]
-mod token_format_tests {
-    use super::fmt_tokens;
-
-    #[test]
-    fn small_counts_are_not_rounded_to_zero() {
-        assert_eq!(fmt_tokens(81), "81");
-        assert_eq!(fmt_tokens(136_286), "136.3k");
-    }
-}
-
-/// One thread render unit: either a single message, or a coalesced steps panel.
-#[derive(Clone)]
-enum ThreadRow {
-    Item {
-        i: usize,
-        item: ChatItem,
-        timestamp: Option<i64>,
-        commentary: bool,
-        compact_assistant: bool,
-        can_undo: bool,
-    },
-    Steps {
-        items: Vec<ChatItem>,
-        live: bool,
-        ui_indices: String,
-    },
-    Activity {
-        items: Vec<ChatItem>,
-        ui_indices: String,
-    },
-}
-
-/// Compact, foldable summary of consecutive tool calls. Collapsed by default;
-/// auto-opens while it is the live tail so progress stays visible.
-///
-/// Built as a manual accordion (signal + `class:open`) rather than
-/// `<details>/<summary>`: the UA disclosure marker survives `list-style:none`
-/// + `::-webkit-details-marker` here (WebKit and Blink alike), and there is no
-/// portable way to drop it — so we don't render one.
-fn disclosure_open(states: RwSignal<HashMap<String, bool>>, id: &str, automatic: bool) -> bool {
-    states.with(|values| values.get(id).copied().unwrap_or(automatic))
-}
-
-fn toggle_disclosure(states: RwSignal<HashMap<String, bool>>, id: &str, automatic: bool) {
-    states.update(|values| {
-        let current = values.get(id).copied().unwrap_or(automatic);
-        values.insert(id.to_string(), !current);
-    });
-}
-
-/// Collapsed-header label for a step group. `elapsed` is the pre-formatted run
-/// duration, and is only ever `Some` for a settled step-count header — the
-/// running and activity-done headers show it in the meta slot instead.
-fn steps_title(
-    locale: Locale,
-    completed_turn: bool,
-    live: bool,
-    n_tools: usize,
-    elapsed: Option<&str>,
-) -> String {
-    match (completed_turn, live, n_tools, elapsed) {
-        (true, _, _, _) => t(locale, "chat.activity_done").to_string(),
-        (_, true, _, _) => t(locale, "chat.steps_running").to_string(),
-        (_, _, 1, None) => t(locale, "chat.steps_1").to_string(),
-        (_, _, 1, Some(d)) => tf(locale, "chat.steps_1_time", &[("t", d)]),
-        (_, _, n, None) => tf(locale, "chat.steps_n", &[("n", &n.to_string())]),
-        (_, _, n, Some(d)) => tf(
-            locale,
-            "chat.steps_n_time",
-            &[("n", &n.to_string()), ("t", d)],
-        ),
-    }
-}
-
-#[cfg(test)]
-mod steps_title_tests {
-    use super::{steps_title, Locale};
-
-    #[test]
-    fn folds_the_run_duration_into_settled_step_counts() {
-        assert_eq!(steps_title(Locale::En, false, false, 1, None), "Ran 1 step");
-        assert_eq!(
-            steps_title(Locale::En, false, false, 1, Some("2s")),
-            "Ran 1 step · 2s"
-        );
-        assert_eq!(
-            steps_title(Locale::Zh, false, false, 3, Some("1.4s")),
-            "已执行 3 步 · 1.4s"
-        );
-    }
-
-    #[test]
-    fn running_and_done_headers_ignore_the_duration() {
-        assert_eq!(
-            steps_title(Locale::En, false, true, 3, Some("2s")),
-            "Working…"
-        );
-        assert_eq!(
-            steps_title(Locale::En, true, false, 3, Some("2s")),
-            steps_title(Locale::En, true, false, 3, None)
-        );
-    }
-}
-
-fn render_steps_group(
-    items: Vec<ChatItem>,
-    live: bool,
-    completed_turn: bool,
-    group_id: String,
-    disclosure_state: RwSignal<HashMap<String, bool>>,
-) -> impl IntoView {
-    let locale = use_locale();
-    let n_tools = items
-        .iter()
-        .filter(|c| matches!(c, ChatItem::Tool { .. } | ChatItem::AcpTool { .. }))
-        .count();
-    let now = now_ms();
-    let total_ms: u64 = items
-        .iter()
-        .map(|c| match c {
-            ChatItem::Tool {
-                duration_ms: Some(d),
-                ..
-            } => *d,
-            ChatItem::Tool {
-                duration_ms: None,
-                started_at_ms: Some(s),
-                ok: None,
-                ..
-            } if live => now.saturating_sub(*s),
-            _ => 0,
-        })
-        .sum();
-    let total_label =
-        (total_ms > 0 && (!live || n_tools > 0)).then(|| format_duration_ms(total_ms));
-    // A settled step-count header reads better with the duration inline; the
-    // running and activity-done headers keep it in the right-aligned meta slot,
-    // where it doubles as a ticking total.
-    let inline_time = (!completed_turn && !live)
-        .then(|| total_label.clone())
-        .flatten();
-    let meta_label = inline_time.is_none().then_some(total_label).flatten();
-    let title = move || {
-        steps_title(
-            locale.get(),
-            completed_turn,
-            live,
-            n_tools,
-            inline_time.as_deref(),
-        )
-    };
-    // The group re-renders on every streaming delta (fingerprint-keyed row),
-    // so this static line tracks the in-flight step while collapsed.
-    let now_line = live.then(|| steps_now_line(&items)).flatten();
-    let rows = items.into_iter().enumerate().map(|(position, it)| match it {
-        ChatItem::Assistant { text, .. } => {
-            let step_id = format!("{group_id}:progress:{position}");
-            let class_id = step_id.clone();
-            let aria_id = step_id.clone();
-            let toggle_id = step_id.clone();
-            let detail: String = text
-                .lines()
-                .find(|line| !line.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(100)
-                .collect();
-            let html = md_to_html(&text);
-            view! {
-                <div class="step step-progress"
-                    class:open=move || disclosure_open(disclosure_state, &class_id, false)>
-                    <button type="button" class="step-head"
-                        aria-expanded=move || disclosure_open(disclosure_state, &aria_id, false).to_string()
-                        on:click=move |_| toggle_disclosure(disclosure_state, &toggle_id, false)>
-                        <span class="step-icon progress"></span>
-                        <span class="step-name">{move || t(locale.get(), "chat.progress")}</span>
-                        <span class="step-detail">{detail}</span>
-                    </button>
-                    <div class="step-progress-body body md" inner_html=html></div>
-                </div>
-            }.into_view()
-        }
-        ChatItem::Reasoning(text) => {
-            let step_id = format!("{group_id}:reasoning:{position}");
-            let class_id = step_id.clone();
-            let aria_id = step_id.clone();
-            let toggle_id = step_id.clone();
-            view! {
-                <div class="step step-think"
-                    class:open=move || disclosure_open(disclosure_state, &class_id, false)>
-                    <button type="button" class="step-head"
-                        aria-expanded=move || disclosure_open(disclosure_state, &aria_id, false).to_string()
-                        on:click=move |_| toggle_disclosure(disclosure_state, &toggle_id, false)>
-                        <span class="step-icon think"></span>
-                        <span class="step-name">{move || t(locale.get(), "chat.thinking")}</span>
-                    </button>
-                    <div class="step-think-body">{text}</div>
-                </div>
-            }.into_view()
-        }
-        ChatItem::Tool { name, ok, input, output, started_at_ms, duration_ms, .. } => {
-            let step_id = format!("{group_id}:tool:{position}");
-            let automatic = ok.is_none() && live;
-            let class_id = step_id.clone();
-            let aria_id = step_id.clone();
-            let toggle_id = step_id.clone();
-            let (badge_key, title) = tool_card_label(&name, &input);
-            let mut detail: String = input
-                .lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim()
-                .chars().take(80).collect();
-            if detail == title {
-                detail.clear();
-            }
-            let lines = if output.is_empty() { 0 } else { output.lines().count() };
-            let has_body = !input.is_empty() || !output.is_empty();
-            let icon = match ok {
-                Some(true) => view! { <span class="step-icon ok">"✓"</span> }.into_view(),
-                Some(false) => view! { <span class="step-icon fail">"✗"</span> }.into_view(),
-                None => view! { <span class="step-icon run"><span class="run-dot"></span></span> }.into_view(),
-            };
-            let meta_text = step_tool_meta(locale.get(), duration_ms, started_at_ms, ok, lines, now);
-            let meta = meta_text.map(|text| view! { <span class="step-meta">{text}</span> });
-            view! {
-                <div class="step"
-                    class:open=move || disclosure_open(disclosure_state, &class_id, automatic)
-                    class=("no-body", !has_body)>
-                    <button type="button" class="step-head" disabled=!has_body
-                        aria-expanded=move || (has_body && disclosure_open(disclosure_state, &aria_id, automatic)).to_string()
-                        on:click=move |_| {
-                        if has_body {
-                            toggle_disclosure(disclosure_state, &toggle_id, automatic)
-                        }
-                    }>
-                        {icon}
-                        {badge_key.map(|key| view! {
-                            <span class="tool-badge">{move || t(locale.get(), key)}</span>
-                        })}
-                        <span class="step-name">{title}</span>
-                        {(!detail.is_empty()).then(|| view! { <span class="step-detail">{detail}</span> })}
-                        {meta}
-                    </button>
-                    {has_body.then(|| view! {
-                        <div class="step-body">
-                            {(!input.is_empty()).then(|| view! { <pre class="tool-input">{input.clone()}</pre> })}
-                            {(!output.is_empty()).then(|| view! { <pre class="tool-output">{output.clone()}</pre> })}
-                        </div>
-                    })}
-                </div>
-            }.into_view()
-        }
-        ChatItem::AcpTool { call_id, title, kind, status, content, locations, .. } => {
-            let failed = status == "failed";
-            let done = matches!(status.as_str(), "completed" | "failed");
-            let running = !done;
-            let stable_part = if call_id.is_empty() {
-                format!("position-{position}")
-            } else {
-                call_id.clone()
-            };
-            let step_id = format!("{group_id}:acp:{stable_part}");
-            let automatic = running && live;
-            let class_id = step_id.clone();
-            let aria_id = step_id.clone();
-            let toggle_id = step_id.clone();
-            let detail = acp_tool_step_detail(&kind, &content, &locations);
-            let body = acp_tool_step_body(&content, &locations);
-            let has_body = !body.is_empty();
-            let icon = if failed {
-                view! { <span class="step-icon fail">"✗"</span> }.into_view()
-            } else if done {
-                view! { <span class="step-icon ok">"✓"</span> }.into_view()
-            } else {
-                view! { <span class="step-icon run"><span class="run-dot"></span></span> }.into_view()
-            };
-            let meta = (!done).then(|| status.clone());
-            view! {
-                <div class="step acp-tool" data-testid="acp-tool" data-status=status.clone()
-                    class:open=move || disclosure_open(disclosure_state, &class_id, automatic)
-                    class=("no-body", !has_body)>
-                    <button type="button" class="step-head" disabled=!has_body
-                        aria-expanded=move || (has_body && disclosure_open(disclosure_state, &aria_id, automatic)).to_string()
-                        on:click=move |_| {
-                        if has_body {
-                            toggle_disclosure(disclosure_state, &toggle_id, automatic)
-                        }
-                    }>
-                        {icon}
-                        <span class="step-name">{title.clone()}</span>
-                        {(!detail.is_empty()).then(|| view! { <span class="step-detail">{detail.clone()}</span> })}
-                        {meta.map(|text| view! { <span class="step-meta">{text}</span> })}
-                    </button>
-                    {has_body.then(|| view! {
-                        <div class="step-body">
-                            <pre class="tool-output">{body.clone()}</pre>
-                        </div>
-                    })}
-                </div>
-            }.into_view()
-        }
-        _ => view! {}.into_view(),
-    }).collect_view();
-    let class_group_id = group_id.clone();
-    let aria_group_id = group_id.clone();
-    let toggle_group_id = group_id.clone();
-    view! {
-        <div class="steps"
-            class=("activity-summary", completed_turn)
-            class:open=move || disclosure_open(disclosure_state, &class_group_id, live)>
-            <button type="button" class="steps-head"
-                aria-expanded=move || disclosure_open(disclosure_state, &aria_group_id, live).to_string()
-                on:click=move |_| {
-                toggle_disclosure(disclosure_state, &toggle_group_id, live)
-            }>
-                <span class="steps-chevron"></span>
-                <span class="steps-title">{title}</span>
-                {now_line.map(|text| view! { <span class="steps-now">{text}</span> })}
-                {meta_label.map(|label| view! { <span class="steps-meta">{label}</span> })}
-            </button>
-            <div class="steps-body">{rows}</div>
-        </div>
-    }
-}
-
-/// Latest step of a live run as "name · detail", shown in the collapsed
-/// steps header so folding the panel hides detail, not progress.
-fn steps_now_line(items: &[ChatItem]) -> Option<String> {
-    let first_line = |s: &str| -> String {
-        s.lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(80)
-            .collect()
-    };
-    items.iter().rev().find_map(|item| match item {
-        ChatItem::Tool { name, input, .. } => {
-            let (_, title) = tool_card_label(name, input);
-            let detail = first_line(input);
-            Some(if detail.is_empty() || detail == title {
-                title
-            } else {
-                format!("{title} · {detail}")
-            })
-        }
-        ChatItem::AcpTool {
-            title,
-            kind,
-            content,
-            locations,
-            ..
-        } => {
-            let detail = acp_tool_step_detail(kind, content, locations);
-            Some(if detail.is_empty() {
-                title.clone()
-            } else {
-                format!("{title} · {detail}")
-            })
-        }
-        _ => None,
-    })
-}
-
-#[cfg(test)]
-mod steps_now_line_tests {
-    use super::steps_now_line;
-    use crate::dto::ChatItem;
-
-    fn tool(name: &str, input: &str) -> ChatItem {
-        ChatItem::Tool {
-            name: name.into(),
-            ok: None,
-            input: input.into(),
-            output: String::new(),
-            started_at_ms: None,
-            duration_ms: None,
-        }
-    }
-
-    #[test]
-    fn shows_latest_step() {
-        let items = vec![
-            ChatItem::Reasoning("hmm".into()),
-            tool("python", "\nfrom pypdf import PdfReader\nmore"),
-        ];
-        assert_eq!(
-            steps_now_line(&items),
-            Some("python · from pypdf import PdfReader".into())
-        );
-        assert_eq!(steps_now_line(&[ChatItem::Reasoning("hmm".into())]), None);
-        assert_eq!(steps_now_line(&[]), None);
-    }
-}
-
-fn acp_tool_is_terminal_stub(content: &str) -> bool {
-    let trimmed = content.trim();
-    trimmed.starts_with('[') && trimmed.contains("\"terminalId\"") && !trimmed.contains('\n')
-}
-
-fn acp_tool_step_detail(kind: &str, content: &str, locations: &str) -> String {
-    let from_locations = locations
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim();
-    if !from_locations.is_empty() {
-        return from_locations.chars().take(80).collect();
-    }
-    if acp_tool_is_terminal_stub(content) || content.trim().is_empty() {
-        return kind.chars().take(80).collect();
-    }
-    content
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or("")
-        .trim()
-        .chars()
-        .take(80)
-        .collect()
-}
-
-fn acp_tool_step_body(content: &str, locations: &str) -> String {
-    let mut parts = Vec::new();
-    if !locations.trim().is_empty() {
-        parts.push(locations.trim().to_string());
-    }
-    if !content.trim().is_empty() && !acp_tool_is_terminal_stub(content) {
-        parts.push(content.trim().to_string());
-    }
-    parts.join("\n")
-}
-
-fn run_output_preview(run: &RunRecord) -> String {
-    let mut output = match (&run.stdout_tail, &run.stderr_tail) {
-        (Some(stdout), Some(stderr)) if !stdout.is_empty() && !stderr.is_empty() => {
-            format!("{stdout}\n[stderr]\n{stderr}")
-        }
-        (Some(stdout), _) => stdout.clone(),
-        (_, Some(stderr)) => stderr.clone(),
-        _ => String::new(),
-    };
-    let lines = output.lines().collect::<Vec<_>>();
-    if lines.len() > 8 {
-        output = lines[lines.len() - 8..].join("\n");
-    }
-    output
-}
-
-#[component]
-fn RunMonitorCard(
-    run_id: String,
-    runs: RwSignal<Vec<RunRecord>>,
-    tool_ok: Option<bool>,
-    tool_output: String,
-) -> impl IntoView {
-    let locale = use_locale();
-    let fallback = serde_json::from_str::<RunRecord>(&tool_output).ok();
-    let lookup_id = run_id.clone();
-    // Outside the card closure on purpose: the run list refresh re-renders the
-    // body every few seconds, which would snap a native `<details>` shut while
-    // the user is reading it.
-    let env_open = create_rw_signal(false);
-    view! {
-        {move || {
-            let run = runs
-                .get()
-                .into_iter()
-                .find(|run| run.id == lookup_id)
-                .or_else(|| fallback.clone());
-            let Some(run) = run else {
-                let failed = tool_ok == Some(false);
-                let status = if failed { "failed" } else { "running" };
-                let status_class = format!("run-status {status}");
-                let detail = if failed && !tool_output.trim().is_empty() {
-                    tool_output.clone()
-                } else {
-                    t(locale.get(), "runs.waiting_record").to_string()
-                };
-                return view! {
-                    <article class="run-monitor-card" data-testid="run-monitor-card" data-run-id=run_id.clone()>
-                        <div class="run-monitor-head">
-                            <span class="run-monitor-icon"><span class="run-dot"></span></span>
-                            <div class="run-monitor-title">
-                                <strong>{t(locale.get(), "runs.monitoring")}</strong>
-                                <code>{run_id.clone()}</code>
-                            </div>
-                            <span class=status_class>{run_status_label(locale.get(), status)}</span>
-                        </div>
-                        <div class="run-monitor-empty">{detail}</div>
-                    </article>
-                }.into_view();
-            };
-            let title = run_title(&run);
-            let status = run.status.clone();
-            let status_class = format!("run-status {status}");
-            let active = matches!(status.as_str(), "submitted" | "running" | "cancelling");
-            let cancellable = matches!(status.as_str(), "submitted" | "running");
-            let started = run.started_at.unwrap_or(run.created_at);
-            let ended = run.ended_at.unwrap_or_else(|| js_sys::Date::now() as i64 / 1000);
-            let elapsed_value = transfer_duration(ended.saturating_sub(started) as u64);
-            let elapsed = tf(locale.get(), "runs.elapsed", &[("time", &elapsed_value)]);
-            let mut meta = format!("{} · {} · {elapsed}", run.context_id, run.kind);
-            // The wall limit only tells the user anything while the run can still
-            // hit it, so finished runs keep the shorter line.
-            if let Some(limit) = run.timeout_secs.filter(|_| active).filter(|secs| *secs > 0) {
-                let limit = transfer_duration(limit as u64);
-                meta.push_str(" · ");
-                meta.push_str(&tf(locale.get(), "runs.timeout", &[("time", &limit)]));
-            }
-            let progress = run_progress(&run);
-            let output = run_output_preview(&run);
-            let command = run.command.clone().filter(|value| !value.trim().is_empty());
-            let remote_workdir = run.remote_workdir.clone();
-            let poll_error = run.last_poll_error.clone().filter(|value| !value.trim().is_empty());
-            // ponytail: flat `key: value` rows only — nested `config`/`capabilities`
-            // render as compact JSON, not a tree. Unparseable or empty snapshots
-            // (old rows, transfer runs) yield no pairs, so the block disappears.
-            let env_pairs = research::metadata_pairs(&run.env_snapshot_json);
-            let cancel_id = run.id.clone();
-            view! {
-                <article class="run-monitor-card" data-testid="run-monitor-card" data-run-id=run.id>
-                    <div class="run-monitor-head">
-                        <span class="run-monitor-icon">{
-                            if active {
-                                view! { <span class="run-dot"></span> }.into_view()
-                            } else if status == "succeeded" {
-                                view! { <span class="run-monitor-done">"✓"</span> }.into_view()
-                            } else {
-                                view! { <span class="run-monitor-failed">"!"</span> }.into_view()
-                            }
-                        }</span>
-                        <div class="run-monitor-title">
-                            <strong>{title}</strong>
-                            <code>{lookup_id.clone()}</code>
-                        </div>
-                        <span class=status_class>{run_status_label(locale.get(), &status)}</span>
-                        {cancellable.then(|| view! {
-                            <button type="button" class="icon-btn run-monitor-cancel"
-                                title=t(locale.get(), "runs.cancel")
-                                aria-label=t(locale.get(), "runs.cancel")
-                                on:click=move |_| {
-                                    let run_id = cancel_id.clone();
-                                    spawn_local(async move {
-                                        let arg = to_value(&serde_json::json!({ "runId": run_id })).unwrap();
-                                        let _ = invoke("cancel_run", arg).await;
-                                    });
-                                }>{compose_icon("close")}</button>
-                        })}
-                    </div>
-                    <div class="run-monitor-meta">{meta}</div>
-                    {progress.map(|progress| run_progress_meter(progress, locale.get()))}
-                    {command.map(|command| view! { <div class="run-monitor-command">{command}</div> })}
-                    {remote_workdir.map(|workdir| view! {
-                        <div class="run-monitor-remote">
-                            <span>{t(locale.get(), "runs.remote_workdir")}</span>
-                            <code>{workdir}</code>
-                        </div>
-                    })}
-                    {(!output.is_empty()).then(|| view! {
-                        <div class="run-monitor-output">
-                            <span>{t(locale.get(), "runs.output")}</span>
-                            <pre>{output}</pre>
-                        </div>
-                    })}
-                    {(!env_pairs.is_empty()).then(|| view! {
-                        <details class="run-monitor-env" data-testid="run-monitor-env"
-                            open=env_open.get()>
-                            <summary on:click=move |event| {
-                                event.prevent_default();
-                                env_open.update(|open| *open = !*open);
-                            }>{t(locale.get(), "runs.environment")}</summary>
-                            <dl>
-                                {env_pairs.into_iter().map(|(key, value)| view! {
-                                    <dt>{key}</dt>
-                                    <dd>{value}</dd>
-                                }).collect_view()}
-                            </dl>
-                        </details>
-                    })}
-                    {poll_error.map(|error| view! { <div class="context-error">{error}</div> })}
-                </article>
-            }.into_view()
-        }}
-    }
-}
-
-fn render_item(
-    ui_index: usize,
-    item: &ChatItem,
-    timestamp: Option<i64>,
-    artifacts: &[Artifact],
-    on_artifact: Callback<usize>,
-    on_file: Callback<ModalArtifact>,
-    runs: RwSignal<Vec<RunRecord>>,
-    busy: ReadSignal<bool>,
-    compact_assistant: bool,
-    can_modify: bool,
-    can_undo: bool,
-    on_edit: impl Fn(usize) + Clone + 'static,
-    on_branch: impl Fn(usize) + Clone + 'static,
-    on_undo: Callback<usize>,
-    session_id: String,
-    on_approval: Callback<(String, bool, Option<String>, String)>,
-    on_resume: Callback<usize>,
-    on_queue: Callback<QueueOp>,
-    plan_mode_active: Signal<bool>,
-    plan_compat: Signal<bool>,
-    on_plan_decision: Callback<PlanDecision>,
-    on_question_answer: Callback<(usize, Option<String>, String)>,
-    on_review_jump: Callback<usize>,
-) -> impl IntoView {
-    let locale = use_locale();
-    match item {
-        ChatItem::User(s) => view! {
-            <UserMessage
-                text=s.clone()
-                timestamp=timestamp
-                ui_index=ui_index
-                busy=busy
-                can_modify=can_modify
-                on_copy=Callback::new(copy_text)
-                on_edit=Callback::new(on_edit)
-                on_branch=Callback::new(on_branch)
-                on_file=on_file
-            />
-        }.into_view(),
-        ChatItem::QueuedUser { id, text } => view! {
-            <QueuedMessage
-                id=*id
-                text=text.clone()
-                can_cut_in=can_modify
-                on_queue=on_queue
-            />
-        }.into_view(),
-        ChatItem::Assistant { text, .. } if text.trim().is_empty() => view! {}.into_view(),
-        ChatItem::Assistant { text, .. } if text.starts_with("Error: ") => {
-            let msg = text.strip_prefix("Error: ").unwrap_or(text.as_str()).to_string();
-            let copy = msg.clone();
-            let hint_src = msg.clone();
-            view! {
-                <div class="finding err">
-                    <div class="finding-head">
-                        <span class="finding-tag">{move || format!("● {}", t(locale.get(), "chat.error"))}</span>
-                        <span class="finding-title">{msg}</span>
-                        {can_modify.then(|| view! {
-                            <button type="button" class="tool-btn"
-                                disabled=move || busy.get()
-                                on:click=move |_| on_resume.call(ui_index)>
-                                {move || t(locale.get(), "chat.resume")}
-                            </button>
-                        })}
-                        <button type="button" class="tool-btn card-copy"
-                            title=move || t(locale.get(), "ctx.copy_message")
-                            on:click=move |_| copy_text(copy.clone())>
-                            {move || t(locale.get(), "msg.copy")}
-                        </button>
-                    </div>
-                    {move || i18n::api_error_hint(locale.get(), &hint_src).map(|hint| view! {
-                        <div class="finding-body">{hint}</div>
-                    })}
-                </div>
-            }.into_view()
-        }
-        ChatItem::Assistant { text, .. } if compact_assistant => view! {
-            <div class="assistant-wrap">
-                <div class="body md" inner_html=md_to_html(text)></div>
-            </div>
-        }.into_view(),
-        ChatItem::Assistant { text, model, resources } => view! {
-            <AssistantMessage
-                text=text.clone()
-                model=model.clone()
-                timestamp=timestamp
-                resources=resources.clone()
-                artifacts=artifacts.to_vec()
-                source_item=ui_index
-                on_artifact=on_artifact
-                on_file=on_file
-                on_copy=Callback::new(copy_text)
-                can_undo=can_undo
-                on_undo=on_undo
-            />
-        }.into_view(),
-        ChatItem::Tool { name, .. } if name == "attempt_completion" => view! {}.into_view(),
-        ChatItem::Tool { name, ok, input, output, .. } if is_run_monitor_tool(name) => view! {
-            <RunMonitorCard
-                run_id=input.trim().to_string()
-                runs=runs
-                tool_ok=*ok
-                tool_output=output.clone()
-            />
-        }.into_view(),
-        ChatItem::Tool { name, ok, input, output, .. } if is_image_generation_tool(name) => view! {
-            <ImageGenerationCard
-                path=input.trim().to_string()
-                ok=*ok
-                output=output.clone()
-                on_file=on_file
-            />
-        }.into_view(),
-        ChatItem::Reasoning(s) => {
-            view! {
-                <details class="rz">
-                    <summary>{move || t(locale.get(), "chat.thinking")}</summary>
-                    <div class="body">{s.clone()}</div>
-                </details>
-            }.into_view()
-        }
-        ChatItem::Tool { name, ok, input, output, .. } => view! {
-            <ToolBlock name=name.clone() ok=*ok input=input.clone() output=output.clone() />
-        }.into_view(),
-        ChatItem::Usage { input, output, reasoning, cached } => {
-            let (input, output, reasoning, cached) = (*input, *output, *reasoning, *cached);
-            view! {
-                <div class="usage-line" title=move || t(locale.get(), "msg.usage_title")>
-                    {move || {
-                        let loc = locale.get();
-                        let mut s = tf(loc, "msg.usage", &[
-                            ("in", &fmt_tokens(input)),
-                            ("out", &fmt_tokens(output)),
-                        ]);
-                        if cached > 0 {
-                            s.push_str(&tf(loc, "msg.usage.cached", &[("c", &fmt_tokens(cached))]));
-                        }
-                        if reasoning > 0 {
-                            s.push_str(&tf(loc, "msg.usage.reasoning", &[("r", &fmt_tokens(reasoning))]));
-                        }
-                        s
-                    }}
-                </div>
-            }.into_view()
-        }
-        ChatItem::AcpTool { title, status, content, locations, .. } => view! {
-            <article class="tool-card" data-testid="acp-tool" data-status=status.clone()>
-                <header><strong>{title.clone()}</strong><span>{status.clone()}</span></header>
-                {(!content.is_empty()).then(|| view! { <pre>{content.clone()}</pre> })}
-                {(!locations.is_empty()).then(|| view! { <pre>{locations.clone()}</pre> })}
-            </article>
-        }.into_view(),
-        ChatItem::ApprovalPending { tool, preview, message: _ } => view! {
-            <ApprovalCard tool=tool.clone() preview=preview.clone() session_id=session_id.clone() on_decide=on_approval />
-        }.into_view(),
-        ChatItem::AcpPermission { request_id, tool, options } => {
-            let request_id = request_id.clone();
-            view! {
-                <article class="approval-card" data-testid="acp-permission-card">
-                    <header><strong>{tool.clone()}</strong><span>"ACP permission"</span></header>
-                    <footer class="approval-actions">
-                        {options.clone().into_iter().map(|option| {
-                            let request_id = request_id.clone();
-                            let option_id = option.id.clone();
-                            let class = if option.kind.starts_with("allow") { "primary" } else { "" };
-                            view! {
-                                <button type="button" class=class on:click=move |_| {
-                                    let request_id = request_id.clone();
-                                    let option_id = option_id.clone();
-                                    spawn_local(async move {
-                                        let args = to_value(&serde_json::json!({ "requestId": request_id, "optionId": option_id })).unwrap();
-                                        let _ = invoke_checked("respond_acp_permission", args).await;
-                                    });
-                                }>{option.name}</button>
-                            }
-                        }).collect_view()}
-                    </footer>
-                </article>
-            }.into_view()
-        }
-        ChatItem::ReviewTransition { phase, model } => {
-            let (icon, message_key, data_phase) = match phase {
-                ReviewTransitionPhase::Reviewing => {
-                    ("↗", "review.transition_to_reviewer", "reviewing")
-                }
-                ReviewTransitionPhase::Correcting => {
-                    ("↩", "review.transition_to_agent", "correcting")
-                }
-                ReviewTransitionPhase::Passed => {
-                    ("✓", "review.transition_passed", "passed")
-                }
-            };
-            let model = model.clone();
-            view! {
-                <div class="review-transition" data-phase=data_phase>
-                    <span class="review-transition-line"></span>
-                    <span class="review-transition-icon">{icon}</span>
-                    <span class="review-transition-text">{move || t(locale.get(), message_key)}</span>
-                    {model.map(|model| view! { <span class="review-transition-model">{model}</span> })}
-                    <span class="review-transition-line"></span>
-                </div>
-            }.into_view()
-        }
-        ChatItem::Plan(plan) => {
-            let streaming = plan.state == PlanState::Streaming;
-            let entries = plan.entries.clone();
-            view! {
-                <article class="plan-card" class:streaming=streaming
-                    class:compat=move || plan_compat.get() data-testid="plan-card">
-                    <header class="plan-card-head">
-                        <span class="plan-card-icon">{compose_icon("plan")}</span>
-                        <div>
-                            <strong>{move || t(locale.get(), "plan.card.title")}</strong>
-                            {move || if streaming {
-                                Some(view! { <span>{t(locale.get(), "plan.card.streaming")}</span> })
-                            } else {
-                                plan_mode_active.get().then(|| view! {
-                                    <span>{t(locale.get(), "plan.card.ready")}</span>
-                                })
-                            }}
-                        </div>
-                        {move || plan_compat.get().then(|| view! {
-                            <span class="plan-card-compat" data-testid="plan-compat"
-                                title=move || t(locale.get(), "plan.compat_full")>
-                                {move || t(locale.get(), "plan.compat")}
-                            </span>
-                        })}
-                    </header>
-                    <ul class="plan-card-body" data-testid="plan-entries">
-                        {entries.into_iter().map(|entry| {
-                            let (status, mark, label) = match entry.status {
-                                PlanStatus::Completed => ("completed", "✓", "plan.status.completed"),
-                                PlanStatus::InProgress => ("in_progress", "▸", "plan.status.in_progress"),
-                                PlanStatus::Pending => ("pending", "", "plan.status.pending"),
-                            };
-                            let high = entry.priority == PlanPriority::High;
-                            view! {
-                                <li data-status=status>
-                                    <span class="plan-entry-mark" role="img"
-                                        aria-label=move || t(locale.get(), label)>{mark}</span>
-                                    <span class="plan-entry-text">{entry.content}</span>
-                                    {high.then(|| view! {
-                                        <span class="plan-entry-priority" role="img"
-                                            aria-label=move || t(locale.get(), "plan.priority_high")>"!"</span>
-                                    })}
-                                </li>
-                            }
-                        }).collect_view()}
-                    </ul>
-                    {move || plan_mode_active.get().then(|| view! {
-                        <footer class="plan-card-actions">
-                            <button type="button" class="primary" data-testid="plan-approve"
-                                on:click=move |_| on_plan_decision.call(PlanDecision::Approve)>
-                                {move || t(locale.get(), "plan.approve")}
-                            </button>
-                            <button type="button" data-testid="plan-modify"
-                                on:click=move |_| on_plan_decision.call(PlanDecision::Modify)>
-                                {move || t(locale.get(), "plan.modify")}
-                            </button>
-                            <button type="button" data-testid="plan-save-exit"
-                                on:click=move |_| on_plan_decision.call(PlanDecision::SaveExit)>
-                                {move || t(locale.get(), "plan.save_exit")}
-                            </button>
-                        </footer>
-                    })}
-                </article>
-            }.into_view()
-        }
-        ChatItem::Question(question) => {
-            let state = question.state;
-            let pending = state == QuestionState::Pending;
-            let request_id = question.request_id.clone();
-            let options = question.options.clone();
-            // A question with no options can only be answered freeform.
-            let allow_freeform = question.allow_freeform || options.is_empty();
-            let freeform = create_rw_signal(String::new());
-            let data_state = match state {
-                QuestionState::Pending => "pending",
-                QuestionState::Answered => "answered",
-                QuestionState::Expired => "expired",
-            };
-            let request_id_keydown = request_id.clone();
-            let request_id_click = request_id.clone();
-            view! {
-                <section class="plan-question-card" data-testid="question-card" data-state=data_state>
-                    <div class="plan-question-head">
-                        <span class="plan-question-icon">{compose_icon("chat")}</span>
-                        <strong>{move || t(locale.get(), "plan.question.title")}</strong>
-                    </div>
-                    <p class="plan-question-text">{question.question.clone()}</p>
-                    {(pending && !options.is_empty()).then(|| view! {
-                        <div class="plan-question-options">{options.into_iter().map(|option| {
-                            let request_id = request_id.clone();
-                            let answer = option.label.clone();
-                            view! {
-                                <button type="button"
-                                    on:click=move |_| on_question_answer.call((ui_index, request_id.clone(), answer.clone()))>
-                                    <strong>{option.label}</strong>
-                                    {(!option.description.is_empty()).then(|| view! { <span>{option.description}</span> })}
-                                </button>
-                            }
-                        }).collect_view()}</div>
-                    })}
-                    {(pending && allow_freeform).then(|| view! {
-                        <div class="plan-question-freeform">
-                            <input type="text" prop:value=move || freeform.get()
-                                placeholder=move || t(locale.get(), "plan.question.placeholder")
-                                on:input=move |event| freeform.set(event_target_value(&event))
-                                on:keydown=move |event: web_sys::KeyboardEvent| {
-                                    if event.key() == "Enter" && !event.shift_key() {
-                                        event.prevent_default();
-                                        on_question_answer.call((ui_index, request_id_keydown.clone(), freeform.get()));
-                                    }
-                                } />
-                            <button type="button" class="primary" disabled=move || freeform.get().trim().is_empty()
-                                on:click=move |_| on_question_answer.call((ui_index, request_id_click.clone(), freeform.get()))>
-                                {move || t(locale.get(), "plan.question.send")}
-                            </button>
-                        </div>
-                    })}
-                    {(state == QuestionState::Answered).then(|| view! {
-                        <footer class="plan-question-note">{move || t(locale.get(), "plan.answer_sent")}</footer>
-                    })}
-                    {(state == QuestionState::Expired).then(|| view! {
-                        <footer class="plan-question-note expired">{move || t(locale.get(), "plan.question.expired")}</footer>
-                    })}
-                </section>
-            }.into_view()
-        }
-        ChatItem::Review(report) => {
-            let report = report.clone();
-            let count = report.findings.len();
-            let unreviewable = report.review_status == "unreviewable";
-            let coverage = report.evidence_coverage.to_string();
-            let count_text = count.to_string();
-            let all_resolved = count > 0
-                && report
-                    .findings
-                    .iter()
-                    .all(|finding| finding.status == "resolved");
-            let has_unaddressed = report
-                .findings
-                .iter()
-                .any(|finding| finding.status == "unaddressed");
-            let copy = format!(
-                "{}\n\n{}",
-                report.summary,
-                report
-                    .findings
-                    .iter()
-                    .map(|finding| format!(
-                        "- {}\n  Evidence: {}\n  Fix: {}",
-                        finding.claim, finding.evidence, finding.fix
-                    ))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            );
-            let model = match (report.reviewer_model.trim(), report.reviewer_effort.trim()) {
-                ("", "") => String::new(),
-                (model, "") => model.to_string(),
-                ("", effort) => effort.to_string(),
-                (model, effort) => format!("{model} · {effort}"),
-            };
-            let summary = report.summary.clone();
-            let coverage_gaps = report.coverage_gaps.clone();
-            let findings = report
-                .findings
-                .into_iter()
-                .enumerate()
-                .map(|(index, finding)| {
-                    let resolved = finding.status == "resolved";
-                    let status_key = match finding.status.as_str() {
-                        "resolved" => "review.resolved",
-                        "unaddressed" => "review.unaddressed",
-                        _ => "review.open",
-                    };
-                    let verdict_class = format!("review-pill verdict {}", finding.verdict);
-                    let severity_class = format!("review-pill severity {}", finding.severity);
-                    let message_index = finding.message_index;
-                    view! {
-                        <div class="review-finding" class:resolved=resolved>
-                            <div class="review-finding-head">
-                                <span class="review-finding-number">{index + 1}</span>
-                                <span class=verdict_class>{finding.verdict}</span>
-                                <span class=severity_class>{finding.severity}</span>
-                                <span class="review-pill status">{move || t(locale.get(), status_key)}</span>
-                                <button type="button" class="tool-btn review-jump"
-                                    on:click=move |_| on_review_jump.call(message_index)>
-                                    {move || t(locale.get(), "review.go_to_transcript")}
-                                </button>
-                            </div>
-                            <div class="review-claim">{finding.claim}</div>
-                            <div class="review-detail">
-                                <strong>{move || t(locale.get(), "review.evidence")}</strong>
-                                <span>{finding.evidence}</span>
-                            </div>
-                            <div class="review-detail">
-                                <strong>{move || t(locale.get(), "review.fix")}</strong>
-                                <span>{finding.fix}</span>
-                            </div>
-                        </div>
-                    }
-                })
-                .collect_view();
-            view! {
-                <div class="review-card">
-                    <div class="review-head">
-                        <span class="review-badge">"🔍"</span>
-                        <span>{move || t(locale.get(), "review.title")}</span>
-                        <span class="review-count">{move || tf(locale.get(), "review.findings_n", &[("n", &count_text)])}</span>
-                        {(!model.is_empty()).then(|| view! { <span class="review-model">{model}</span> })}
-                        <button type="button" class="tool-btn card-copy"
-                            title=move || t(locale.get(), "ctx.copy_message")
-                            on:click=move |_| copy_text(copy.clone())>
-                            {move || t(locale.get(), "msg.copy")}
-                        </button>
-                    </div>
-                    <div class="review-summary">{summary}</div>
-                    {(count == 0 && !unreviewable).then(|| view! {
-                        <div class="review-empty">"✓ "{move || t(locale.get(), "review.no_findings")}</div>
-                    })}
-                    {unreviewable.then(|| view! {
-                        <div class="review-empty review-unreviewable">
-                            "⚠ "{move || tf(locale.get(), "review.unreviewable", &[("pct", &coverage)])}
-                        </div>
-                    })}
-                    {(!coverage_gaps.is_empty()).then(|| view! {
-                        <details class="review-coverage-gaps">
-                            <summary>{move || t(locale.get(), "review.coverage_gaps")}</summary>
-                            <ul>{coverage_gaps.into_iter().map(|gap| view! { <li>{gap}</li> }).collect_view()}</ul>
-                        </details>
-                    })}
-                    {findings}
-                    {(count > 0).then(|| view! {
-                        <div class="review-foot" class:resolved=all_resolved class:unaddressed=has_unaddressed>
-                            {move || {
-                                let key = if all_resolved {
-                                    "review.all_fixed"
-                                } else if has_unaddressed {
-                                    "review.needs_attention"
-                                } else {
-                                    "review.agent_correcting"
-                                };
-                                t(locale.get(), key)
-                            }}
-                        </div>
-                    })}
-                </div>
-            }.into_view()
-        }
     }
 }
 

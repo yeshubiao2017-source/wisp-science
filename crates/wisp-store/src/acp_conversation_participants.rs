@@ -319,7 +319,9 @@ async fn insert_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ACP_CONVERSATION_PARTICIPANTS_MIGRATION;
+    use crate::{
+        ACP_CONVERSATION_PARTICIPANTS_MIGRATION, RUN_ARTIFACT_LINEAGE_MIGRATION,
+    };
 
     async fn store_with_parent() -> (Store, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
@@ -447,7 +449,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn participant_migration_is_idempotent() {
+    async fn upstream_only_database_adds_participant_migration_idempotently() {
+        let (store, path) = store_with_parent().await;
+        store
+            .append_message("parent", 1, &Message::user("preserve upstream data"))
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE acp_conversation_turns")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DROP TABLE acp_conversation_participants")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM wisp_schema_migrations WHERE version=?")
+            .bind(ACP_CONVERSATION_PARTICIPANTS_MIGRATION)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store
+            .schema_migrations()
+            .await
+            .unwrap()
+            .contains(&RUN_ARTIFACT_LINEAGE_MIGRATION.to_string()));
+        store.pool.close().await;
+
+        let upgraded = Store::open(&path).await.unwrap();
+        assert_eq!(upgraded.load_messages("parent").await.unwrap().len(), 1);
+        upgraded
+            .create_acp_conversation_participant(
+                "parent",
+                "p",
+                "profile-codex",
+                "Codex",
+                "child-codex",
+            )
+            .await
+            .unwrap();
+        let migrations = upgraded.schema_migrations().await.unwrap();
+        assert!(migrations.contains(&ACP_CONVERSATION_PARTICIPANTS_MIGRATION.to_string()));
+        assert!(migrations.contains(&RUN_ARTIFACT_LINEAGE_MIGRATION.to_string()));
+        upgraded.pool.close().await;
+
+        let reopened = Store::open(&path).await.unwrap();
+        assert!(reopened
+            .get_acp_conversation_participant("parent", "profile-codex")
+            .await
+            .unwrap()
+            .is_some());
+        reopened.pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn personal_existing_database_adds_upstream_migrations_without_data_loss() {
         let (store, path) = store_with_parent().await;
         store
             .create_acp_conversation_participant(
@@ -459,25 +515,64 @@ mod tests {
             )
             .await
             .unwrap();
+        store
+            .append_message("parent", 1, &Message::user("preserve personal data"))
+            .await
+            .unwrap();
+        store
+            .record_acp_conversation_turn(
+                "parent",
+                "child-codex",
+                "profile-codex",
+                "Codex",
+                "fnv1a64:test",
+                "agent-session-1",
+                1,
+                2,
+                2,
+                &[Message::assistant("preserved answer")],
+            )
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM wisp_schema_migrations WHERE version=?")
-            .bind(ACP_CONVERSATION_PARTICIPANTS_MIGRATION)
+            .bind(RUN_ARTIFACT_LINEAGE_MIGRATION)
             .execute(&store.pool)
             .await
             .unwrap();
-        drop(store);
+        store.pool.close().await;
 
-        let reopened = Store::open(&path).await.unwrap();
-        assert!(reopened
+        let upgraded = Store::open(&path).await.unwrap();
+        assert!(upgraded
             .get_acp_conversation_participant("parent", "profile-codex")
             .await
             .unwrap()
             .is_some());
+        assert_eq!(upgraded.acp_conversation_turns("parent").await.unwrap().len(), 1);
+        assert_eq!(upgraded.load_messages("parent").await.unwrap().len(), 2);
+        let migrations = upgraded.schema_migrations().await.unwrap();
+        assert!(migrations.contains(&ACP_CONVERSATION_PARTICIPANTS_MIGRATION.to_string()));
+        assert!(migrations.contains(&RUN_ARTIFACT_LINEAGE_MIGRATION.to_string()));
+        upgraded.pool.close().await;
+
+        let reopened = Store::open(&path).await.unwrap();
+        assert_eq!(reopened.acp_conversation_turns("parent").await.unwrap().len(), 1);
+        reopened.delete_session("parent", "p").await.unwrap();
         assert!(reopened
-            .schema_migrations()
+            .get_acp_conversation_participant("parent", "profile-codex")
             .await
             .unwrap()
-            .contains(&ACP_CONVERSATION_PARTICIPANTS_MIGRATION.to_string()));
-        drop(reopened);
+            .is_none());
+        assert!(reopened
+            .acp_conversation_turns("parent")
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(reopened
+            .frame_project_id("child-codex")
+            .await
+            .unwrap()
+            .is_none());
+        reopened.pool.close().await;
         let _ = std::fs::remove_file(path);
     }
 }

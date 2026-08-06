@@ -57,9 +57,27 @@
   --syntax-deletion: #b31d28;
   --syntax-deletion-bg: #ffeef0;
 
-  --radius: 16px;
-  --radius-sm: 10px;
-  --radius-xs: 8px; /* tabs, chips */
+  /* Three radius tiers. Map near-miss literals (6–9→xs, 10–14→sm, 16–22→lg).
+     Keep 999px pills, 50% circles, and asymmetric chat bubbles as literals. */
+  --radius: 16px; /* large surfaces / modals */
+  --radius-sm: 10px; /* cards / inputs */
+  --radius-xs: 8px; /* tabs / chips / icon buttons */
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+  --space-7: 40px;
+
+  --text-xs: 11px;
+  --text-sm: 12.5px;
+  --text-md: 14px;
+  --text-lg: 17px;
+  --text-xl: 1.65rem;
+  --text-display: 34px;
+
   /* Shared active-tab accent: faint clay tint, resolves per-theme at use site. */
   --border-active: color-mix(in srgb, var(--clay) 24%, var(--border));
   --shadow: 0 16px 32px -12px var(--shadow-color);
@@ -356,7 +374,7 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 }
 .window-menu-drop button {
   width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 24px;
-  background: transparent; border: 0; border-radius: 6px; padding: 6px 10px;
+  background: transparent; border: 0; border-radius: var(--radius-xs); padding: 6px 10px;
   font: inherit; font-size: 13px; color: var(--text); cursor: default; text-align: left;
 }
 .window-menu-drop button:hover { background: var(--bg-sunken); }
@@ -380,6 +398,65 @@ body { display: flex; flex-direction: column; overflow: hidden; }
   }
 }
 
+
+/* ---------- Shared button primitives ---------- */
+/* Prefer .btn-primary / .btn-ghost for standalone actions. Toolbar rows that
+   already style their chrome use button.primary for the filled clay look.
+   Do not use bare button.primary globally — .side-btn.primary is a soft nav
+   affordance, not a filled CTA. */
+.btn-primary,
+.modal .row button.primary,
+.settings-page .row button.primary,
+.acp-agents-pane .row button.primary,
+.plugin-toolbar > button.primary,
+.center-file-btn.primary,
+.plan-card-actions button.primary,
+.plan-question-freeform button.primary,
+.approval-actions button.primary,
+.plan-feedback-actions button.primary,
+.fb-retry.primary {
+  background: var(--clay);
+  color: var(--on-clay);
+  border-color: transparent;
+  font-weight: 650;
+}
+.btn-primary {
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  padding: 9px 16px;
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: background .12s ease, border-color .12s ease;
+}
+.btn-primary:hover:not(:disabled),
+.modal .row button.primary:hover:not(:disabled),
+.settings-page .row button.primary:hover:not(:disabled),
+.acp-agents-pane .row button.primary:hover:not(:disabled),
+.plugin-toolbar > button.primary:hover:not(:disabled),
+.center-file-btn.primary:hover:not(:disabled),
+.plan-card-actions button.primary:hover:not(:disabled),
+.plan-question-freeform button.primary:hover:not(:disabled),
+.approval-actions button.primary:hover:not(:disabled),
+.plan-feedback-actions button.primary:hover:not(:disabled),
+.fb-retry.primary:hover:not(:disabled) {
+  background: var(--clay-strong);
+}
+.btn-primary:disabled { opacity: .5; cursor: default; }
+
+.btn-ghost {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+  font: inherit;
+  font-size: 13.5px;
+  cursor: pointer;
+  transition: background .12s ease, border-color .12s ease;
+}
+.btn-ghost:hover:not(:disabled) { background: var(--bg-sunken); }
+.btn-ghost:disabled { opacity: .5; cursor: default; }
 
 /* ---------- Scrollbars ---------- */
 ::-webkit-scrollbar { width: var(--scrollbar-size); height: var(--scrollbar-size); }

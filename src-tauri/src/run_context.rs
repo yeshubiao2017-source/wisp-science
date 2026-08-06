@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -9,18 +9,20 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+mod local_detached;
 mod remote;
 mod tools;
 mod transfer;
 
 #[cfg(all(test, windows))]
 use remote::scp_local_path;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use remote::{cancel_payload, launch_payload, poll_payload, prepare_payload};
 use remote::{
     cancel_remote, checked_output, ensure_remote_started, permanent_remote_start_error,
-    poll_remote, prepare_remote, remote_poll_interval, remote_terminal_status, resolve_input_paths,
-    ssh_script_command, PrepareRemote, RemoteCancel, RemotePollState,
+    poll_remote, prepare_remote, remote_poll_interval, remote_poll_interval_for,
+    remote_terminal_status, resolve_input_paths, ssh_script_command, PrepareRemote, RemoteCancel,
+    RemotePollState,
 };
 #[cfg(test)]
 use remote::{parse_input_progress, remote_poll_delay_secs};
@@ -51,6 +53,67 @@ pub struct SubmitRunResponse {
     pub remote_workdir: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunPreflightStatus {
+    Passed,
+    Warning,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPreflightCheck {
+    pub name: String,
+    pub status: RunPreflightStatus,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPreflightReport {
+    pub status: RunPreflightStatus,
+    pub context_id: String,
+    pub language: String,
+    pub checks: Vec<RunPreflightCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunPreflightSpec {
+    pub language: String,
+    #[serde(default)]
+    pub packages: Vec<String>,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub syntax_paths: Vec<String>,
+    #[serde(default)]
+    pub allow_warnings: bool,
+}
+
+impl RunPreflightReport {
+    fn new(context_id: &str, language: &str) -> Self {
+        Self {
+            status: RunPreflightStatus::Passed,
+            context_id: context_id.into(),
+            language: language.into(),
+            checks: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, name: impl Into<String>, status: RunPreflightStatus, detail: String) {
+        if status == RunPreflightStatus::Failed {
+            self.status = RunPreflightStatus::Failed;
+        } else if status == RunPreflightStatus::Warning && self.status == RunPreflightStatus::Passed
+        {
+            self.status = RunPreflightStatus::Warning;
+        }
+        self.checks.push(RunPreflightCheck {
+            name: name.into(),
+            status,
+            detail,
+        });
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunCommand {
     pub context_id: String,
@@ -70,10 +133,60 @@ pub struct RunCommandOutput {
     pub stderr: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutputStream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutputUpdate {
+    pub stream: RunOutputStream,
+    pub chunk: Vec<u8>,
+}
+
+pub(crate) const PUBLICATION_REPRODUCTION_CONTEXT_ID: &str = "publication-reproduction";
+
+pub(crate) fn run_environment_snapshot(
+    context: &wisp_store::ExecutionContext,
+) -> serde_json::Value {
+    let process = ["LANG", "LC_ALL", "TZ"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| (name, value)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    serde_json::json!({
+        "schema_version": 2,
+        "context": {
+            "id": context.id,
+            "kind": context.kind,
+            "config": serde_json::from_str::<serde_json::Value>(&context.config_json)
+                .unwrap_or_default(),
+            "capabilities": serde_json::from_str::<serde_json::Value>(
+                &context.capabilities_json,
+            )
+            .unwrap_or_default(),
+        },
+        "process": process,
+        "wisp_host": {
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        },
+    })
+}
+
 #[async_trait::async_trait]
 pub trait RunCommandRunner: Send + Sync {
     async fn run(&self, command: RunCommand, timeout: Duration)
         -> Result<RunCommandOutput, String>;
+
+    async fn run_streaming(
+        &self,
+        command: RunCommand,
+        timeout: Duration,
+        _updates: tokio::sync::mpsc::UnboundedSender<RunOutputUpdate>,
+    ) -> Result<RunCommandOutput, String> {
+        self.run(command, timeout).await
+    }
 }
 
 #[derive(Clone)]
@@ -120,7 +233,24 @@ fn transfer_progress(
     }
 }
 
-async fn read_tail<R: AsyncRead + Unpin>(mut reader: R) -> std::io::Result<Vec<u8>> {
+fn append_tail_bytes(tail: &mut Vec<u8>, chunk: &[u8]) {
+    if chunk.len() >= MAX_RUN_OUTPUT_BYTES {
+        tail.clear();
+        tail.extend_from_slice(&chunk[chunk.len() - MAX_RUN_OUTPUT_BYTES..]);
+        return;
+    }
+    let overflow = (tail.len() + chunk.len()).saturating_sub(MAX_RUN_OUTPUT_BYTES);
+    if overflow > 0 {
+        tail.drain(..overflow);
+    }
+    tail.extend_from_slice(chunk);
+}
+
+async fn read_tail<R: AsyncRead + Unpin>(
+    mut reader: R,
+    stream: RunOutputStream,
+    updates: Option<tokio::sync::mpsc::UnboundedSender<RunOutputUpdate>>,
+) -> std::io::Result<Vec<u8>> {
     let mut tail = Vec::with_capacity(MAX_RUN_OUTPUT_BYTES);
     let mut chunk = [0_u8; 8192];
     loop {
@@ -128,16 +258,13 @@ async fn read_tail<R: AsyncRead + Unpin>(mut reader: R) -> std::io::Result<Vec<u
         if read == 0 {
             return Ok(tail);
         }
-        if read >= MAX_RUN_OUTPUT_BYTES {
-            tail.clear();
-            tail.extend_from_slice(&chunk[read - MAX_RUN_OUTPUT_BYTES..read]);
-            continue;
+        append_tail_bytes(&mut tail, &chunk[..read]);
+        if let Some(updates) = &updates {
+            let _ = updates.send(RunOutputUpdate {
+                stream,
+                chunk: chunk[..read].to_vec(),
+            });
         }
-        let overflow = (tail.len() + read).saturating_sub(MAX_RUN_OUTPUT_BYTES);
-        if overflow > 0 {
-            tail.drain(..overflow);
-        }
-        tail.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -188,137 +315,172 @@ impl RunCommandRunner for ProcessRunRunner {
         command: RunCommand,
         timeout: Duration,
     ) -> Result<RunCommandOutput, String> {
-        // Process futures are dropped on Run cancellation. Keep password
-        // passfile cleanup RAII-based so cancellation cannot leave a secret.
-        let _auth_cleanup = SshAuthEnvCleanup(command.envs.clone());
-        let ssh_transport =
-            is_ssh_transport_program(&command.program) || command.context_id.starts_with("ssh:");
-        if ssh_transport {
-            crate::ssh_guard::assert_allowed(&command.context_id)?;
-            if let Some(path) = identity_file_from_args(&command.args) {
-                if let Err(error) = crate::ssh_hosts::ensure_identity_path_accessible(path) {
-                    crate::ssh_guard::record_failure(&command.context_id, &error);
-                    return Err(error);
-                }
-            }
-            if let Some(payload) = crate::ssh_master::eligible_payload(
-                &command.program,
-                &command.args,
-                command.stdin.as_deref(),
-            ) {
-                let ssh_args = command.args[..command.args.len() - 1].to_vec();
-                let result = crate::ssh_master::run(
-                    &command.context_id,
-                    ssh_args,
-                    &command.envs,
-                    payload,
-                    timeout,
-                )
-                .await
-                .map(|output| RunCommandOutput {
-                    exit_code: output.exit_code,
-                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                    stderr: output.stderr,
-                });
-                record_ssh_runner_outcome(&command.context_id, &result);
-                return result;
-            }
-        }
-        let mut cmd = Command::new(&command.program);
-        cmd.args(&command.args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        if !command.envs.is_empty() {
-            cmd.envs(command.envs.iter().cloned());
-        }
-        if command.stdin.is_some() {
-            cmd.stdin(Stdio::piped());
-        }
-        if let Some(cwd) = &command.cwd {
-            cmd.current_dir(cwd);
-        }
-        wisp_tools::process::hide_console_async(&mut cmd);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("failed to spawn {}: {e}", command.program))?;
-        let program = command.program.clone();
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("failed to open {program} stdout"))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| format!("failed to open {program} stderr"))?;
-        let mut stdout_task = tokio::spawn(read_tail(stdout));
-        let mut stderr_task = tokio::spawn(read_tail(stderr));
-        let input = command.stdin;
-        let operation = async {
-            if let Some(input) = input {
-                let mut stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| format!("failed to open {program} stdin"))?;
-                stdin
-                    .write_all(input.as_bytes())
-                    .await
-                    .map_err(|e| format!("failed to write {program} stdin: {e}"))?;
-                stdin
-                    .shutdown()
-                    .await
-                    .map_err(|e| format!("failed to close {program} stdin: {e}"))?;
-            }
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| format!("run_in_context wait failed: {e}"))?;
-            let stdout = (&mut stdout_task)
-                .await
-                .map_err(|e| format!("run_in_context stdout task failed: {e}"))?
-                .map_err(|e| format!("run_in_context stdout read failed: {e}"))?;
-            let stderr = (&mut stderr_task)
-                .await
-                .map_err(|e| format!("run_in_context stderr task failed: {e}"))?
-                .map_err(|e| format!("run_in_context stderr read failed: {e}"))?;
-            Ok::<_, String>((status, stdout, stderr))
-        };
-        let result = match tokio::time::timeout(timeout, operation).await {
-            Ok(Ok((status, stdout, stderr))) => Ok(RunCommandOutput {
-                exit_code: status.code().unwrap_or(-1) as i64,
-                stdout: String::from_utf8_lossy(&stdout).to_string(),
-                stderr: String::from_utf8_lossy(&stderr).to_string(),
-            }),
-            Ok(Err(error)) => {
-                stdout_task.abort();
-                stderr_task.abort();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                Err(error)
-            }
-            Err(_) => {
-                stdout_task.abort();
-                stderr_task.abort();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                Err(format!(
-                    "run_in_context timed out after {}s",
-                    timeout.as_secs()
-                ))
-            }
-        };
-        if ssh_transport {
-            record_ssh_runner_outcome(&command.context_id, &result);
-        }
-        result
+        run_process(command, timeout, None).await
+    }
+
+    async fn run_streaming(
+        &self,
+        command: RunCommand,
+        timeout: Duration,
+        updates: tokio::sync::mpsc::UnboundedSender<RunOutputUpdate>,
+    ) -> Result<RunCommandOutput, String> {
+        run_process(command, timeout, Some(updates)).await
     }
 }
 
+async fn run_process(
+    command: RunCommand,
+    timeout: Duration,
+    updates: Option<tokio::sync::mpsc::UnboundedSender<RunOutputUpdate>>,
+) -> Result<RunCommandOutput, String> {
+    // Process futures are dropped on Run cancellation. Keep password
+    // passfile cleanup RAII-based so cancellation cannot leave a secret.
+    let _auth_cleanup = SshAuthEnvCleanup(command.envs.clone());
+    let ssh_transport =
+        is_ssh_transport_program(&command.program) || command.context_id.starts_with("ssh:");
+    if ssh_transport {
+        crate::ssh_guard::assert_allowed(&command.context_id)?;
+        if let Some(path) = identity_file_from_args(&command.args) {
+            if let Err(error) = crate::ssh_hosts::ensure_identity_path_accessible(path) {
+                crate::ssh_guard::record_failure(&command.context_id, &error);
+                return Err(error);
+            }
+        }
+        if let Some(payload) = crate::ssh_master::eligible_payload(
+            &command.program,
+            &command.args,
+            command.stdin.as_deref(),
+        ) {
+            let ssh_args = command.args[..command.args.len() - 1].to_vec();
+            let result = crate::ssh_master::run(
+                &command.context_id,
+                ssh_args,
+                &command.envs,
+                payload,
+                timeout,
+            )
+            .await
+            .map(|output| RunCommandOutput {
+                exit_code: output.exit_code,
+                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                stderr: output.stderr,
+            });
+            record_ssh_runner_outcome(&command.context_id, &result);
+            return result;
+        }
+    }
+    let mut cmd = Command::new(&command.program);
+    if command.context_id == PUBLICATION_REPRODUCTION_CONTEXT_ID {
+        cmd.env_clear();
+    }
+    cmd.args(&command.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if !command.envs.is_empty() {
+        cmd.envs(command.envs.iter().cloned());
+    }
+    if command.stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    if let Some(cwd) = &command.cwd {
+        cmd.current_dir(cwd);
+    }
+    wisp_tools::process::hide_console_async(&mut cmd);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn {}: {e}", command.program))?;
+    let program = command.program.clone();
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("failed to open {program} stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("failed to open {program} stderr"))?;
+    let mut stdout_task = tokio::spawn(read_tail(stdout, RunOutputStream::Stdout, updates.clone()));
+    let mut stderr_task = tokio::spawn(read_tail(stderr, RunOutputStream::Stderr, updates));
+    let input = command.stdin;
+    let operation = async {
+        if let Some(input) = input {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("failed to open {program} stdin"))?;
+            stdin
+                .write_all(input.as_bytes())
+                .await
+                .map_err(|e| format!("failed to write {program} stdin: {e}"))?;
+            stdin
+                .shutdown()
+                .await
+                .map_err(|e| format!("failed to close {program} stdin: {e}"))?;
+        }
+        let status = child
+            .wait()
+            .await
+            .map_err(|e| format!("run_in_context wait failed: {e}"))?;
+        let stdout = (&mut stdout_task)
+            .await
+            .map_err(|e| format!("run_in_context stdout task failed: {e}"))?
+            .map_err(|e| format!("run_in_context stdout read failed: {e}"))?;
+        let stderr = (&mut stderr_task)
+            .await
+            .map_err(|e| format!("run_in_context stderr task failed: {e}"))?
+            .map_err(|e| format!("run_in_context stderr read failed: {e}"))?;
+        Ok::<_, String>((status, stdout, stderr))
+    };
+    let result = match tokio::time::timeout(timeout, operation).await {
+        Ok(Ok((status, stdout, stderr))) => Ok(RunCommandOutput {
+            exit_code: status.code().unwrap_or(-1) as i64,
+            stdout: String::from_utf8_lossy(&stdout).to_string(),
+            stderr: String::from_utf8_lossy(&stderr).to_string(),
+        }),
+        Ok(Err(error)) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            Err(error)
+        }
+        Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            let _ = stdout_task.await;
+            let _ = stderr_task.await;
+            Err(format!(
+                "run_in_context timed out after {}s",
+                timeout.as_secs()
+            ))
+        }
+    };
+    if ssh_transport {
+        record_ssh_runner_outcome(&command.context_id, &result);
+    }
+    result
+}
+
 const REMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum LocalTransport {
+    Posix {
+        context_id: String,
+        program: String,
+        /// Full argv after `program`, including the shell entrypoint
+        /// (e.g. `["-s"]` locally or `["-d", "Ubuntu", "--", "sh", "-s"]` for WSL).
+        args: Vec<String>,
+    },
+    Windows {
+        context_id: String,
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -332,6 +494,18 @@ enum RemoteRunHandle {
         pgid: Option<i64>,
         start_time: Option<u64>,
     },
+    LocalDetached {
+        transport: LocalTransport,
+        workdir: String,
+        token: String,
+        #[serde(default)]
+        inputs_staged: bool,
+        pgid: Option<i64>,
+        /// Process start identity: /proc starttime, macOS lstart, or Windows CreationDate.
+        start_identity: Option<String>,
+        /// Absolute path for command cwd; None keeps the transport default.
+        command_cwd: Option<String>,
+    },
 }
 
 impl RemoteRunHandle {
@@ -340,25 +514,53 @@ impl RemoteRunHandle {
             Self::SshDirect {
                 pgid, start_time, ..
             } => pgid.is_some() && start_time.is_some(),
+            Self::LocalDetached {
+                pgid,
+                start_identity,
+                ..
+            } => {
+                pgid.is_some()
+                    && start_identity
+                        .as_ref()
+                        .is_some_and(|value| !value.is_empty())
+            }
         }
     }
 
     fn inputs_staged(&self) -> bool {
         match self {
-            Self::SshDirect { inputs_staged, .. } => *inputs_staged,
+            Self::SshDirect { inputs_staged, .. } | Self::LocalDetached { inputs_staged, .. } => {
+                *inputs_staged
+            }
         }
     }
 
     fn mark_inputs_staged(&mut self) {
         match self {
-            Self::SshDirect { inputs_staged, .. } => *inputs_staged = true,
+            Self::SshDirect { inputs_staged, .. } | Self::LocalDetached { inputs_staged, .. } => {
+                *inputs_staged = true
+            }
         }
     }
 
     fn display_workdir(&self) -> String {
         match self {
-            Self::SshDirect { workdir, .. } => format!("~/{workdir}"),
+            Self::SshDirect { workdir, .. }
+            | Self::LocalDetached {
+                transport: LocalTransport::Posix { .. },
+                workdir,
+                ..
+            } => format!("~/{workdir}"),
+            Self::LocalDetached {
+                transport: LocalTransport::Windows { .. },
+                workdir,
+                ..
+            } => format!("~\\{}", workdir.replace('/', "\\")),
         }
+    }
+
+    fn is_local_detached(&self) -> bool {
+        matches!(self, Self::LocalDetached { .. })
     }
 }
 
@@ -392,6 +594,7 @@ const REMOTE_START_LEASE_SECS: i64 = 360;
 const ACTIVE_LEASE_SECS: i64 = 30;
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 const SSH_RETRY_STOPPED_MARKER: &str = "SSH automatic retry stopped";
+const LOCAL_RETRY_STOPPED_MARKER: &str = "Automatic Run retry stopped";
 
 impl RunManager {
     pub async fn has_in_flight_project(
@@ -424,6 +627,223 @@ impl RunManager {
             owner_id: uuid::Uuid::new_v4().to_string(),
             reconciler_started: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) async fn preflight(
+        &self,
+        store: &wisp_store::Store,
+        context_id: &str,
+        project_root: &Path,
+        spec: &RunPreflightSpec,
+    ) -> Result<RunPreflightReport, String> {
+        let language = spec.language.trim().to_ascii_lowercase();
+        let mut report = RunPreflightReport::new(context_id, &language);
+        if !matches!(language.as_str(), "python" | "r") {
+            report.push(
+                "language",
+                RunPreflightStatus::Failed,
+                "language must be 'python' or 'r'".into(),
+            );
+            return Ok(report);
+        }
+        if spec.packages.len() > 32 || spec.paths.len() > 32 || spec.syntax_paths.len() > 32 {
+            report.push(
+                "limits",
+                RunPreflightStatus::Failed,
+                "preflight accepts at most 32 packages, paths, and syntax paths".into(),
+            );
+            return Ok(report);
+        }
+
+        let Some(context) = store
+            .get_execution_context(context_id)
+            .await
+            .map_err(|error| error.to_string())?
+        else {
+            report.push(
+                "context",
+                RunPreflightStatus::Failed,
+                format!("execution context not found: {context_id}"),
+            );
+            return Ok(report);
+        };
+        if context.kind == wisp_store::ExecutionContextKind::Ssh {
+            if let Err(error) = crate::ssh_hosts::require_managed_ssh_ready(&context) {
+                report.push("context", RunPreflightStatus::Failed, error);
+                return Ok(report);
+            }
+        }
+        match context.last_probe_status.as_deref() {
+            Some("error") => report.push(
+                "context",
+                RunPreflightStatus::Warning,
+                "the most recent context probe failed; the interpreter handshake will be retried"
+                    .into(),
+            ),
+            _ => report.push(
+                "context",
+                RunPreflightStatus::Passed,
+                format!(
+                    "{} context is available for preflight",
+                    context.kind.as_str()
+                ),
+            ),
+        }
+
+        let root = match std::fs::canonicalize(project_root) {
+            Ok(root) => root,
+            Err(error) => {
+                report.push(
+                    "working_directory",
+                    RunPreflightStatus::Failed,
+                    format!("cannot resolve the project working directory: {error}"),
+                );
+                return Ok(report);
+            }
+        };
+        report.push(
+            "working_directory",
+            RunPreflightStatus::Passed,
+            "project working directory resolved".into(),
+        );
+
+        let mut syntax_files = Vec::new();
+        for path in spec.paths.iter().chain(spec.syntax_paths.iter()) {
+            match resolve_preflight_path(&root, path) {
+                Ok(resolved) => {
+                    report.push(
+                        format!("path:{path}"),
+                        RunPreflightStatus::Passed,
+                        "project-relative file exists".into(),
+                    );
+                    if spec.syntax_paths.contains(path) {
+                        syntax_files.push(resolved);
+                    }
+                }
+                Err(error) => {
+                    report.push(format!("path:{path}"), RunPreflightStatus::Failed, error);
+                }
+            }
+        }
+        if report.status == RunPreflightStatus::Failed {
+            return Ok(report);
+        }
+
+        if let Some(package) = spec
+            .packages
+            .iter()
+            .find(|package| !valid_package_name(&language, package))
+        {
+            report.push(
+                "packages",
+                RunPreflightStatus::Failed,
+                format!("invalid {language} package/module name: {package}"),
+            );
+            return Ok(report);
+        }
+        let interpreter = match preflight_interpreter(&context, &language) {
+            Ok(interpreter) => interpreter,
+            Err(error) => {
+                report.push("interpreter", RunPreflightStatus::Failed, error);
+                return Ok(report);
+            }
+        };
+        let handshake = build_preflight_command(
+            &context,
+            &interpreter,
+            preflight_handshake_args(&language, &spec.packages),
+            Some(root.clone()),
+            format!("{language} interpreter/package preflight"),
+        )?;
+        match self.runner.run(handshake, Duration::from_secs(5)).await {
+            Ok(output) if output.exit_code == 0 => {
+                let version = output.stdout.trim();
+                report.push(
+                    "interpreter",
+                    RunPreflightStatus::Passed,
+                    if version.is_empty() {
+                        format!("{language} interpreter handshake passed")
+                    } else {
+                        format!(
+                            "{language} interpreter handshake passed ({})",
+                            tail(version)
+                        )
+                    },
+                );
+                if !spec.packages.is_empty() {
+                    report.push(
+                        "packages",
+                        RunPreflightStatus::Passed,
+                        format!("{} declared package(s) are available", spec.packages.len()),
+                    );
+                }
+            }
+            Ok(output) => {
+                let detail = command_failure_detail(&output);
+                report.push(
+                    if spec.packages.is_empty() {
+                        "interpreter"
+                    } else {
+                        "packages"
+                    },
+                    RunPreflightStatus::Failed,
+                    format!(
+                        "{language} preflight exited with code {}: {detail}",
+                        output.exit_code
+                    ),
+                );
+                return Ok(report);
+            }
+            Err(error) => {
+                report.push(
+                    "interpreter",
+                    RunPreflightStatus::Failed,
+                    format!("{language} interpreter preflight failed: {}", tail(&error)),
+                );
+                return Ok(report);
+            }
+        }
+
+        if !syntax_files.is_empty() {
+            if context.kind != wisp_store::ExecutionContextKind::Local {
+                report.push(
+                    "syntax",
+                    RunPreflightStatus::Warning,
+                    "syntax files are project-local and cannot be parsed in this remote context before staging"
+                        .into(),
+                );
+            } else {
+                let syntax = build_preflight_command(
+                    &context,
+                    &interpreter,
+                    preflight_syntax_args(&language, &syntax_files),
+                    Some(root),
+                    format!("{language} syntax preflight"),
+                )?;
+                match self.runner.run(syntax, Duration::from_secs(5)).await {
+                    Ok(output) if output.exit_code == 0 => report.push(
+                        "syntax",
+                        RunPreflightStatus::Passed,
+                        format!("{} file(s) parsed successfully", syntax_files.len()),
+                    ),
+                    Ok(output) => report.push(
+                        "syntax",
+                        RunPreflightStatus::Failed,
+                        format!(
+                            "{language} syntax check exited with code {}: {}",
+                            output.exit_code,
+                            command_failure_detail(&output)
+                        ),
+                    ),
+                    Err(error) => report.push(
+                        "syntax",
+                        RunPreflightStatus::Failed,
+                        format!("{language} syntax check failed: {}", tail(&error)),
+                    ),
+                }
+            }
+        }
+        Ok(report)
     }
 
     pub async fn download_ssh_file(
@@ -610,6 +1030,32 @@ impl RunManager {
         request: SubmitRunRequest,
         cwd: Option<PathBuf>,
     ) -> Result<SubmitRunResponse, String> {
+        self.submit_inner(store, project_id, frame_id, request, cwd, None)
+            .await
+    }
+
+    pub(crate) async fn submit_preflighted(
+        &self,
+        store: wisp_store::Store,
+        project_id: String,
+        frame_id: Option<String>,
+        request: SubmitRunRequest,
+        cwd: Option<PathBuf>,
+        preflight: RunPreflightReport,
+    ) -> Result<SubmitRunResponse, String> {
+        self.submit_inner(store, project_id, frame_id, request, cwd, Some(preflight))
+            .await
+    }
+
+    async fn submit_inner(
+        &self,
+        store: wisp_store::Store,
+        project_id: String,
+        frame_id: Option<String>,
+        request: SubmitRunRequest,
+        cwd: Option<PathBuf>,
+        preflight: Option<RunPreflightReport>,
+    ) -> Result<SubmitRunResponse, String> {
         let prepared = create_run_record(
             &store,
             &project_id,
@@ -619,6 +1065,7 @@ impl RunManager {
             wisp_store::RunStatus::Submitted,
             &self.owner_id,
             REMOTE_START_LEASE_SECS,
+            preflight.as_ref(),
         )
         .await?;
         if let Some(remote) = prepared.remote.clone() {
@@ -747,7 +1194,8 @@ impl RunManager {
         if run.status.is_terminal() {
             return Err(format!("Run is already {}", run.status.as_str()));
         }
-        let requested = if run.status == wisp_store::RunStatus::Cancelling {
+        let already_cancelling = run.status == wisp_store::RunStatus::Cancelling;
+        let requested = if already_cancelling {
             false
         } else {
             store
@@ -772,7 +1220,13 @@ impl RunManager {
             if let Some(active) = self.active.lock().await.remove(run_id) {
                 active.abort.abort();
             }
-            if requested {
+            if already_cancelling {
+                mark_transfer_progress_cancelled(store, &self.owner_id, &refreshed).await;
+                let _ = store
+                    .force_finish_cancelling_run(run_id, wisp_store::RunStatus::Cancelled, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            } else if requested {
                 mark_transfer_progress_cancelled(store, &self.owner_id, &refreshed).await;
                 let _ = store
                     .finish_active_run_owned(
@@ -787,6 +1241,21 @@ impl RunManager {
             return Ok(());
         }
         if let Some(remote) = remote_run_from_record(store, &refreshed).await? {
+            // A second cancel while already Cancelling force-finishes the Run so
+            // a wedged cancel/poll RPC cannot leave the UI stuck forever.
+            if already_cancelling {
+                if let Some(active) = self.active.lock().await.remove(run_id) {
+                    active.abort.abort();
+                }
+                let finished = store
+                    .force_finish_cancelling_run(run_id, wisp_store::RunStatus::Cancelled, None)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !finished {
+                    return Err("Run is no longer cancelling".into());
+                }
+                return Ok(());
+            }
             let uploading =
                 serde_json::from_str::<wisp_store::RunProgress>(&refreshed.progress_json)
                     .is_ok_and(|progress| progress.phase == "uploading");
@@ -817,7 +1286,12 @@ impl RunManager {
         if let Some(active) = self.active.lock().await.remove(run_id) {
             active.abort.abort();
         }
-        if requested {
+        if already_cancelling {
+            let _ = store
+                .force_finish_cancelling_run(run_id, wisp_store::RunStatus::Cancelled, None)
+                .await
+                .map_err(|e| e.to_string())?;
+        } else if requested {
             let _ = store
                 .finish_active_run_owned(
                     run_id,
@@ -1008,6 +1482,195 @@ impl Default for RunManager {
     }
 }
 
+fn resolve_preflight_path(root: &Path, value: &str) -> Result<PathBuf, String> {
+    let relative = Path::new(value);
+    if relative.as_os_str().is_empty()
+        || relative.is_absolute()
+        || relative.components().any(|component| {
+            matches!(
+                component,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(format!("preflight path must be project-relative: {value}"));
+    }
+    let path = std::fs::canonicalize(root.join(relative))
+        .map_err(|error| format!("preflight file does not exist ({value}): {error}"))?;
+    if !path.starts_with(root) || !path.is_file() {
+        return Err(format!("preflight path is not a project file: {value}"));
+    }
+    Ok(path)
+}
+
+fn valid_package_name(language: &str, value: &str) -> bool {
+    if value.is_empty() || value.len() > 128 {
+        return false;
+    }
+    value.split('.').all(|part| {
+        let mut chars = part.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        let valid_first = if language == "python" {
+            first == '_' || first.is_ascii_alphabetic()
+        } else {
+            first.is_ascii_alphabetic()
+        };
+        valid_first
+            && chars
+                .all(|ch| ch == '_' || ch.is_ascii_alphanumeric() || language == "r" && ch == '-')
+    })
+}
+
+fn context_json_string(context: &wisp_store::ExecutionContext, keys: &[&str]) -> Option<String> {
+    [&context.config_json, &context.capabilities_json]
+        .into_iter()
+        .filter_map(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .find_map(|value| {
+            keys.iter().find_map(|key| {
+                value
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            })
+        })
+}
+
+fn preflight_interpreter(
+    context: &wisp_store::ExecutionContext,
+    language: &str,
+) -> Result<String, String> {
+    let (keys, fallback) = match language {
+        "python" => (
+            &["python_executable", "python_path"][..],
+            if cfg!(target_os = "windows") {
+                "python"
+            } else {
+                "python3"
+            },
+        ),
+        "r" => (&["rscript_executable", "rscript_path"][..], "Rscript"),
+        _ => return Err(format!("unsupported preflight language: {language}")),
+    };
+    Ok(context_json_string(context, keys).unwrap_or_else(|| fallback.into()))
+}
+
+fn preflight_handshake_args(language: &str, packages: &[String]) -> Vec<String> {
+    if language == "python" {
+        let packages = serde_json::to_string(packages).unwrap_or_else(|_| "[]".into());
+        let code = format!(
+            "import importlib.util,sys; p={packages}; m=[x for x in p if importlib.util.find_spec(x) is None]; print(sys.version.split()[0]); sys.stderr.write('missing modules: '+', '.join(m) if m else ''); sys.exit(9 if m else 0)"
+        );
+        vec!["-c".into(), code]
+    } else {
+        let packages = packages
+            .iter()
+            .map(|package| format!("\"{package}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let code = format!(
+            "p <- c({packages}); m <- p[!vapply(p, requireNamespace, logical(1), quietly=TRUE)]; cat(R.version.string); if (length(m)) {{ cat(paste0('missing packages: ', paste(m, collapse=', ')), file=stderr()); quit(status=9) }}"
+        );
+        vec!["--vanilla".into(), "-e".into(), code]
+    }
+}
+
+fn preflight_syntax_args(language: &str, paths: &[PathBuf]) -> Vec<String> {
+    if language == "python" {
+        let mut args = vec!["-m".into(), "py_compile".into()];
+        args.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+        args
+    } else {
+        let mut args = vec![
+            "--vanilla".into(),
+            "-e".into(),
+            "invisible(lapply(commandArgs(TRUE), function(path) parse(file=path)))".into(),
+            "--args".into(),
+        ];
+        args.extend(paths.iter().map(|path| path.to_string_lossy().into_owned()));
+        args
+    }
+}
+
+fn posix_shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
+}
+
+fn build_preflight_command(
+    context: &wisp_store::ExecutionContext,
+    interpreter: &str,
+    args: Vec<String>,
+    cwd: Option<PathBuf>,
+    label: String,
+) -> Result<RunCommand, String> {
+    match context.kind {
+        wisp_store::ExecutionContextKind::Local => Ok(RunCommand {
+            context_id: context.id.clone(),
+            program: interpreter.into(),
+            args,
+            script: label,
+            cwd,
+            stdin: None,
+            envs: Vec::new(),
+        }),
+        wisp_store::ExecutionContextKind::Wsl => {
+            let config: serde_json::Value =
+                serde_json::from_str(&context.config_json).unwrap_or_default();
+            let distro = config
+                .get("distro")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| context.id.strip_prefix("wsl:").unwrap_or(&context.id));
+            let mut command_args =
+                vec!["-d".into(), distro.into(), "--".into(), interpreter.into()];
+            command_args.extend(args);
+            Ok(RunCommand {
+                context_id: context.id.clone(),
+                program: "wsl.exe".into(),
+                args: command_args,
+                script: label,
+                cwd: None,
+                stdin: None,
+                envs: Vec::new(),
+            })
+        }
+        wisp_store::ExecutionContextKind::Ssh => {
+            let connection = crate::ssh_hosts::SshConnection::from_execution_context(context)?;
+            let mut ssh_args = connection.ssh_args()?;
+            let command = std::iter::once(interpreter)
+                .chain(args.iter().map(String::as_str))
+                .map(posix_shell_quote)
+                .collect::<Vec<_>>()
+                .join(" ");
+            ssh_args.push(command);
+            Ok(RunCommand {
+                context_id: context.id.clone(),
+                program: "ssh".into(),
+                args: ssh_args,
+                script: label,
+                cwd: None,
+                stdin: None,
+                envs: crate::ssh_hosts::auth_envs_for_connection(&connection)?,
+            })
+        }
+    }
+}
+
+fn command_failure_detail(output: &RunCommandOutput) -> String {
+    let detail = if output.stderr.trim().is_empty() {
+        output.stdout.trim()
+    } else {
+        output.stderr.trim()
+    };
+    if detail.is_empty() {
+        "no diagnostic output".into()
+    } else {
+        tail(detail)
+    }
+}
+
 pub fn build_run_command(
     ctx: &wisp_store::ExecutionContext,
     script: &str,
@@ -1060,7 +1723,7 @@ pub fn build_run_command(
 fn local_command(context_id: &str, script: &str, cwd: Option<PathBuf>) -> RunCommand {
     RunCommand {
         context_id: context_id.into(),
-        program: "powershell".into(),
+        program: local_detached::windows_powershell_program().into(),
         args: vec![
             "-NoProfile".into(),
             "-NonInteractive".into(),
@@ -1099,6 +1762,209 @@ struct PreparedRun {
     owner_id: String,
 }
 
+fn resolve_declared_inputs(
+    root: &Path,
+    refs: &[String],
+    ssh_staging: bool,
+) -> Result<Vec<PathBuf>, String> {
+    if ssh_staging {
+        return resolve_input_paths(root, refs);
+    }
+    refs.iter()
+        .map(|reference| {
+            let relative = Path::new(reference);
+            if relative.as_os_str().is_empty()
+                || relative.is_absolute()
+                || relative.components().any(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(format!("Run input must be project-relative: {reference}"));
+            }
+            let path = wisp_tools::safety::validate_file_path(root, reference)?;
+            if !path.is_file() {
+                return Err(format!("Run input is not a project file: {reference}"));
+            }
+            Ok(root.join(relative))
+        })
+        .collect()
+}
+
+fn git_code_state(root: Option<&Path>) -> (Option<String>, Option<String>) {
+    const MAX_PATCH_BYTES: usize = 1024 * 1024;
+    let Some(root) = root else {
+        return (None, None);
+    };
+    let _git = wisp_tools::process::lock_git_command();
+    let mut commit_cmd = std::process::Command::new("git");
+    commit_cmd
+        .args(["rev-parse", "--verify", "HEAD"])
+        .current_dir(root)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    wisp_tools::process::hide_console(&mut commit_cmd);
+    let commit = commit_cmd
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let dirty_patch = commit.as_ref().and_then(|_| {
+        let mut diff_cmd = std::process::Command::new("git");
+        diff_cmd
+            .args(["diff", "--binary", "--no-ext-diff", "HEAD", "--", "."])
+            .current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0");
+        wisp_tools::process::hide_console(&mut diff_cmd);
+        diff_cmd
+            .output()
+            .ok()
+            .filter(|output| output.status.success() && output.stdout.len() <= MAX_PATCH_BYTES)
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .filter(|value| !value.is_empty() && !contains_obvious_secret(value))
+    });
+    (commit, dirty_patch)
+}
+
+fn contains_obvious_secret(value: &str) -> bool {
+    let normalized = value.to_ascii_lowercase();
+    [
+        "-----begin private key-----",
+        "-----begin rsa private key-----",
+        "-----begin ec private key-----",
+        "-----begin openssh private key-----",
+        "authorization: bearer ",
+        "x-api-key:",
+    ]
+    .iter()
+    .any(|marker| normalized.contains(marker))
+}
+
+async fn record_created_run_lineage(
+    store: &wisp_store::Store,
+    run: &wisp_store::RunRecord,
+    root: Option<&Path>,
+    input_refs: &[String],
+    input_paths: &[PathBuf],
+    environment: &serde_json::Value,
+) -> Result<(), String> {
+    store
+        .record_run_environment_snapshot(&run.id, Some(&run.context_id), environment)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    let command = run.command.as_deref().unwrap_or_default();
+    let (git_commit, dirty_patch) = match root.map(|path| path.to_path_buf()) {
+        Some(root) => tokio::task::spawn_blocking(move || git_code_state(Some(&root)))
+            .await
+            .map_err(|error| format!("git snapshot task failed: {error}"))?,
+        None => (None, None),
+    };
+    store
+        .save_run_code_snapshot(&wisp_store::RunCodeSnapshot {
+            id: format!("run-code:{}:command", run.id),
+            run_id: run.id.clone(),
+            source_kind: "command".into(),
+            source_path: run.script_path.clone(),
+            source_text: command.to_string(),
+            checksum: wisp_sync::sha256_hex(command.as_bytes()),
+            storage_path: None,
+            git_commit,
+            dirty_patch,
+            created_at: chrono::Utc::now().timestamp(),
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if input_refs.is_empty() {
+        return Ok(());
+    }
+    let root = root.ok_or_else(|| "Run inputs require a project root".to_string())?;
+    let frame_id = run
+        .frame_id
+        .as_deref()
+        .ok_or_else(|| "Run inputs require a source Session".to_string())?;
+    for (source_ref, path) in input_refs.iter().zip(input_paths) {
+        let source_ref = Path::new(source_ref)
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => Some(part),
+                _ => None,
+            })
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let logical_key = format!("path:{source_ref}");
+        let artifact_id = wisp_store::logical_artifact_id(&run.project_id, &logical_key);
+        let captured = crate::snapshot_store::capture_file(
+            root,
+            path,
+            crate::snapshot_store::SnapshotPolicy::UpTo(
+                crate::snapshot_store::DEFAULT_SNAPSHOT_LIMIT,
+            ),
+        )?;
+        let current = store
+            .latest_artifact_version(&artifact_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let version_id = if let Some(version) = current.as_ref().filter(|version| {
+            version.checksum.as_deref() == Some(captured.checksum.as_str())
+                && (version.materialization == captured.materialization
+                    || version.materialization == wisp_store::ArtifactMaterialization::Snapshot)
+        }) {
+            version.id.clone()
+        } else {
+            let filename = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("input");
+            store
+                .save_artifact_version(&wisp_store::ArtifactVersionDraft {
+                    version_id: None,
+                    artifact_id,
+                    project_id: run.project_id.clone(),
+                    root_frame_id: frame_id.to_string(),
+                    filename: filename.to_string(),
+                    content_type: crate::file_browser::mime_for_path(path).to_string(),
+                    storage_path: captured.storage_path,
+                    logical_key: Some(logical_key),
+                    size_bytes: Some(
+                        i64::try_from(captured.size_bytes)
+                            .map_err(|_| "Run input is too large".to_string())?,
+                    ),
+                    checksum: Some(captured.checksum),
+                    producing_run_id: None,
+                    env_snapshot_hash: None,
+                    materialization: captured.materialization,
+                    capture_timing: wisp_store::ArtifactCaptureTiming::AtCreation,
+                })
+                .await
+                .map_err(|error| error.to_string())?
+        };
+        store
+            .save_run_input(&wisp_store::RunInput {
+                id: uuid::Uuid::new_v4().to_string(),
+                run_id: run.id.clone(),
+                artifact_version_id: Some(version_id),
+                external_resource_id: None,
+                source_ref,
+                role: "input".into(),
+                required: true,
+                basis: wisp_store::LineageBasis::Declared,
+                confidence: wisp_store::LineageConfidence::Exact,
+                created_at: chrono::Utc::now().timestamp(),
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 async fn create_run_record(
     store: &wisp_store::Store,
     project_id: &str,
@@ -1108,6 +1974,7 @@ async fn create_run_record(
     initial_status: wisp_store::RunStatus,
     owner_id: &str,
     lease_secs: i64,
+    preflight: Option<&RunPreflightReport>,
 ) -> Result<PreparedRun, String> {
     let command = request.command.trim().to_string();
     if command.is_empty() {
@@ -1139,14 +2006,29 @@ async fn create_run_record(
     let run_id = uuid::Uuid::new_v4().to_string();
     let output_specs = request.output_specs.unwrap_or_default();
     let input_refs = request.input_paths.unwrap_or_default();
-    let timeout = match ctx.kind {
-        wisp_store::ExecutionContextKind::Ssh => Duration::from_secs(
-            request
-                .timeout_secs
-                .unwrap_or(4 * 60 * 60)
-                .clamp(1, 7 * 24 * 60 * 60),
-        ),
-        _ => Duration::from_secs(request.timeout_secs.unwrap_or(60).clamp(1, 300)),
+    let input_paths = if input_refs.is_empty() {
+        Vec::new()
+    } else {
+        let root = cwd
+            .as_deref()
+            .ok_or_else(|| "Run inputs require a project root".to_string())?;
+        resolve_declared_inputs(
+            root,
+            &input_refs,
+            ctx.kind == wisp_store::ExecutionContextKind::Ssh,
+        )?
+    };
+    let timeout = Duration::from_secs(
+        request
+            .timeout_secs
+            .unwrap_or(4 * 60 * 60)
+            .clamp(1, 7 * 24 * 60 * 60),
+    );
+    let runner_kind = match ctx.kind {
+        wisp_store::ExecutionContextKind::Ssh => "ssh_direct",
+        wisp_store::ExecutionContextKind::Local | wisp_store::ExecutionContextKind::Wsl => {
+            "local_detached"
+        }
     };
     let mut run = wisp_store::RunRecord::new(
         &run_id,
@@ -1157,66 +2039,65 @@ async fn create_run_record(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(&command),
-        if ctx.kind == wisp_store::ExecutionContextKind::Ssh {
-            "ssh_direct"
-        } else {
-            "command"
-        },
+        runner_kind,
     );
     run.frame_id = frame_id.map(Into::into);
     run.command = Some(command.clone());
     run.input_refs_json = serde_json::to_string(&input_refs).map_err(|e| e.to_string())?;
     run.output_specs_json = serde_json::to_string(&output_specs).map_err(|e| e.to_string())?;
     run.timeout_secs = Some(timeout.as_secs() as i64);
-    run.env_snapshot_json = serde_json::json!({
-        "context_id": ctx.id,
-        "config": serde_json::from_str::<serde_json::Value>(&ctx.config_json).unwrap_or_default(),
-        "capabilities": serde_json::from_str::<serde_json::Value>(&ctx.capabilities_json).unwrap_or_default(),
-    })
-    .to_string();
+    let environment = run_environment_snapshot(&ctx);
+    let mut persisted_environment = environment.clone();
+    persisted_environment["preflight"] = serde_json::to_value(preflight).unwrap_or_default();
+    run.env_snapshot_json = wisp_store::canonical_json(&persisted_environment);
 
-    let remote = if ctx.kind == wisp_store::ExecutionContextKind::Ssh {
-        if output_specs
-            .iter()
-            .any(|spec| !spec.glob.starts_with("ssh://"))
-        {
-            return Err(
-                "SSH direct output_specs must be explicit ssh:// references; remote glob harvest is not available yet"
-                    .into(),
-            );
+    let handle = match ctx.kind {
+        wisp_store::ExecutionContextKind::Ssh => {
+            if output_specs
+                .iter()
+                .any(|spec| !spec.glob.starts_with("ssh://"))
+            {
+                return Err(
+                    "SSH direct output_specs must be explicit ssh:// references; remote glob harvest is not available yet"
+                        .into(),
+                );
+            }
+            RemoteRunHandle::SshDirect {
+                connection: crate::ssh_hosts::SshConnection::from_execution_context(&ctx)?,
+                workdir: format!(".wisp-science/runs/{run_id}"),
+                token: uuid::Uuid::new_v4().to_string(),
+                inputs_staged: false,
+                pgid: None,
+                start_time: None,
+            }
         }
-        let root = cwd
-            .as_deref()
-            .ok_or_else(|| "SSH input staging requires a project root".to_string())?;
-        resolve_input_paths(root, &input_refs)?;
-        let handle = RemoteRunHandle::SshDirect {
-            connection: crate::ssh_hosts::SshConnection::from_execution_context(&ctx)?,
-            workdir: format!(".wisp-science/runs/{run_id}"),
-            token: uuid::Uuid::new_v4().to_string(),
-            inputs_staged: false,
-            pgid: None,
-            start_time: None,
-        };
-        run.remote_workdir = Some(handle.display_workdir());
-        run.remote_handle_json = Some(serde_json::to_string(&handle).map_err(|e| e.to_string())?);
-        Some(RemoteRun {
-            run_id: run_id.clone(),
-            project_id: project_id.into(),
-            frame_id: frame_id.map(Into::into),
-            command: command.clone(),
-            timeout,
-            input_refs: input_refs.clone(),
-            output_specs: output_specs.clone(),
-            harvest_root: cwd.clone(),
-            handle,
-        })
-    } else {
-        if !input_refs.is_empty() {
-            return Err("input_paths is only supported for SSH execution contexts".into());
+        wisp_store::ExecutionContextKind::Local | wisp_store::ExecutionContextKind::Wsl => {
+            local_detached_handle_for(&ctx, &run_id, cwd.as_deref())?
         }
-        None
     };
+    run.remote_workdir = Some(handle.display_workdir());
+    run.remote_handle_json = Some(serde_json::to_string(&handle).map_err(|e| e.to_string())?);
+    let remote = Some(RemoteRun {
+        run_id: run_id.clone(),
+        project_id: project_id.into(),
+        frame_id: frame_id.map(Into::into),
+        command: command.clone(),
+        timeout,
+        input_refs: input_refs.clone(),
+        output_specs: output_specs.clone(),
+        harvest_root: cwd.clone(),
+        handle,
+    });
     store.create_run(&run).await.map_err(|e| e.to_string())?;
+    record_created_run_lineage(
+        store,
+        &run,
+        cwd.as_deref(),
+        &input_refs,
+        &input_paths,
+        &environment,
+    )
+    .await?;
     if !store
         .activate_run_lifecycle(&run_id, initial_status, owner_id, lease_secs)
         .await
@@ -1237,6 +2118,66 @@ async fn create_run_record(
     })
 }
 
+fn local_detached_handle_for(
+    ctx: &wisp_store::ExecutionContext,
+    run_id: &str,
+    cwd: Option<&Path>,
+) -> Result<RemoteRunHandle, String> {
+    let transport = match ctx.kind {
+        wisp_store::ExecutionContextKind::Wsl => {
+            let cfg: serde_json::Value = serde_json::from_str(&ctx.config_json).unwrap_or_default();
+            let distro = cfg
+                .get("distro")
+                .and_then(|value| value.as_str())
+                .unwrap_or_else(|| ctx.id.strip_prefix("wsl:").unwrap_or(&ctx.id));
+            LocalTransport::Posix {
+                context_id: ctx.id.clone(),
+                program: "wsl.exe".into(),
+                args: vec![
+                    "-d".into(),
+                    distro.into(),
+                    "--".into(),
+                    "sh".into(),
+                    "-s".into(),
+                ],
+            }
+        }
+        wisp_store::ExecutionContextKind::Local => {
+            #[cfg(windows)]
+            {
+                LocalTransport::Windows {
+                    context_id: ctx.id.clone(),
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                LocalTransport::Posix {
+                    context_id: ctx.id.clone(),
+                    program: "sh".into(),
+                    args: vec!["-s".into()],
+                }
+            }
+        }
+        wisp_store::ExecutionContextKind::Ssh => {
+            return Err("local detached handle requires a local or WSL context".into());
+        }
+    };
+    // Local commands run in the project root directly; WSL stores the Windows
+    // project root and translates it through wslpath inside the distro.
+    let command_cwd = cwd
+        .map(|path| path.to_string_lossy().into_owned())
+        .filter(|path| !path.is_empty());
+    Ok(RemoteRunHandle::LocalDetached {
+        transport,
+        workdir: format!(".wisp-science/runs/{run_id}"),
+        token: uuid::Uuid::new_v4().to_string(),
+        inputs_staged: true,
+        pgid: None,
+        start_identity: None,
+        command_cwd,
+    })
+}
+
 async fn finish_remote_run(
     store: &wisp_store::Store,
     owner_id: &str,
@@ -1246,12 +2187,21 @@ async fn finish_remote_run(
 ) -> Result<(), String> {
     if status == wisp_store::RunStatus::Succeeded {
         if let Some(frame_id) = remote.frame_id.as_deref() {
-            let references: Vec<_> = remote
-                .output_specs
-                .iter()
-                .filter(|spec| spec.glob.starts_with("ssh://"))
-                .cloned()
-                .collect();
+            let references: Vec<_> = if remote.handle.is_local_detached() {
+                remote
+                    .output_specs
+                    .iter()
+                    .filter(|spec| !spec.glob.starts_with("ssh://"))
+                    .cloned()
+                    .collect()
+            } else {
+                remote
+                    .output_specs
+                    .iter()
+                    .filter(|spec| spec.glob.starts_with("ssh://"))
+                    .cloned()
+                    .collect()
+            };
             if !references.is_empty() {
                 let fallback = PathBuf::from(".");
                 if let Err(error) = crate::harvest::harvest_run_outputs(
@@ -1285,12 +2235,20 @@ async fn finish_remote_run(
     Ok(())
 }
 
-fn ssh_retry_stopped_error(error: &str) -> String {
-    if error.contains(SSH_RETRY_STOPPED_MARKER) {
-        error.to_string()
+fn retry_stopped_error(handle: &RemoteRunHandle, error: &str) -> String {
+    let marker = if handle.is_local_detached() {
+        LOCAL_RETRY_STOPPED_MARKER
+    } else {
+        SSH_RETRY_STOPPED_MARKER
+    };
+    if error.contains(marker) {
+        return error.to_string();
+    }
+    if handle.is_local_detached() {
+        format!("{marker} after the first failed start attempt. Manual retry is required. {error}")
     } else {
         format!(
-            "{SSH_RETRY_STOPPED_MARKER} after the first failed attempt to protect the server. Manual retry is required. {error}"
+            "{marker} after the first failed attempt to protect the server. Manual retry is required. {error}"
         )
     }
 }
@@ -1357,10 +2315,11 @@ async fn remote_lifecycle(
             && run.status == wisp_store::RunStatus::Submitted
             && run.last_poll_error.is_some()
         {
-            let error = ssh_retry_stopped_error(
+            let error = retry_stopped_error(
+                &remote.handle,
                 run.last_poll_error
                     .as_deref()
-                    .unwrap_or("unknown SSH error"),
+                    .unwrap_or("unknown start error"),
             );
             fail_remote_start(store, owner_id, &remote, &error).await?;
             return Ok(());
@@ -1415,7 +2374,7 @@ async fn remote_lifecycle(
                 match ensure_remote_started(store, owner_id, runner, &mut remote).await {
                     Ok(handle) => remote.handle = handle,
                     Err(error) => {
-                        let error = ssh_retry_stopped_error(&error);
+                        let error = retry_stopped_error(&remote.handle, &error);
                         fail_remote_start(store, owner_id, &remote, &error).await?;
                         return Ok(());
                     }
@@ -1491,7 +2450,7 @@ async fn remote_lifecycle(
                 }
                 Err(error) => {
                     if permanent_remote_start_error(&error) {
-                        let error = ssh_retry_stopped_error(&error);
+                        let error = retry_stopped_error(&remote.handle, &error);
                         store
                             .record_run_poll_owned(
                                 &remote.run_id,
@@ -1593,7 +2552,7 @@ async fn remote_lifecycle(
                 }
                 Err(error) => {
                     if permanent_remote_start_error(&error) {
-                        let error = ssh_retry_stopped_error(&error);
+                        let error = retry_stopped_error(&remote.handle, &error);
                         store
                             .record_run_poll_owned(
                                 &remote.run_id,
@@ -1624,7 +2583,11 @@ async fn remote_lifecycle(
                 }
             }
         }
-        tokio::time::sleep(remote_poll_interval(consecutive_transport_errors)).await;
+        tokio::time::sleep(remote_poll_interval_for(
+            &remote.handle,
+            consecutive_transport_errors,
+        ))
+        .await;
     }
 }
 
@@ -1766,11 +2729,50 @@ async fn run_with_lifecycle_lease(
     command: RunCommand,
     timeout: Duration,
 ) -> Result<RunCommandOutput, String> {
-    let mut operation = Box::pin(runner.run(command, timeout));
+    let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut operation = Box::pin(runner.run_streaming(command, timeout, updates_tx));
     let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut output_flush = tokio::time::interval(Duration::from_secs(1));
+    output_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stdout_tail = Vec::with_capacity(MAX_RUN_OUTPUT_BYTES);
+    let mut stderr_tail = Vec::with_capacity(MAX_RUN_OUTPUT_BYTES);
+    let mut output_dirty = false;
+    let mut updates_open = true;
     loop {
         tokio::select! {
             output = &mut operation => return output,
+            update = updates_rx.recv(), if updates_open => {
+                match update {
+                    Some(update) => {
+                        let target = match update.stream {
+                            RunOutputStream::Stdout => &mut stdout_tail,
+                            RunOutputStream::Stderr => &mut stderr_tail,
+                        };
+                        append_tail_bytes(target, &update.chunk);
+                        output_dirty = true;
+                    }
+                    None => updates_open = false,
+                }
+            }
+            _ = output_flush.tick(), if output_dirty => {
+                let stdout = String::from_utf8_lossy(&stdout_tail);
+                let stderr = String::from_utf8_lossy(&stderr_tail);
+                let owned = store
+                    .record_run_poll_owned(
+                        run_id,
+                        owner_id,
+                        (!stdout.is_empty()).then_some(stdout.as_ref()),
+                        (!stderr.is_empty()).then_some(stderr.as_ref()),
+                        None,
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !owned {
+                    return Err("Run lifecycle lease was lost".into());
+                }
+                output_dirty = false;
+            }
             _ = heartbeat.tick() => {
                 let status = store
                     .get_run(run_id)
@@ -1782,6 +2784,13 @@ async fn run_with_lifecycle_lease(
                 }
                 let owned = store
                     .renew_run_lifecycle(run_id, owner_id, ACTIVE_LEASE_SECS)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !owned {
+                    return Err("Run lifecycle lease was lost".into());
+                }
+                let owned = store
+                    .record_run_poll_owned(run_id, owner_id, None, None, None)
                     .await
                     .map_err(|e| e.to_string())?;
                 if !owned {
@@ -1810,6 +2819,7 @@ pub async fn submit_run_with_runner(
         wisp_store::RunStatus::Running,
         "test-owner",
         ACTIVE_LEASE_SECS,
+        None,
     )
     .await?;
     let output = runner.run(prepared.command.clone(), prepared.timeout).await;

@@ -3,7 +3,7 @@
 ## 元数据
 
 - 日期：2026-07-31
-- 状态：`REAL_ACP_ACCEPTED / NATIVE_PROFILE_UNAVAILABLE`
+- 状态：`PERSONAL_MAIN_ACCEPTED_FOR_ACP / NATIVE_PROFILE_UNAVAILABLE`
 - `implementation_authorized: true`
 - 基线分支：`codex/personal-acp-roundtable`
 - 基线提交：`b537cc2a3a03c599aad93c941bee2eab8e1835d2`
@@ -160,7 +160,7 @@ recursive delegation、workspace
 
 ## 独立验收清单
 
-总体状态：`REAL_ACP_ACCEPTED / NATIVE_PROFILE_UNAVAILABLE`。以下清单保留为可重跑的
+总体状态：`PERSONAL_MAIN_ACCEPTED_FOR_ACP / NATIVE_PROFILE_UNAVAILABLE`。以下清单保留为可重跑的
 独立验收规范；不要在个人版内安装官方 updater 更新。只使用 dummy secret，不输入真实
 credential。
 
@@ -237,5 +237,31 @@ reasoning、scope、workflow/attempt ID、每项 PASS/FAIL、失败截图或日�
   `wasm32-unknown-unknown` check 全部通过。
 - 完整 Playwright：251 passed、1 个既有测试 skipped、0 failed。首次运行仅因 PATH 中
   缺少 `trunk` 未启动测试；使用 Pixi 提供 `trunk` 后全套通过。
-- 未执行 fetch、merge、rebase、push、PR、删除、依赖更新或 updater 操作；未读取或写入
-  credential。验收用 Artifact/Decision 与历史失败卡片按持久化语义保留，未清理。
+- 该次 2026-08-04 验收没有执行 fetch、merge、rebase、push、PR、删除、依赖更新或
+  updater 操作，也未读取或写入 credential。验收用 Artifact/Decision 与历史失败卡片
+  按持久化语义保留，未清理；后续合并与 push 见下一节。
+
+## 2026-08-06 个人主线收尾记录
+
+- Ask Agent Once 已 fast-forward 合并到个人产品线
+  `codex/personal-acp-roundtable`，当前验收提交为
+  `54bf7af71157cf3a0f5c202a38290811b7945e45`；个人 fork 的同名远端跟踪引用已在
+  本次 push 后与本地一致。未向上游创建 PR。
+- `04cb0e3` 允许在首条 ACP 消息发送前回到 Default，并保留草稿和附件；首条 ACP
+  消息发送后切回 Default 会新建 Native 会话，避免在一个会话中混用两套 Harness。
+  `1d26c80` 增加切换后仍能发送的 UI 回归覆盖。
+- `54bf7af` 将公开 scope 固定为 `recent_visible_8`，同时只为旧的
+  `recent_visible8` 输入保留反序列化 alias，修复前后端枚举不一致导致的请求失败。
+- 真实 Codex ACP（GPT-5.6-Sol · Xhigh）以 `recent_visible_8` 成功返回
+  `[BIO-731]。先做小规模试验，再决定是否扩大。`；`ContextReceipt` 为
+  `complete`，纳入消息序列 `[1, 2]`，工具调用为 0。用户随后通过“加入讨论”将
+  该结果作为显式引用送入父会话，证明默认隔离和手工采纳闭环可用。
+- 用户已确认该 ACP 路径验收成功并批准合并。当前环境仍没有可用 Native profile，
+  因此状态只能写为 `PERSONAL_MAIN_ACCEPTED_FOR_ACP / NATIVE_PROFILE_UNAVAILABLE`，
+  不能宣称所有 Executor 均完成真实 E2E。
+- 该提交的 macOS 验收包为 arm64、应用版本 `0.27.0`。个人构建仍使用上游
+  `science.wisp-science` bundle identifier、官方 Release 地址和签名 updater feed；
+  未建立个人 feed 前不得通过应用内更新安装官方版本。
+- 本次知识收尾没有重新运行 Cargo、WASM 或 Playwright；此前的全量自动化证据保留
+  在本计划的 2026-08-04 记录中，2026-08-06 新增行为由相应回归测试源码和真实 UI
+  验收覆盖。未来同步上游或发布个人构建时仍须在目标 HEAD 重跑完整门禁。

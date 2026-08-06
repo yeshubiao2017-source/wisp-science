@@ -5,6 +5,7 @@ Cargo.lock.bak
 *.sqlite
 *.sqlite-journal
 .env
+.DS_Store
 .venv
 python/.venv
 node_modules

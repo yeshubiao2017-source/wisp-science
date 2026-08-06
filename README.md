@@ -31,6 +31,12 @@ desktop app or a headless CLI.
 > Python/R REPLs, SQLite store, MCP client, and Leptos UI all build and run.
 > See [Roadmap](#roadmap) for what is deferred.
 
+> **Personal branch:** `codex/personal-acp-roundtable` adds experimental ACP
+> participant and Ask Agent Once features. It still uses the upstream bundle
+> identifier, release URLs, and signed updater feed. Do not install an in-app
+> update from this personal build; see
+> [Personal fork maintenance](docs/personal-fork-maintenance.md).
+
 ## Layout
 
 ```
@@ -254,13 +260,19 @@ Full setup, Claude example, Windows notes, and troubleshooting:
 
 ### Controlled Agent workflows
 
+Open the right panel's **Ask Agent once** tab for a fresh, read-only Specialist
+consultation. Choose the Specialist, explicit context scope, and Native or ACP
+executor. Wisp records a `ContextReceipt`; the answer remains outside the main
+conversation until you explicitly add, reuse, or save it. Each call uses a new
+session, has no tools, and cannot write to the project workspace.
+
 Enable **Delegation** for the current conversation from the composer Agent
 menu, then open the right panel's **Agents** tab—or ask the main Agent to
-propose a plan—to create a persisted multi-Agent workflow. Manual mode uses an
-explicit ordered team, Assisted mode asks the active model for a reviewable
-draft, and Automatic mode starts only low-risk local read-only plans without a
-second confirmation. Review capability limits, then run, cancel, retry, or take
-over a child conversation. See
+propose a plan—to create a persisted multi-Agent workflow. A dynamic draft can
+contain up to eight tasks with explicit dependencies, capabilities, optional
+Specialists, executor choices, budgets, and output contracts. Review-all mode
+waits for approval; auto-safe mode starts only policy-approved low-risk plans.
+You can run, cancel, retry, inspect, or take over a child conversation. See
 [Controlled Agent delegation](docs/agent-delegation.md) for the lifecycle,
 safety boundary, and current limits.
 

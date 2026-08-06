@@ -29,6 +29,11 @@ Wisp Science 使用 Rust、Tauri v2 和 Leptos 构建，可作为跨平台桌面
 > REPL、SQLite 存储、MCP 客户端和 Leptos UI 均可构建并运行。尚未完成的
 > 内容见[路线图](#路线图mvp-之后)。
 
+> **个人分支：** `codex/personal-acp-roundtable` 包含实验性的 ACP participant
+> 与 Ask Agent Once。它仍沿用上游的 bundle identifier、Release 地址和签名
+> updater feed；不要在个人构建中安装应用内官方更新。维护边界见
+> [个人 fork 维护说明](docs/personal-fork-maintenance.md)。
+
 ## 目录结构
 
 ```text
@@ -191,6 +196,20 @@ provenance 回写到父会话。首版不包含 `@all`、自动 roundtable 或 A
 
 完整设置步骤、Claude 示例、Windows 注意事项和故障排除见
 [docs/acp-agents.md](docs/acp-agents.md)。
+
+### 受控 Agent 工作流
+
+右侧 **Ask Agent once** 面板用于发起 fresh、只读的一次性 Specialist 会诊。
+用户显式选择 Specialist、上下文范围以及 Native 或 ACP executor；Wisp 保存
+`ContextReceipt`，回答在用户主动加入、复用或保存前不会进入主会话。每次调用
+均使用新 session，不提供工具，也不能修改项目工作区。
+
+如需多步骤协作，可在编辑器 Agent 菜单中为当前会话开启 **Delegation**，再从
+右侧 **Agents** 面板创建动态草稿，或让主 Agent 提议计划。一个草稿最多包含
+八个任务，并显式记录依赖、capability、可选 Specialist、executor、预算和输出
+契约。Review-all 模式等待审批；auto-safe 模式只自动启动策略允许的低风险计划。
+运行后可取消、重试、检查结果或接管子会话。生命周期、安全边界和限制见
+[受控 Agent delegation](docs/agent-delegation.md)。
 
 ### 编辑器引用与搜索
 

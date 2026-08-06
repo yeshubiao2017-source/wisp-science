@@ -17,10 +17,10 @@
 - `Task 0 — 基线与只读预检`：completed
 - `Task 1 — 固定上游并选择路线`：completed（路线 1）
 - `Task 2 — 完整 merge 与冲突解决`：completed
-- `Task 3 — 兼容合同实现`：in_progress
-- `Task 4 — 定向、全量、反向验证`：in_progress（UI 仍有真实失败与 Chromium 原生崩溃）
-- `Task 5 — 真实 macOS ACP 验收`：pending
-- `Task 6 — 交付证据与零变更复核`：pending
+- `Task 3 — 兼容合同实现`：completed
+- `Task 4 — 定向、全量、反向验证`：blocked（Rust/WASM/MCP 已通过；完整 Playwright 被 Chromium 原生崩溃阻塞）
+- `Task 5 — 真实 macOS ACP 验收`：blocked（Codex/Kimi ACP 握手通过但均要求新认证；Native profile 不可用）
+- `Task 6 — 交付证据与零变更复核`：completed（保留阻塞候选，不晋升）
 
 ## Task 0：基线与只读预检
 
@@ -249,3 +249,83 @@ cargo test -p wisp-tauri app_updates::tests -- --nocapture
 PASS: 3 passed, 0 failed, 0 ignored, 597 filtered out
 exit 0
 ```
+
+### integration checkpoint、格式隔离与完整 Rust 门禁
+
+- `545cd67`：完整 merge checkpoint，两个 parent 分别为个人恢复点后继与固定 `UPSTREAM_SHA`；只存在 integration branch，不代表晋升或验收通过。
+- 首次 `cargo fmt --all -- --check` 只报告本次新增的两个 Store test 文件机械排版；按任务书先提交功能 merge，再运行 `cargo fmt --all`，纯格式提交为 `ead777a`（2 files，59 insertions / 44 deletions）。
+- 格式提交后 `cargo fmt --all -- --check`：PASS（exit 0）。
+- 正常 macOS 权限下 `cargo test --workspace`：PASS（exit 0）；按各 test binary 汇总 `976 passed / 0 failed / 1 ignored`，高于任务 0 基线 `743 passed / 1 ignored`，ignored 未增加。
+- `cargo check --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown`：PASS（exit 0，0.29s）。
+- `cargo run -p wisp-mcp --example smoke`：首次 rustc 因 Data volume 仅余约 `124 MiB` 报 `No space left on device (os error 28)`，exit 101；未执行任何清理。macOS 自动回收后可用空间变为约 `7.1 GiB`，同一命令重跑 PASS（exit 0），输出 `tools/list -> 1 tool`、`tools/call echo -> success=true`、`wisp-mcp smoke OK`。
+
+## Task 5：真实 macOS 隔离验收
+
+### 独立 App 与数据边界
+
+- production UI：`trunk build --release --dist dist`，PASS（exit 0，约 67 秒）。
+- production binary：以临时 `TAURI_CONFIG` 和 `tauri/custom-protocol` 构建；`cargo build --release -p wisp-tauri --features tauri/custom-protocol`，PASS（exit 0）。
+- 使用本机已缓存、未新增依赖的 Tauri CLI `2.11.4` 执行 `bundle --bundles app --no-sign`；生成 `target/release/bundle/macos/wisp-science-integration.app`。
+- `Info.plist` 实测：`CFBundleIdentifier=science.wisp-science.integration-20260807`、`CFBundleName=wisp-science-integration`；未安装到 `/Applications`。
+- App data 只位于 `~/Library/Application Support/science.wisp-science.integration-20260807/wisp-science/`；workspace fixture 为 `/tmp/wisp-integration-real.0BKtkt`。没有读取或修改官方 Wisp SQLite，也没有运行 updater 安装。
+- 首次 fixture 的 `default.workspace_dir` 是平台默认 Documents 路径；发现后立即停止 App，只修改隔离 DB 使其指向上述 `/tmp`。旧失败 app-data 以 `science.wisp-science.integration-20260807-failed-pool-20260807` 原样保留。
+
+### unsigned release 的 Keychain 限制
+
+- unsigned production bundle 的 `open_project` 本身并未失败：临时边界日志证明 `set_active_project`、project touch、summary 的 `list_projects`、status count、sync state 全部约 11 ms 完成。
+- 随后 `get_project_info -> load_settings` 阻塞；2 秒进程采样中多个 `tokio-rt-worker` 均停在 `SecKeychainFindGenericPassword`，并导致其他任务二次出现 `pool timed out while waiting for an open connection`。
+- 原始采样：`/tmp/wisp-release-keychain-sample.txt`。debug bundle 使用仓库既有的 dev secret backend，不触发正式 Keychain，因此项目打开约 35 ms、profile 保存约 1 ms。
+- 结论：这是未签名临时 release bundle 无法完成正式 Keychain 访问的验收载体限制，不作为 Store/merge 回归，也不冒充 signed release PASS。
+- 取证后已删除所有 `integration diagnostic` 临时日志；三个源码文件 `git diff` 为空，`git diff --check` 无输出。
+
+### Codex / Kimi ACP 真实握手
+
+验收源码 HEAD 为 `ead777a21e41e7687943ee7e8512d4276edaa6d2`；真实握手在相同源码的隔离 macOS debug App 中进行，仅多了随后已还原的边界日志，不使用 mocked ACP。
+
+```text
+Codex profile id: ce7b4c35-cc59-4867-acad-7cc66c132f8a
+command: /Users/yebill/.npm/_npx/4877722a062902ce/node_modules/.bin/codex-acp
+adapter: @agentclientprotocol/codex-acp 1.1.9
+Test Connection: Codex 1.1.9 · ACP v1
+result: ACP_HANDSHAKE_OK / AUTH_REQUIRED
+advertised auth: API Key, ChatGPT
+
+Kimi profile id: aa9984e1-7812-4da0-ac9c-1b43b63bb27c
+command: /Users/yebill/.kimi-code/bin/kimi
+args: ["acp"]
+CLI: 0.30.0
+Test Connection: Kimi Code CLI 0.30.0 · ACP v1
+result: ACP_HANDSHAKE_OK / AUTH_REQUIRED
+advertised auth: Login with Kimi account
+```
+
+- 未点击任一登录入口：它们会创建或更新持久认证，而任务书没有授权代做认证。
+- 因认证发生在 `session/new` 前，Codex/Kimi 的 fresh/no-tools Ask、participant、最小 Roundtable 均没有创建 workflow/attempt；requested/resolved model、reasoning、scope、workflow/attempt ID 均为 `NOT_CREATED_AUTH_REQUIRED`，不得写成 PASS。
+- 隔离 fixture 没有可用 HTTP/Native 凭据，记为 `NATIVE_PROFILE_UNAVAILABLE`，不是 PASS。
+- 当前真实验收状态：`ACP_HANDSHAKE_OK / AUTH_REQUIRED / NATIVE_PROFILE_UNAVAILABLE`；候选不得晋升。
+
+## Task 6：保护点与零外部变更复核
+
+```text
+git rev-parse codex/personal-acp-roundtable
+a2c1a5e92d200188e79b389176683e842c37980b
+
+git rev-parse fork/codex/personal-acp-roundtable
+a2c1a5e92d200188e79b389176683e842c37980b
+
+git rev-parse my-build
+243f4f7d9efd7e7b4d2a50012bfd0b54356de711
+
+git rev-parse origin/main
+5a7eb7d9a6baf7cf12c0b67a4fddc8bc555e6ea9
+
+git merge-base --is-ancestor 5a7eb7d9a6baf7cf12c0b67a4fddc8bc555e6ea9 HEAD
+exit 0
+```
+
+- 个人专用 worktree：`## codex/personal-acp-roundtable...fork/codex/personal-acp-roundtable`，无 short-status 条目。
+- 旧根 `my-build` 仍含任务开始前既有的未跟踪 `.DS_Store` 与 `docs/plans/` 等；全部原样保留，没有删除、覆盖或加入本候选。
+- `git remote -v` 仍只有 `origin=xuzhougeng/wisp-science` 与 `fork=yeshubiao2017-source/wisp-science`。
+- `git diff --check` 无输出；临时诊断源码 diff 为零。
+- 本轮操作计数：fetch `1`；临时 integration branch `1`；完整 merge `1`；push `0`；PR `0`；个人主线晋升 `0`；分支/worktree 删除 `0`；用户真实 DB 修改 `0`（只改隔离 fixture DB）；updater 安装 `0`。
+- 因完整 Playwright 与规定真实 ACP E2E 未通过，最终状态为“保留候选与负面证据，不得晋升”，不是完成验收。

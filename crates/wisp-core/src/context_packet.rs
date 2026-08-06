@@ -34,6 +34,7 @@ pub enum ContextPacketRole {
 #[serde(rename_all = "snake_case")]
 pub enum ContextPacketScope {
     QuestionOnly,
+    #[serde(rename = "recent_visible_8", alias = "recent_visible8")]
     RecentVisible8,
     #[default]
     FullVisible,
@@ -610,6 +611,20 @@ mod tests {
         );
         assert_eq!(question_only.packet.scope, ContextPacketScope::QuestionOnly);
         assert_eq!(recent.receipt.scope, ContextPacketScope::RecentVisible8);
+    }
+
+    #[test]
+    fn recent_visible_scope_uses_the_public_contract_name() {
+        let serialized = serde_json::to_string(&ContextPacketScope::RecentVisible8).unwrap();
+        assert_eq!(serialized, "\"recent_visible_8\"");
+        assert_eq!(
+            serde_json::from_str::<ContextPacketScope>("\"recent_visible_8\"").unwrap(),
+            ContextPacketScope::RecentVisible8
+        );
+        assert_eq!(
+            serde_json::from_str::<ContextPacketScope>("\"recent_visible8\"").unwrap(),
+            ContextPacketScope::RecentVisible8
+        );
     }
 
     #[test]

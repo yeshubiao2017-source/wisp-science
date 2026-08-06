@@ -1525,6 +1525,11 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
               ],
             };
           }
+          case "release_prepared_acp_session": {
+            const frameId = String(arg("frameId") ?? "");
+            delete acpBindings[frameId];
+            return null;
+          }
           case "save_acp_agent": {
             const profile = { ...(plain(arg("profile")) ?? {}) };
             if (!profile.id) profile.id = `acp-${mockAcpAgents.length + 1}`;

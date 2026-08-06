@@ -1356,6 +1356,110 @@ fn App() -> impl IntoView {
     let right_tab_add_menu_open = create_rw_signal(false);
     let rp_tab_drag = create_rw_signal(None::<RightTab>);
     let rp_tab_drop = create_rw_signal(None::<RightTab>);
+    let switch_from_acp_to_http = {
+        let switch_http_model = switch_http_model.clone();
+        Callback::new(move |id: String| {
+            let Some(previous_frame_id) = active_session.get_untracked() else {
+                switch_http_model.call((id, false));
+                return;
+            };
+            let has_messages = items.with_untracked(|rows| !rows.is_empty());
+            let previous_items = items.get_untracked();
+            acp_prepare_busy.set(true);
+            spawn_local(async move {
+                if has_messages {
+                    let Some(new_frame_id) = invoke("new_session", JsValue::UNDEFINED).await.as_string()
+                    else {
+                        acp_prepare_busy.set(false);
+                        status.set(t(locale.get_untracked(), "status.send_failed").into());
+                        return;
+                    };
+                    let args = to_value(&serde_json::json!({
+                        "id": id.clone(),
+                        "sessionId": new_frame_id.clone(),
+                    }))
+                    .unwrap();
+                    match invoke_checked("set_active_model", args).await {
+                        Ok(value) => {
+                            if let Ok(list) =
+                                serde_wasm_bindgen::from_value::<Vec<ModelProfile>>(value)
+                            {
+                                models.set(list);
+                            }
+                            session_model_ids.update(|session_models| {
+                                session_models.insert(new_frame_id.clone(), id);
+                            });
+                        }
+                        Err(error) => show_warning_toast(&localize_backend(
+                            locale.get_untracked(),
+                            &js_error_text(error),
+                        )),
+                    }
+                    transcripts.update(|cache| {
+                        cache.insert(previous_frame_id, previous_items);
+                    });
+                    provisional_acp_selection.set(None);
+                    active_acp_agent_id.set(None);
+                    active_session.set(Some(new_frame_id));
+                    items.set(vec![]);
+                    sel_artifact.set(0);
+                    right_tab.set(RightTab::Artifacts);
+                    refresh_session_history();
+                    focus_composer();
+                    show_toast(&t(
+                        locale.get_untracked(),
+                        "composer.acp_http_new_session_toast",
+                    ));
+                    acp_prepare_busy.set(false);
+                    return;
+                }
+
+                let args = to_value(&serde_json::json!({
+                    "frameId": previous_frame_id.clone(),
+                }))
+                .unwrap();
+                if let Err(error) = invoke_checked("release_prepared_acp_session", args).await {
+                    acp_prepare_busy.set(false);
+                    show_warning_toast(&localize_backend(
+                        locale.get_untracked(),
+                        &js_error_text(error),
+                    ));
+                    return;
+                }
+                provisional_acp_selection.set(None);
+                active_acp_agent_id.set(None);
+                acp_session_configs.update(|all| {
+                    all.remove(&previous_frame_id);
+                });
+                acp_session_modes.update(|all| {
+                    all.remove(&previous_frame_id);
+                });
+                let args = to_value(&serde_json::json!({
+                    "id": id.clone(),
+                    "sessionId": previous_frame_id.clone(),
+                }))
+                .unwrap();
+                match invoke_checked("set_active_model", args).await {
+                    Ok(value) => {
+                        if let Ok(list) =
+                            serde_wasm_bindgen::from_value::<Vec<ModelProfile>>(value)
+                        {
+                            models.set(list);
+                        }
+                        session_model_ids.update(|session_models| {
+                            session_models.insert(previous_frame_id, id);
+                        });
+                    }
+                    Err(error) => show_warning_toast(&localize_backend(
+                        locale.get_untracked(),
+                        &js_error_text(error),
+                    )),
+                }
+                focus_composer();
+                acp_prepare_busy.set(false);
+            });
+        })
+    };
     // Project-scoped, and the agent writes to it mid-turn — refetched when the
     // sidebar modal is opened rather than kept live.
     let research_graph = create_rw_signal(ResearchGraph::default());
@@ -10224,10 +10328,6 @@ fn App() -> impl IntoView {
                                                     session_model_ids.with(|models| models.get(&session_id).cloned())
                                                 });
                                                 let acp_selected = active_acp_agent_id.get().is_some();
-                                                // Picker selection now binds an ACP session before
-                                                // the first prompt so config options are available.
-                                                // A bound frame cannot safely switch back to HTTP.
-                                                let acp_locked = acp_selected;
                                                 list.into_iter().filter(ModelProfile::is_chat_model).map(|m| {
                                                     let pick_id = m.id.clone();
                                                     let pick_label = m.label.clone();
@@ -10238,17 +10338,16 @@ fn App() -> impl IntoView {
                                                     view! {
                                                         <div class="model-menu-row" class:active=is_active>
                                                             <button type="button" class="model-menu-pick"
-                                                                disabled=acp_locked
                                                                 on:click=move |_| {
-                                                                if acp_locked {
-                                                                    show_warning_toast(&t(locale.get(), "models.locked_hint"));
+                                                                model_menu_open.set(false);
+                                                                let id = pick_id.clone();
+                                                                if acp_selected {
+                                                                    switch_from_acp_to_http.call(id);
                                                                     return;
                                                                 }
-                                                                model_menu_open.set(false);
                                                                 if is_active {
                                                                     return;
                                                                 }
-                                                                let id = pick_id.clone();
                                                                 if model_switch_warning_disabled() || items.with(|rows| rows.is_empty()) {
                                                                     switch_http_model.call((id, false));
                                                                 } else {

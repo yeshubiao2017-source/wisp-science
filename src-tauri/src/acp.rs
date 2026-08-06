@@ -521,6 +521,79 @@ pub(crate) async fn prepare_acp_session(
     ))
 }
 
+fn validate_prepared_acp_release(message_count: i64, running: bool) -> Result<(), String> {
+    if running || message_count != 0 {
+        return Err("An ACP session can only be released before its first message is sent.".into());
+    }
+    Ok(())
+}
+
+/// Release an ACP process and its durable binding while keeping the empty Wisp
+/// frame itself. This is the inverse of `prepare_acp_session`; the persisted
+/// transcript check prevents callers from changing Harnesses inside a frame
+/// that has already begun an ACP conversation.
+#[tauri::command]
+pub(crate) async fn release_prepared_acp_session(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    frame_id: String,
+) -> Result<(), String> {
+    let project = state.active(window.label());
+    if state
+        .store
+        .frame_project_id(&frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        != Some(project.id.as_str())
+    {
+        return Err("Session does not belong to the active project.".into());
+    }
+    let message_count = state
+        .store
+        .message_count(&frame_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let running = state.running_turns.lock().await.contains(&frame_id);
+    validate_prepared_acp_release(message_count, running)?;
+
+    let runtime = state.acp_sessions.lock().await.remove(&frame_id);
+    if let Err(error) = state.store.delete_acp_session(&frame_id).await {
+        if let Some(runtime) = runtime {
+            state.acp_sessions.lock().await.insert(frame_id, runtime);
+        }
+        return Err(error.to_string());
+    }
+
+    let visible_frame_id = visible_frame_id(&state, &frame_id).await;
+    if let Some(runtime) = runtime {
+        cancel_pending_permissions(&state, &frame_id, &runtime).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.handle.close_session(runtime.session_id.clone()),
+        )
+        .await;
+        runtime.handle.shutdown(Duration::from_secs(1)).await;
+    }
+    state
+        .acp_permissions
+        .lock()
+        .await
+        .retain(|_, owner| owner != &frame_id);
+    state
+        .acp_asks
+        .lock()
+        .await
+        .retain(|_, owner| owner != &frame_id);
+    state
+        .awaiting_confirm
+        .lock()
+        .unwrap()
+        .remove(&visible_frame_id);
+    state.device_hub.resolve_needs_user(&visible_frame_id);
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn save_acp_agent(
     state: State<'_, AppState>,
@@ -2278,6 +2351,14 @@ async fn cancel_pending_permissions(state: &AppState, frame_id: &str, runtime: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_acp_release_requires_an_idle_empty_frame() {
+        assert!(validate_prepared_acp_release(0, false).is_ok());
+        assert!(validate_prepared_acp_release(1, false).is_err());
+        assert!(validate_prepared_acp_release(-1, false).is_err());
+        assert!(validate_prepared_acp_release(0, true).is_err());
+    }
 
     #[test]
     fn profile_validation_preserves_argument_boundaries() {

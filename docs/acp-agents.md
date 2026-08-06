@@ -48,9 +48,14 @@ Click a row to edit. HTTP and ACP both use Cancel / Save on the subpage.
    Connection** again. Credentials stay with the Agent CLI; Wisp does not store
    them in SQLite.
 7. Close the dialog, open the model picker again, and select the ACP Agent under **ACP Agents**.
-8. Send a prompt. The first prompt locks that session to the selected agent.
+8. Before sending the first prompt, selecting a normal Models entry again
+   releases the prepared ACP session and keeps the draft and attachments in the
+   same empty conversation. The first sent prompt locks that conversation to
+   the selected Agent.
 
-To switch back to a normal HTTP model profile, start another empty session and pick a Models entry instead.
+After an ACP conversation has messages, selecting a normal HTTP model profile
+automatically starts a separate native conversation. The ACP transcript remains
+unchanged, and the current draft and attachments move with the composer.
 
 ## Example profiles
 
@@ -170,6 +175,12 @@ has not been completed yet.
 - Selecting an ACP Agent from a conversation that already has messages creates
   and opens a fresh ACP session automatically. Existing transcript history is
   left unchanged because ACP cannot bind it as native session history.
+- Before the first message, selecting a normal Models entry again releases the
+  prepared ACP process and binding without replacing the empty Wisp frame.
+- After the first ACP message, selecting a normal Models entry creates a fresh
+  native conversation instead. ACP and HTTP Harnesses are never mixed in one
+  conversation; the current draft and attachments are preserved across the
+  transition.
 - Permission cards show the exact options the agent returns; choose one to continue.
 - If the agent advertises session config options (model, mode, …), open the compact ACP model menu beside Send to adjust them.
 - Stop cancels the active ACP turn for the bound session.

@@ -617,6 +617,80 @@ test("ACP model and reasoning options are available before the first prompt", as
   await expect.poll(() => lastInvokeArgs(page, "send_message")).toBeNull();
 });
 
+test("prepared ACP selection can return to HTTP without losing the draft or attachment", async ({ page }) => {
+  await enterApp(page);
+  await composer(page).fill("preserved first prompt");
+  await page.setInputFiles("#composer-file-input", {
+    name: "prepared-context.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("gene,count\nVkorc1,7"),
+  });
+  await expect(page.locator(".composer-attachment.ready")).toHaveText("prepared-context.csv");
+
+  await page.locator(".model-picker-btn").click();
+  await page.getByRole("button", { name: /Test ACP Agent/ }).click();
+  await expect.poll(() => lastInvokeArgs(page, "prepare_acp_session")).toMatchObject({
+    frameId: expect.any(String),
+    agentProfileId: "acp-test",
+  });
+  const preparedFrameId = (await lastInvokeArgs(page, "prepare_acp_session")).frameId;
+
+  await page.locator(".model-picker-btn").click();
+  const defaultModel = page.getByRole("button", { name: /deepseek-v4-pro/ });
+  await expect(defaultModel).toBeEnabled();
+  await defaultModel.click();
+
+  await expect.poll(() => lastInvokeArgs(page, "release_prepared_acp_session")).toMatchObject({
+    frameId: preparedFrameId,
+  });
+  await expect.poll(() => lastInvokeArgs(page, "set_active_model")).toMatchObject({
+    id: "default",
+    sessionId: preparedFrameId,
+  });
+  await expect(page.locator(".model-picker-label")).toHaveText("deepseek-v4-pro");
+  await expect(composer(page)).toHaveValue("preserved first prompt");
+  await expect(page.locator(".composer-attachment.ready")).toHaveText("prepared-context.csv");
+  await expect.poll(() => lastInvokeArgs(page, "send_message")).toBeNull();
+});
+
+test("switching an ACP conversation to HTTP starts a new frame and preserves the draft", async ({ page }) => {
+  await enterApp(page);
+  await page.locator(".model-picker-btn").click();
+  await page.getByRole("button", { name: /Test ACP Agent/ }).click();
+  await composer(page).fill("first ACP turn");
+  await page.getByRole("button", { name: "Send" }).click();
+  await expect(page.getByText("Hello from ACP.")).toBeVisible();
+  const firstSend = await lastInvokeArgs(page, "send_message");
+
+  await composer(page).fill("preserved follow-up draft");
+  await page.setInputFiles("#composer-file-input", {
+    name: "follow-up.csv",
+    mimeType: "text/csv",
+    buffer: Buffer.from("sample,value\nA,1"),
+  });
+  await expect(page.locator(".composer-attachment.ready")).toHaveText("follow-up.csv");
+
+  await page.locator(".model-picker-btn").click();
+  const defaultModel = page.getByRole("button", { name: /deepseek-v4-pro/ });
+  await expect(defaultModel).toBeEnabled();
+  await defaultModel.click();
+
+  await expect.poll(() => lastInvokeArgs(page, "set_active_model")).toMatchObject({
+    id: "default",
+    sessionId: expect.any(String),
+  });
+  const switched = await lastInvokeArgs(page, "set_active_model");
+  expect(switched.sessionId).not.toBe(firstSend.sessionId);
+  await expect.poll(() => lastInvokeArgs(page, "release_prepared_acp_session")).toBeNull();
+  await expect(page.locator(".model-picker-label")).toHaveText("deepseek-v4-pro");
+  await expect(composer(page)).toHaveValue("preserved follow-up draft");
+  await expect(page.locator(".composer-attachment.ready")).toHaveText("follow-up.csv");
+  await expect(page.getByText("Hello from ACP.")).toHaveCount(0);
+  await expect(page.locator(".copy-toast")).toContainText(
+    "Started a new session to keep the ACP and HTTP conversations separate",
+  );
+});
+
 test("ACP turn maps config, overlapping tools, plan, usage, and exact permission response", async ({ page }) => {
   await enterApp(page);
   await newSessionButton(page).click();
@@ -663,7 +737,7 @@ test("ACP turn maps config, overlapping tools, plan, usage, and exact permission
   await expect(page.getByText("ACP context: 1200 / 8000 tokens")).toBeVisible();
 
   await page.locator(".model-picker-btn").click();
-  await expect(page.getByRole("button", { name: /deepseek-v4-pro/ })).toBeDisabled();
+  await expect(page.getByRole("button", { name: /deepseek-v4-pro/ })).toBeEnabled();
 });
 
 test("persisted wisp:plan reload rebuilds all entry states and priority", async ({ page }) => {

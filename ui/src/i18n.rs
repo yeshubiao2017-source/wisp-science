@@ -174,6 +174,7 @@ fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
         (Locale::En, "selection.run") => Some("Run in runtime"),
         (Locale::En, "composer.native_path_api_hint") => Some("Local paths are attached directly. ACP sessions accept file attachments but not directory references."),
         (Locale::En, "composer.acp_new_session_toast") => Some("Started a new session because ACP cannot take over existing conversation history. Your draft was preserved."),
+        (Locale::En, "composer.acp_http_new_session_toast") => Some("Started a new session to keep the ACP and HTTP conversations separate. Your draft and attachments were preserved."),
         (Locale::En, "composer.stop") => Some("Stop"),
         (Locale::En, "composer.stopping") => Some("Stopping…"),
         (Locale::En, "composer.stopping_hint") => Some("Interrupting the running task — this can take a moment while the code is stopped. You can switch to other windows in the meantime."),
@@ -267,7 +268,6 @@ fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
         (Locale::En, "models.switch_dont_ask") => Some("Switch and don't ask again"),
         (Locale::En, "models.switch_ignore_images") => Some("Ignore old images and switch"),
         (Locale::En, "models.switch_ignore_images_dont_ask") => Some("Ignore old images, switch, and don't ask again"),
-        (Locale::En, "models.locked_hint") => Some("This session was started by Codex App/ACP, so switching to another model is disabled for this conversation. Start a new session or use Model Management instead."),
         (Locale::En, "models.use") => Some("Use"),
         (Locale::En, "models.acp_open") => Some("ACP Agents"),
         (Locale::En, "models.category.http") => Some("Models"),
@@ -1318,6 +1318,7 @@ fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
         (Locale::En, "session.copy_success") => Some("Conversation copied to {project}."),
         (Locale::En, "session.move_success") => Some("Conversation moved to {project}."),
         (Locale::En, "err.session_transfer_busy") => Some("Wait for the conversation to finish its turn, approval, or review before transferring it."),
+        (Locale::En, "err.acp_release_after_first_message") => Some("An ACP session can only be released before its first message is sent."),
         (Locale::En, "err.session_transfer_same_project") => Some("Choose a different project."),
         (Locale::En, "err.session_transfer_target_missing") => Some("The target project no longer exists."),
         (Locale::En, "artifact.latex") => Some("LaTeX"),
@@ -1668,6 +1669,7 @@ Do not leave generated files in the project root.",
         (Locale::Zh, "selection.annotated") => Some("已保存到 {path}"),
         (Locale::Zh, "composer.native_path_api_hint") => Some("本地路径已直接附加；ACP 会话支持文件附件，但暂不支持目录引用。"),
         (Locale::Zh, "composer.acp_new_session_toast") => Some("ACP 无法接管已有会话历史，已自动创建新会话；当前草稿已保留。"),
+        (Locale::Zh, "composer.acp_http_new_session_toast") => Some("为避免混用 ACP 与 HTTP 会话，已自动创建原生新会话；当前草稿和附件已保留。"),
         (Locale::Zh, "composer.stop") => Some("停止"),
         (Locale::Zh, "composer.stopping") => Some("停止中…"),
         (Locale::Zh, "composer.stopping_hint") => Some("正在中断当前任务，停止运行中的代码可能需要一点时间。你可以先切换到其他窗口做别的事情。"),
@@ -1761,7 +1763,6 @@ Do not leave generated files in the project root.",
         (Locale::Zh, "models.switch_dont_ask") => Some("切换且不再提醒"),
         (Locale::Zh, "models.switch_ignore_images") => Some("忽略历史图片并切换"),
         (Locale::Zh, "models.switch_ignore_images_dont_ask") => Some("忽略历史图片并切换，且不再提醒"),
-        (Locale::Zh, "models.locked_hint") => Some("当前会话由 Codex App/ACP 启动，因此不能在这个会话里切换到其他模型。如需切换，请新建会话或进入模型管理。"),
         (Locale::Zh, "models.use") => Some("启用"),
         (Locale::Zh, "models.acp_open") => Some("ACP Agents"),
         (Locale::Zh, "models.category.http") => Some("Models"),
@@ -2810,6 +2811,7 @@ Do not leave generated files in the project root.",
         (Locale::Zh, "session.copy_success") => Some("会话已复制到 {project}。"),
         (Locale::Zh, "session.move_success") => Some("会话已移动到 {project}。"),
         (Locale::Zh, "err.session_transfer_busy") => Some("请等待该会话完成当前回复、审批或审查后再转移。"),
+        (Locale::Zh, "err.acp_release_after_first_message") => Some("ACP 会话只能在发送第一条消息前撤销。"),
         (Locale::Zh, "err.session_transfer_same_project") => Some("请选择其他项目。"),
         (Locale::Zh, "err.session_transfer_target_missing") => Some("目标项目已不存在。"),
         (Locale::Zh, "artifact.latex") => Some("LaTeX"),
@@ -3121,6 +3123,9 @@ pub fn localize_backend(locale: Locale, msg: &str) -> String {
         }
         "Wait for the session to finish its turn, approval, or review before transferring it." => {
             t(locale, "err.session_transfer_busy")
+        }
+        "An ACP session can only be released before its first message is sent." => {
+            t(locale, "err.acp_release_after_first_message")
         }
         "Source and target projects must be different." => {
             t(locale, "err.session_transfer_same_project")

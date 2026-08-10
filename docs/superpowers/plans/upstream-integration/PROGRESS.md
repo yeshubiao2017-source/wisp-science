@@ -38,6 +38,14 @@
 - 四个失败归入首轮相同的三个根因：Ask 选区入口缺失本轮命中两个用例、Side Chat 使用随机 session、Workflow Studio ACP executor 的隐藏 select timeout；完整原始摘要与 job URL 已置顶写入 `BLOCKED.md`。
 - 这是第二次独立 docs-only HEAD 上的确定性重现；仍不改业务代码、测试、worker、workflow 或阈值。下一步只提交现有证据与保护边界，fast-forward 后等待第三轮最终 HEAD CI，三轮仍红即止损。
 
+### Plan A Linux CI 第 3 轮与止损结论
+
+- 最终远端候选 HEAD `8b6c8b63aae27e17912b349881cbe2ea264e5251` 的唯一 Test run：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31369096798`，`2026-08-10T08:13:11Z`–`08:28:10Z`。
+- `rust (stable)` 与 `rust (1.88.0)` 均 success；原始日志机械汇总均为 `975 passed / 0 failed / 1 ignored`，另有 `wisp-acp process tests passed`，WASM check success。
+- `ui-e2e` 完成 `323` 项：`318 passed / 4 failed / 1 skipped (14.0m)`；四个失败与第 2 轮逐根因一致，没有 Chromium crash、runner、网络或安装错误。
+- 三轮 Linux CI 均到达确定性产品断言后失败，已命中“同一验收连败 3 次即停”；Plan A 候选不得晋升，也不能作为已通过门禁的领导手测候选。Draft PR 保持 `open + draft`，不合并、不标 Ready。
+- 依硬止损线，不再 push 第三轮后的证据提交，否则会无授权触发第 4 轮 CI。第三轮原始证据在本地 docs-only commit 与 GitHub job 日志中保存；fork/PR 的最终受测 HEAD 保持 `8b6c8b63aae27e17912b349881cbe2ea264e5251`。
+
 ### 隔离 App 交付预检
 
 - App 路径：`/Users/yebill/.codex/worktrees/4d7a/wispscience/target/debug/bundle/macos/wisp-science-integration-debug.app`；bundle 存在，未重建、安装或启动。
@@ -50,6 +58,15 @@
 - `my-build=243f4f7d9efd7e7b4d2a50012bfd0b54356de711`；根 worktree 仍只有任务开始前既有 `.DS_Store` 与 `docs/plans/` 等未跟踪项，全部未触碰。
 - 本地固定 `origin/main=5a7eb7d9a6baf7cf12c0b67a4fddc8bc555e6ea9`；remotes 仍只有 `origin=xuzhougeng/wisp-science` 与 `fork=yeshubiao2017-source/wisp-science`。
 - 本任务截至本次预检：merge/rebase/force/Ready/晋升/发布/删除/updater 安装/官方 App 启动/官方 DB 操作均为 `0`。
+
+### Plan A 第 3 轮后的最终保护边界
+
+- fork 公开 HTTPS readback：integration=`8b6c8b63aae27e17912b349881cbe2ea264e5251`、`codex/personal-acp-roundtable=a2c1a5e92d200188e79b389176683e842c37980b`、`main=ff7e3f9ff648c9b267fd81074fea19fb31fd18e8`；一次 SSH readback 被 GitHub 关闭连接，未改凭据，HTTPS 重试成功。
+- 本地 `origin/main=5a7eb7d9a6baf7cf12c0b67a4fddc8bc555e6ea9`，且仍是最终受测候选 ancestor；`my-build=243f4f7d9efd7e7b4d2a50012bfd0b54356de711`。
+- 个人专用 worktree status 只有 branch/tracking 行；旧根 worktree 仍只有任务开始前既有 `.DS_Store` 与 `docs/plans/` 等未跟踪项，全部未触碰。
+- Draft PR `#2` 最终只读复核为 `state=open`、`draft=true`、`merged=false`、base=`main`、head SHA=`8b6c8b63aae27e17912b349881cbe2ea264e5251`。
+- 隔离 App 未重建、安装或启动；identifier 仍为 `science.wisp-science.integration-20260807-debug`，binary SHA-256 仍为 `c17b12ba3e6f9494a97dcc602ddb479626e43b27babdad67094a360968db2c7b`。
+- 本任务最终：只有同一 fork integration branch 的普通 fast-forward push 与一个 Draft PR；merge/rebase/force/Ready/晋升/发布/删除/updater 安装/官方 App 启动/官方 DB 操作均为 `0`。
 
 ## 续验收（2026-08-07）
 

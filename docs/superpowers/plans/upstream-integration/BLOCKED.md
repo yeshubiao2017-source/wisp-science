@@ -1,5 +1,32 @@
 # 阻塞事项
 
+## Plan A Linux CI 第 3 轮：相同 3 个确定性根因，触发止损
+
+- PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；最终受测 PR HEAD=`8b6c8b63aae27e17912b349881cbe2ea264e5251`；run `31369096798`（`2026-08-10T08:13:11Z`–`08:28:10Z`）：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31369096798`。
+- `rust (stable)` success（`08:13:19Z`–`08:19:40Z`）：原始日志机械汇总 `975 passed / 0 failed / 1 ignored`，另有 `wisp-acp process tests passed`，WASM check success；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31369096798/job/93393839750`。
+- `rust (1.88.0)` success（`08:13:20Z`–`08:20:08Z`）：同为 `975/0/1` 加 process harness，WASM check success；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31369096798/job/93393839659`。
+- `ui-e2e` failure（`08:13:15Z`–`08:28:09Z`）：明确枚举 `Running 323 tests using 2 workers`，终态 `318 passed / 4 failed / 1 skipped (14.0m)`；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31369096798/job/93393839639`。
+- 原始失败摘要：
+
+```text
+1) tests/ui.spec.ts:2826:5 › Ask Agent once keeps every staged field isolated by parent session
+   locator('.selection-popup').getByRole('button', { name: 'Quote in Ask Agent once' })
+   locator resolved, but element detached from the DOM while retrying; 30000ms timeout
+2) tests/ui.spec.ts:2983:5 › transcript selections add to the main composer without closing the right pane
+   locator('.ctx-menu').getByRole('button', { name: 'Quote in Ask Agent once' })
+   Expected: visible; element(s) not found
+3) tests/ui.spec.ts:3521:5 › selected text can be staged as a removable side-chat quote
+   Expected sessionId: "s-current"; received: "s-rdsbszg4pbe"
+4) tests/ui.spec.ts:9287:5 › Workflow Studio ACP selection uses a profile and clears the Native-only model
+   dynamic-task-executor resolved, but remained not visible until the 30000ms test timeout
+4 failed
+1 skipped
+318 passed (14.0m)
+```
+
+- 分类与止损：第三轮再次重现第 2 轮的四个断言和三个产品根因；正常 Linux Chromium、依赖安装和 runner 均工作，不是基础设施失败。三次终态仍不绿，按任务书立即停止；不 rerun、不改产品/测试/workflow，不把部分 Rust 绿灯粉饰为候选通过。
+- 第三轮后的证据只做本地 docs-only commit，不再 push；任何新 push 都会触发任务书未授权的第 4 轮 CI。fork/PR 保持最终受测 HEAD `8b6c8b63aae27e17912b349881cbe2ea264e5251`，Draft PR 保持 open+draft。
+
 ## Plan A Linux CI 第 2 轮：4 个失败，重现同 3 个确定性根因
 
 - PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；PR HEAD=`08bcec6c4b11209049968325860ce51f0ceda660`；run `31367760555`（`2026-08-10T07:54:20Z`–`08:09:15Z`）：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31367760555`。

@@ -1,5 +1,28 @@
 # 阻塞事项
 
+## Plan A Linux CI 第 1 轮：3 个确定性 Playwright 失败
+
+- PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；PR HEAD=`da607c3b977fd93d563ff665eb3329f39fda50d7`；run `31366168439`（`2026-08-10T07:31:01Z`–`07:51:08Z`）：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31366168439`。
+- `rust (stable)` success（`07:31:03Z`–`07:40:27Z`）：Linux 汇总 `975 passed / 0 failed / 1 ignored`，另有 `wisp-acp process tests passed`，WASM check success；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31366168439/job/93384895399`。
+- `rust (1.88.0)` success（`07:31:03Z`–`07:41:22Z`）：同为 `975/0/1` 加 process harness，WASM check success；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31366168439/job/93384895372`。
+- `ui-e2e` failure（`07:31:03Z`–`07:51:08Z`）：明确枚举 `Running 323 tests using 2 workers`，终态 `319 passed / 3 failed / 1 skipped (14.1m)`；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31366168439/job/93384895391`。
+- 原始失败摘要：
+
+```text
+1) tests/ui.spec.ts:2983:5 › transcript selections add to the main composer without closing the right pane
+   locator('.ctx-menu').getByRole('button', { name: 'Quote in Ask Agent once' })
+   Expected: visible; element(s) not found
+2) tests/ui.spec.ts:3521:5 › selected text can be staged as a removable side-chat quote
+   Expected sessionId: "s-current"; received: "s-20fcj99w7os"
+3) tests/ui.spec.ts:9287:5 › Workflow Studio ACP selection uses a profile and clears the Native-only model
+   dynamic-task-executor resolved, but remained not visible until the 30000ms test timeout
+3 failed
+1 skipped
+319 passed (14.1m)
+```
+
+- 分类：三项均进入产品断言且在 Linux 正常 Chromium 中稳定失败；不是 runner、网络、安装或 macOS renderer crash。依任务书不对同一 SHA 盲目 rerun，不改业务代码、测试、worker、workflow 或阈值；先提交本证据，再等待规定的最终 docs-only HEAD CI。
+
 ## 已恢复：Plan A Draft PR 的 GitHub connector 无写权限
 
 - 专用 GitHub connector 能读取个人 fork 并确认当前安装权限，但调用 `create_pull_request` 返回 `403`；没有创建 PR 或其他外部对象。

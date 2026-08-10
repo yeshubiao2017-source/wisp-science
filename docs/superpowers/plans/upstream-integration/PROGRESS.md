@@ -22,6 +22,14 @@
 - 登录浏览器成功创建唯一 Draft PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；页面显示 `Draft`，base=`main`，head=`codex/integrate-upstream-20260807-5a7eb7d`，标题为 `Draft: validate Plan A upstream integration`。
 - PR 正文已写明 validation-only/禁止合并、固定上游、`977/0/1`、真实 Codex/Kimi ACP、macOS Playwright 与官方 WAL 负面证据；下一步只接受最终 PR HEAD 的三个 Linux CI job。
 
+### Plan A Linux CI 第 1 轮
+
+- HEAD `da607c3b977fd93d563ff665eb3329f39fda50d7` 的唯一 Test run：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31366168439`，`2026-08-10T07:31:01Z`–`07:51:08Z`。
+- `rust (stable)` 与 `rust (1.88.0)` 均 success；各自 Linux test result 汇总 `975 passed / 0 failed / 1 ignored`，另有 process harness PASS，且 WASM check success。
+- `ui-e2e` 实际枚举 `323`：`319 passed / 3 failed / 1 skipped (14.1m)`；没有 Chromium crash，skip 未增加，但 failed 不满足门禁。
+- 三个失败分别是 Ask 选区菜单文案/入口缺失、Side Chat 发送使用随机 session 而非当前 session、Workflow Studio ACP executor 的隐藏 select actionability timeout；完整原始摘要与 job URL 已置顶写入 `BLOCKED.md`。
+- 判定为确定性测试失败，不对同一 SHA 点 rerun，不改业务代码或测试；按 Task 3 只提交本轮证据并 fast-forward，再等待新最终 HEAD 的三项 CI。
+
 ## 续验收（2026-08-07）
 
 - 用户要求继续验收；先恢复 Playwright 全量门禁，再进入需要认证的真实 ACP 阶段。

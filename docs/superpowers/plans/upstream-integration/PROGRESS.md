@@ -421,7 +421,7 @@ exit 0
 - `git remote -v` 仍只有 `origin=xuzhougeng/wisp-science` 与 `fork=yeshubiao2017-source/wisp-science`。
 - `git diff --check` 无输出；临时诊断源码 diff 为零。
 - 操作计数：fetch `1`；临时 integration branch `1`；完整 merge `1`；push `0`；PR `0`；个人主线晋升 `0`；分支/worktree 删除 `0`；updater 安装 `0`。对官方 DB 的有意修改为 0，但一次 identifier 失配误入使官方 WAL mtime 改变，因此不能宣称“用户真实 DB 操作为 0”；原始负面证据见上方边界事件与 `BLOCKED.md`。
-- 因完整 Playwright 与规定真实 ACP E2E 未通过，最终状态为“保留候选与负面证据，不得晋升”，不是完成验收。
+- 2026-08-07 初始交付时，完整 Playwright 与规定真实 ACP E2E 均未通过，因此状态为“保留候选与负面证据，不得晋升”；真实 ACP 后续恢复情况见下方续验收。
 - 2026-08-10 续验收复核：`codex/personal-acp-roundtable` 与 `fork/codex/personal-acp-roundtable` 仍精确为 `a2c1a5e92d200188e79b389176683e842c37980b`，专用个人 worktree status 只有 branch 行；`my-build` 仍为 `243f4f7d9efd7e7b4d2a50012bfd0b54356de711`，其既有 `.DS_Store` 与 `docs/plans/` 等 untracked 条目原样保留。
 - 规定真实 ACP E2E 已于 2026-08-10 恢复；当前不得晋升的剩余产品门禁是完整 Playwright 原生 renderer crash，另有一次 debug identifier 失配造成的官方 WAL 负面边界事件。push/PR/晋升/分支或 worktree 删除/updater 安装仍均为 0。
 - checkpoint `fa70066`（`fix: make ACP authentication and resolution auditable`）已在 integration branch 提交：包含登录 terminal 去重、所有 ACP workflow 的 resolution evidence、相应回归与本轮真实验收证据。提交前 `cargo fmt --all -- --check`、`git diff --check`、workspace `977/0/1`、WASM check 与认证 UI 定向回归均通过；提交后工作树干净。未 push、PR 或晋升。

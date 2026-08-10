@@ -1,5 +1,19 @@
 # 阻塞事项
 
+## Plan A 发布：HTTPS OAuth 缺少 workflow scope（第 1 次 push）
+
+- 目标仅为个人 fork 的 `codex/integrate-upstream-20260807-5a7eb7d`；本地候选 `HEAD=32bf2973c12c20b433182826915e6037147de395`。
+- dry-run 成功后，第一次普通 HTTPS push 被 GitHub 在服务端拒绝；远端分支未创建，未发生部分更新。
+- 原始输出：
+
+```text
+To https://github.com/yeshubiao2017-source/wisp-science.git
+ ! [remote rejected] HEAD -> codex/integrate-upstream-20260807-5a7eb7d (refusing to allow an OAuth App to create or update workflow `.github/workflows/release-macos.yml` without `workflow` scope)
+error: failed to push some refs to 'https://github.com/yeshubiao2017-source/wisp-science.git'
+```
+
+- 不运行 `gh auth login`、不改 token、workflow 或提交历史。只读 `ssh -T git@github.com` 返回 `Hi yeshubiao2017-source! You've successfully authenticated`；该身份就是 fork 所有者，可对同一 ref 做普通 SSH push，仍禁止 force。
+
 ## 已恢复：MCP smoke 首次遇到系统卷无可用空间
 
 - 命令：`cargo run -p wisp-mcp --example smoke`

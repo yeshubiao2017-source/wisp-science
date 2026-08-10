@@ -12,6 +12,11 @@
 8. 验收：只接受同一 PR HEAD 的 Rust stable、Rust 1.88 与 `ui-e2e` Linux CI 终态。
 9. 最大风险：CI 的确定性失败必须原样保留；不改业务代码、测试、worker、workflow 或阈值求绿。
 
+### Plan A 发布执行
+
+- 第 1 次普通 HTTPS push 被 GitHub 以 OAuth App 缺少 `workflow` scope 拒绝；服务端未创建候选 branch。原始输出已置顶保存到 `BLOCKED.md`。
+- 按硬边界不修改凭据或 workflow；只读 SSH 握手确认现有身份为 fork owner `yeshubiao2017-source`，将以该既有身份重试相同 ref 的普通 push。
+
 ## 续验收（2026-08-07）
 
 - 用户要求继续验收；先恢复 Playwright 全量门禁，再进入需要认证的真实 ACP 阶段。

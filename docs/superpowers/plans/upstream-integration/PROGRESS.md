@@ -46,6 +46,21 @@
 - 三轮 Linux CI 均到达确定性产品断言后失败，已命中“同一验收连败 3 次即停”；Plan A 候选不得晋升，也不能作为已通过门禁的领导手测候选。Draft PR 保持 `open + draft`，不合并、不标 Ready。
 - 依硬止损线，不再 push 第三轮后的证据提交，否则会无授权触发第 4 轮 CI。第三轮原始证据在本地 docs-only commit 与 GitHub job 日志中保存；fork/PR 的最终受测 HEAD 保持 `8b6c8b63aae27e17912b349881cbe2ea264e5251`。
 
+### Plan A 确定性 UI 失败修复续作（2026-08-10）
+
+- 用户在三轮止损后明确授权继续修复；本轮仅修改当前 integration branch，尚未获得新的 push 授权，Draft PR 受测 HEAD 仍为 `8b6c8b63aae27e17912b349881cbe2ea264e5251`。
+- 修改前同一组 4 个窄用例复现 `4 failed`：Ask A/B 隔离与 Workflow 项在本机最终表现为已知 `Target crashed`，原生右键 Ask 入口缺失和 Side Chat 固定 `s-current` 断言则精确复现 Ubuntu CI 的确定性失败。
+- 根因 1：transcript 的任意 `scroll` 都会销毁 selection popup，程序化 follow/reflow 因而与点击竞态；改为只在 `wheel`、`touchmove` 或既有 window `mousedown` 等用户手势时关闭，不再让程序化滚动清除有效选区。
+- 根因 2：merge 只接入 popup Ask action，漏接 native context menu action/handler；现已保留 Side Chat 并新增独立 `quoteSelectionAskAgentOnce`，写入独立 Ask quote state 并打开 `RightTab::AskAgentOnce`。
+- 根因 3：Side Chat 产品正确沿用刚创建的随机主会话，失败来自测试硬编码 `s-current`；断言改为捕获 `send_message.sessionId` 并验证 `side_chat.sessionId` 与之相同，没有修改产品或 mock session 合同。
+- 根因 4：Workflow graph inspector 在任一 form 字段更新时整段重挂载，使 native `<details>` 恢复 closed；editor 改为按 task key 稳定渲染，incoming edges 单独响应式更新，并显式断言 model 更新后 advanced 仍 open、executor visible。
+- 机械检查：`cargo fmt --all -- --check` PASS；`cargo check --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown` PASS（24.54s）。
+- 修复后独立浏览器进程：native context menu Ask `1 passed (14.2s)`；最终 Side Chat session contract `1 passed (15.9s)`；两次使用 Ask selection popup `1 passed (12.4s)`；最终 Workflow lifecycle `1 passed (10.9s)`。长 A/B 隔离用例已越过原失败点并完成两次 quote handoff，随后仍因已知 macOS Chromium `Target crashed` 停在 Artifact checkbox，不能冒充该长项 GREEN。
+- `npx playwright test --list`：PASS，仍为 `323 tests in 3 files`，测试数未下降、没有新增 skip/todo；TypeScript 测试清单可完整解析。
+- `cargo test --workspace`：PASS，机械汇总 `977 passed / 0 failed / 1 ignored`，另有 `wisp-acp process tests passed`；与此前候选门禁相同，ignored 未增加。
+- 本地功能 checkpoint：`0695f66d3236cbda07e203260954ce3b1bf449d7`（`fix(ui): stabilize integrated Ask and workflow controls`）；只在 Plan A integration branch，尚未 push。
+- 下一门禁：只有再次获得 push 授权，才 fast-forward Draft PR branch 并让 `ubuntu-latest` 对完整 323 项给出最终判定；在此之前不 push、不触发第 4 轮 CI。
+
 ### 隔离 App 交付预检
 
 - App 路径：`/Users/yebill/.codex/worktrees/4d7a/wispscience/target/debug/bundle/macos/wisp-science-integration-debug.app`；bundle 存在，未重建、安装或启动。

@@ -174,6 +174,12 @@ async function lastInvokeArgs(page: Page, cmd: string) {
   }, cmd);
 }
 
+async function invokeCount(page: Page, cmd: string) {
+  return page.evaluate((name) => {
+    return ((window as any).__skillInvokeLog ?? []).filter((call: any) => call.cmd === name).length;
+  }, cmd);
+}
+
 async function invokeArgsList(page: Page, cmd: string) {
   return page.evaluate((name) => {
     const plain = (value: any): any => {
@@ -773,6 +779,16 @@ test("terminal ACP authentication opens the in-app login terminal", async ({ pag
   });
   await expect(page.getByText(/Login terminal opened|登录终端已打开/)).toBeVisible();
   await expect(page.getByTestId("terminal-dock")).toContainText("Claude ACP — Login");
+
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByRole("button", { name: "Models", exact: true }).click();
+  await page.getByTestId("open-acp-agents-from-settings").click();
+  const reopenedRow = page.getByTestId("acp-agent-row").filter({ hasText: "Claude ACP" });
+  await reopenedRow.getByTestId("authenticate-acp-agent").click();
+
+  await expect(page.getByText(/Existing login terminal opened|已打开现有登录终端/)).toBeVisible();
+  await expect(page.getByTestId("terminal-dock").getByRole("tab")).toHaveCount(1);
+  await expect.poll(() => invokeCount(page, "authenticate_acp_agent")).toBe(1);
 });
 
 test("ACP Agent defaults are editable and appear on @ participant labels", async ({ page }) => {

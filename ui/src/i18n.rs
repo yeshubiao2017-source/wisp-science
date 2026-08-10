@@ -407,6 +407,9 @@ fn lookup(locale: Locale, key: &str) -> Option<&'static str> {
         (Locale::En, "models.acp_auth_terminal") => {
             Some("Login terminal opened. Finish signing in there, then test the connection again.")
         }
+        (Locale::En, "models.acp_auth_terminal_existing") => {
+            Some("Existing login terminal opened. Close it before starting a fresh login.")
+        }
         (Locale::En, "composer.add") => Some("Add to message"),
         (Locale::En, "composer.compose") => Some("Compose"),
         (Locale::En, "composer.group_add") => Some("Add to message"),
@@ -2364,6 +2367,9 @@ Do not leave generated files in the project root.",
         (Locale::Zh, "models.acp_auth_ok") => Some("认证完成"),
         (Locale::Zh, "models.acp_auth_terminal") => {
             Some("登录终端已打开。请在终端完成登录，然后重新测试连接。")
+        }
+        (Locale::Zh, "models.acp_auth_terminal_existing") => {
+            Some("已打开现有登录终端；如需重新登录，请先关闭该终端。")
         }
         (Locale::Zh, "composer.add") => Some("添加到消息"),
         (Locale::Zh, "composer.compose") => Some("撰写"),

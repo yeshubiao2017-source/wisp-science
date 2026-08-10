@@ -2578,7 +2578,7 @@ export function tauriMock(fixtures?: { xlsxBase64?: string; pptxBase64?: string 
               return {
                 id: "terminal-claude-auth",
                 projectId: "project-default",
-                contextId: "acp-auth:claude",
+                contextId: `acp-auth:${String(arg("id"))}`,
                 title: "Claude ACP — Login",
                 kind: "local",
                 displayCwd: "/tmp/mock-project",

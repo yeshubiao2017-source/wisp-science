@@ -3360,6 +3360,25 @@ fn create_ask_once_acp_cwd(app_data: &Path) -> std::io::Result<EphemeralAcpCwd> 
     Ok(EphemeralAcpCwd { path })
 }
 
+fn acp_executor_resolution_evidence(
+    profile_id: &str,
+    resolved_model: Option<String>,
+    resolved_reasoning: Option<String>,
+    resolved_configuration: Option<String>,
+    warnings: Vec<String>,
+) -> anyhow::Result<AgentEvidence> {
+    Ok(AgentEvidence {
+        kind: "executor_resolution".into(),
+        summary: serde_json::to_string(&json!({
+            "resolved_model": resolved_model,
+            "resolved_reasoning": resolved_reasoning,
+            "resolved_configuration": resolved_configuration,
+            "warnings": warnings,
+        }))?,
+        reference: Some(profile_id.into()),
+    })
+}
+
 struct AcpDelegator {
     store: Store,
     project: ActiveProject,
@@ -3484,6 +3503,10 @@ impl AgentDelegator for AcpDelegator {
             .map(|guard| guard.path())
             .unwrap_or(&self.project.root);
         let session_id = if let Some((agent_session_id, _)) = &reusable {
+            preset_warnings.push(
+                "ACP session was reused; resolved model and reasoning were not re-advertised for this attempt."
+                    .into(),
+            );
             let id = SessionId::new(agent_session_id.clone());
             match handle
                 .resume_session(id.clone(), session_cwd, bridge.clone())
@@ -3605,18 +3628,13 @@ impl AgentDelegator for AcpDelegator {
                 response
             }
         };
-        if is_ask_agent_once_request(&request) {
-            result.evidence.push(AgentEvidence {
-                kind: "executor_resolution".into(),
-                summary: serde_json::to_string(&json!({
-                    "resolved_model": resolved_model,
-                    "resolved_reasoning": resolved_reasoning,
-                    "resolved_configuration": resolved_configuration,
-                    "warnings": preset_warnings,
-                }))?,
-                reference: Some(profile.id.clone()),
-            });
-        }
+        result.evidence.push(acp_executor_resolution_evidence(
+            &profile.id,
+            resolved_model,
+            resolved_reasoning,
+            resolved_configuration,
+            preset_warnings,
+        )?);
         self.active.lock().await.remove(&request.request_id);
         handle.shutdown(Duration::from_secs(2)).await;
         Ok(result)
@@ -5004,6 +5022,29 @@ mod tests {
         );
         assert_eq!(acp_text(&json!({"text": "legacy"})), Some("legacy"));
         assert_eq!(acp_text(&json!({"content": {"image": "ignored"}})), None);
+    }
+
+    #[test]
+    fn acp_executor_resolution_evidence_is_available_to_regular_workflows() {
+        let evidence = acp_executor_resolution_evidence(
+            "kimi-profile",
+            Some("K2.7 Coding".into()),
+            Some("On".into()),
+            Some("Kimi ACP · K2.7 Coding · On".into()),
+            vec![],
+        )
+        .unwrap();
+
+        assert_eq!(evidence.kind, "executor_resolution");
+        assert_eq!(evidence.reference.as_deref(), Some("kimi-profile"));
+        let summary: Value = serde_json::from_str(&evidence.summary).unwrap();
+        assert_eq!(summary["resolved_model"], "K2.7 Coding");
+        assert_eq!(summary["resolved_reasoning"], "On");
+        assert_eq!(
+            summary["resolved_configuration"],
+            "Kimi ACP · K2.7 Coding · On"
+        );
+        assert_eq!(summary["warnings"], json!([]));
     }
 
     async fn dynamic_fixture() -> (Store, std::path::PathBuf) {

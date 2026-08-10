@@ -16,14 +16,33 @@
 - 已将 7 个已删除 Agents editor 用例迁移到上游 Workflow Studio，保持测试数与断言；六个独立进程定向项均通过，Ask 的前两个关键独立进程项也通过。其余长项仍会在不同交互点原生崩溃。
 - 已试 bundled headless-shell、系统 Chrome headless/headful、正常 Terminal 权限与每测试新 browser process；没有修改 Playwright 配置、没有 skip/todo、没有放宽断言或减少测试。
 - Chromium 原始失败为 `bootstrap_check_in ... Permission denied (1100)`；没有官方支持的禁用开关，`--single-process` 只可诊断且不是验收方案。不得把 crash 写成产品 PASS。
+- 续验收确认当前 binary 已是 Chromium for Testing `149.0.7827.55`。同一最小空白页在 Codex 沙箱内启动即因上述 Mach service 权限 exit 1，在正常 macOS 权限下静置 12 秒 exit 0，说明沙箱失败不是 Wisp 页面触发。
+- 正常权限默认 `3 workers` 全量执行仍得到 `239 passed / 83 failed / 1 skipped`；失败呈并发槽位聚集并包含 `Target crashed`。因此继续以单 worker 完整覆盖复核，而不是修改测试或把默认并发失败粉饰为通过。
+- 单 worker 仍出现周期性三连 renderer crash；停止时原始摘要为 `84 passed / 7 failed / 1 interrupted / 231 did not run`。每测试独立进程也在正常权限、本地 server `HTTP 200` 下产生随机 `Target crashed`，到 87 cases 时为 74 pass / 13 crash。
+- 系统 Chrome `151.0.7922.77` 的 GPU helper 触发 macOS `MTLCompilerService` `namespace=METAL / SIGABRT`；`--disable-gpu` 可让 PPTX 用例通过，但无法让 rename 用例通过。rename 在 bundled Chromium 149、Chrome 151、软件光栅和启用 Chromium sandbox 下均在同一交互点 crash。
+- 临时运行配置和逐项 harness 仅位于 `/tmp`，未修改仓库测试、`playwright.config.ts` 或 CI；未减少 323 项清单、未 skip/todo、未放宽断言。依连续失败止损规则，Playwright 保持 blocked。
 
-## 真实 ACP：Agent 可握手，但缺少已授权认证
+## 已恢复：规定的 Codex/Kimi ACP 真实验收
 
 - Codex：`@agentclientprotocol/codex-acp 1.1.9`，真实 `Test Connection` 返回 `Codex 1.1.9 · ACP v1`，随后只提供 `API Key` / `ChatGPT` 认证入口。
 - Kimi：CLI `0.30.0`，真实 `Test Connection` 返回 `Kimi Code CLI 0.30.0 · ACP v1`，随后只提供 `Login with Kimi account`。
 - 任务书授权真实验收，但没有授权创建或更新持久登录凭据；中途无人可问，因此没有点击认证入口。
 - 结果为 `ACP_HANDSHAKE_OK / AUTH_REQUIRED`。fresh/no-tools Ask、participant、最小 Roundtable 未创建 workflow/attempt，不能冒充 PASS。
 - 隔离 fixture 没有可用 HTTP/Native 凭据：`NATIVE_PROFILE_UNAVAILABLE`。
+- 续验收首次恢复 UI 时 Mac 处于锁定状态，Computer Use 无法自动解锁；按安全边界暂停，尚未进入任何登录或凭据页面。
+- Mac 解锁后已再次确认 Codex/Kimi ACP v1 握手成功；现在唯一认证阻塞是需要用户亲自在隔离 App 完成 ChatGPT 与 Kimi account 登录。Agent 未点击入口、未读取或输入凭据。
+- 2026-08-08 用户报告 Kimi 登录超时；发现并终止 4 个残留的认证终端后已重新启动一条 device-code 流程。当前仍等待用户完成浏览器/终端授权，不能记为 authenticated 或 E2E PASS。
+- 2026-08-10 只读复核发现 Settings 覆盖了 terminal dock，且再次累积 3 个同名 Kimi 登录 tab；进程树中没有仍运行的 Kimi auth 子进程。
+- 返回隔离 `Workspace` 后，当前终端明确显示 `Logged in to managed:kimi-code.` 和 `[process exited with code 0]`。Kimi 的 `AUTH_REQUIRED` 阻塞已恢复；但尚未跑 fresh/no-tools Ask、participant 与 Roundtable，因此只能记为 `AUTH_COMMAND_SUCCEEDED / REAL_E2E_PENDING`。Settings 仍显示 Login 按钮属于误导性 UX，不能据此判定未认证。
+- Kimi fresh/no-tools Ask Once 已真实返回 `KIMI_ACP_OK`；workflow `ask-once-1786327676075-611890000` 与 attempt `aaaf6b1e-a356-4bb9-ac1a-22e1dfd85287` 均 succeeded，`tool_calls=0`、`allow_delegation=0`，resolved `K2.7 Coding / On`。该子项不再阻塞。
+- Kimi participant、最小 Roundtable 和 Codex fresh/no-tools Ask 尚未完成；因此真实 ACP 总门禁仍不能记为 PASS。另有认证 Settings 遮住终端、成功后仍显示 Login、重复保留已退出 terminal tab 的 UX 缺陷待修复。
+- Kimi participant 已真实返回 `KIMI_PARTICIPANT_OK`；durable turn `cc0095ac-6ca8-447f-be94-89d40c512152`、ACP session `session_4ba27976-af00-465b-8e79-d39a9332eec3`，parent/child `tool_calls=NULL`，resolved `K2.7 Coding / On`。该子项不再阻塞。
+- Kimi 最小 Roundtable workflow `13e1e55e-a68f-44b6-8938-9a388abfdbe6` 已真实 `succeeded`：5/5 attempt、5 个独立 ACP session，opening×2 → review×2 → chair 依赖顺序正确，所有 `tool_calls=0`、`allow_delegation=0`、error `NULL`，chair 选择 `ALPHA` 并保留 BETA concern。行为路径不再阻塞。
+- 该 Roundtable 普通 ACP delegation 没有持久化 `resolved_model/resolved_reasoning`：profile requested 为 default/default，但 `evidence_json` 只有 Agent evidence，child message `model_name` 为空。任务书要求逐 run 记录 requested/resolved model/reasoning；不能用同 profile 的 Ask/participant `K2.7 Coding / On` 代替本次 durable evidence。需在白名单内补齐 ACP attempt resolution evidence、重跑真实最小 Roundtable并保存值。
+- 认证 UX 修复已在修正 identifier 的 embedded debug bundle 完成 native smoke：两次点击始终只有 1 个 terminal tab 和同一 PID，验收后已终止该临时 login 进程。
+- 2026-08-10 续跑新一轮 Kimi Roundtable 前，Computer Use 再次返回 `The Mac is locked and automatic unlock could not unlock it`。未尝试绕过锁屏；先继续可离线执行的 Rust/UI 门禁。用户解锁后已恢复，不再阻塞 Kimi 路径。
+- 修复后第二轮 Kimi Roundtable `ca019adf-eb1a-49d8-8231-a015d1b099e5` 已 `succeeded`：5/5 attempt 均持久化 `executor_resolution`，resolved `K2.7 Coding / On`、warnings 为空，且继续保持 `tool_calls=0`、`allow_delegation=0`、error `NULL`。Roundtable resolved-field 阻塞已恢复。
+- Codex profile 选择 `ChatGPT` 后返回 `Authentication completed`，未读取或输入 credential；真实 Ask Once `ask-once-1786335059909-673206914` 返回 `CODEX_ACP_OK`，resolved `GPT-5.6-Sol / High`，继续保持 fresh、question-only、SharedReadOnly、tools=0、无 delegation。规定的 Codex/Kimi ACP 真实路径均已恢复；隔离 fixture 仍无 Native profile，按任务书记录 `NATIVE_PROFILE_UNAVAILABLE`，不是 PASS，但不阻止 ACP 候选状态。
 
 ## unsigned production 验收载体：macOS Keychain 阻塞
 
@@ -31,3 +50,10 @@
 - unsigned release 的项目打开后续在 `load_settings` 阻塞；`/tmp/wisp-release-keychain-sample.txt` 显示多个 runtime worker 停在 `SecKeychainFindGenericPassword`，并产生次生 pool timeout。
 - 同源码 debug App 使用仓库既有 dev secret backend，项目打开与 ACP profile 保存正常；边界日志也证明 release 的 Store/open-project 查询均已完成。
 - 该限制不判为 Store/merge 回归，但也不能替代 signed production App 验收。临时诊断代码已完全还原。
+
+## 隔离 debug wrapper 与编译期 identifier 不一致导致一次误入官方数据目录
+
+- 重建 debug binary 时只保留了 wrapper `Info.plist` 的 custom identifier，第一次没有把 override 传给 Tauri build/codegen；`tauri/custom-protocol` 产物因此以内嵌官方 `science.wisp-science` config 打开官方数据目录。
+- 机械差异：误入 UI 显示中文、Claude ACP 与既有旧会话；官方 DB profiles 为 `Codex ACP|Claude ACP|Kimi ACP`、47 frames，隔离 debug DB 为 `Codex ACP|Kimi ACP`、9 frames。确认后立即退出。
+- 未启动 Agent 或 updater install，未修改 model/credential；Kimi `Test Connection` 点击未生成 `kimi-code` 进程。但官方 `wisp.sqlite-wal` 修改时间为 `2026-08-10 10:52:58`，不能证明浏览 Workspace/Settings 没有写入 recent/UI/updater state，因此完成条件中的“真实 DB 操作为 0”已无法诚实满足。
+- 不 reset、checkpoint、删除 WAL 或覆盖官方 DB。后续重建必须同时使用 `TAURI_CONFIG` custom `productName/identifier` 与 `tauri/custom-protocol`，并在任何 launch 前验证 binary/config 指向隔离 identifier；该负面证据永久保留。

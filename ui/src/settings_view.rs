@@ -2598,6 +2598,7 @@ pub(super) fn SettingsView(
                                                                                 let method_id = method.id.clone();
                                                                                 view! {
                                                                                     <button type="button" data-testid="authenticate-acp-agent" title=method.description.clone().unwrap_or_default()
+                                                                                        disabled=move || settings_busy.get()
                                                                                         on:click=move |ev| {
                                                                                             ev.stop_propagation();
                                                                                             let id = id.clone();

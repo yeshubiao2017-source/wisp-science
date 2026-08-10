@@ -6349,6 +6349,24 @@ fn App() -> impl IntoView {
     });
 
     let authenticate_acp_agent = Callback::new(move |(id, method_id): (String, String)| {
+        let auth_context_id = format!("acp-auth:{id}");
+        if let Some(session) = terminal_sessions
+            .get_untracked()
+            .iter()
+            .rev()
+            .find(|session| session.context_id == auth_context_id)
+            .cloned()
+        {
+            active_terminal_id.set(Some(session.id));
+            terminal_panel_open.set(true);
+            terminal_add_menu_open.set(false);
+            let message =
+                t(locale.get_untracked(), "models.acp_auth_terminal_existing").to_string();
+            acp_form_msg.set(Some((true, message.clone())));
+            show_toast(&message);
+            show_settings.set(false);
+            return;
+        }
         spawn_local(async move {
             settings_busy.set(true);
             let args =

@@ -30,6 +30,27 @@
 - 三个失败分别是 Ask 选区菜单文案/入口缺失、Side Chat 发送使用随机 session 而非当前 session、Workflow Studio ACP executor 的隐藏 select actionability timeout；完整原始摘要与 job URL 已置顶写入 `BLOCKED.md`。
 - 判定为确定性测试失败，不对同一 SHA 点 rerun，不改业务代码或测试；按 Task 3 只提交本轮证据并 fast-forward，再等待新最终 HEAD 的三项 CI。
 
+### Plan A Linux CI 第 2 轮
+
+- HEAD `08bcec6c4b11209049968325860ce51f0ceda660` 的唯一 Test run：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31367760555`，`2026-08-10T07:54:20Z`–`08:09:15Z`。
+- `rust (stable)` 与 `rust (1.88.0)` 均 success；各自 Linux test result 汇总 `975 passed / 0 failed / 1 ignored`，另有 process harness PASS，且 WASM check success。
+- `ui-e2e` 实际枚举 `323`：`318 passed / 4 failed / 1 skipped (14.0m)`；没有 Chromium crash，skip 未增加，但 failed 不满足门禁。
+- 四个失败归入首轮相同的三个根因：Ask 选区入口缺失本轮命中两个用例、Side Chat 使用随机 session、Workflow Studio ACP executor 的隐藏 select timeout；完整原始摘要与 job URL 已置顶写入 `BLOCKED.md`。
+- 这是第二次独立 docs-only HEAD 上的确定性重现；仍不改业务代码、测试、worker、workflow 或阈值。下一步只提交现有证据与保护边界，fast-forward 后等待第三轮最终 HEAD CI，三轮仍红即止损。
+
+### 隔离 App 交付预检
+
+- App 路径：`/Users/yebill/.codex/worktrees/4d7a/wispscience/target/debug/bundle/macos/wisp-science-integration-debug.app`；bundle 存在，未重建、安装或启动。
+- `Info.plist`：`CFBundleIdentifier=science.wisp-science.integration-20260807-debug`，`CFBundleExecutable=wisp-tauri`。
+- binary SHA-256：`c17b12ba3e6f9494a97dcc602ddb479626e43b27babdad67094a360968db2c7b`，精确匹配任务书固定值。
+
+### Plan A 最终保护边界预检
+
+- 本地 `codex/personal-acp-roundtable` 与 tracking ref `fork/codex/personal-acp-roundtable` 均仍为 `a2c1a5e92d200188e79b389176683e842c37980b`；专用个人 worktree 只有 branch 行，干净。
+- `my-build=243f4f7d9efd7e7b4d2a50012bfd0b54356de711`；根 worktree 仍只有任务开始前既有 `.DS_Store` 与 `docs/plans/` 等未跟踪项，全部未触碰。
+- 本地固定 `origin/main=5a7eb7d9a6baf7cf12c0b67a4fddc8bc555e6ea9`；remotes 仍只有 `origin=xuzhougeng/wisp-science` 与 `fork=yeshubiao2017-source/wisp-science`。
+- 本任务截至本次预检：merge/rebase/force/Ready/晋升/发布/删除/updater 安装/官方 App 启动/官方 DB 操作均为 `0`。
+
 ## 续验收（2026-08-07）
 
 - 用户要求继续验收；先恢复 Playwright 全量门禁，再进入需要认证的真实 ACP 阶段。

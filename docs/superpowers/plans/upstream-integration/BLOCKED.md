@@ -1,5 +1,30 @@
 # 阻塞事项
 
+## Plan A Linux CI 第 2 轮：4 个失败，重现同 3 个确定性根因
+
+- PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；PR HEAD=`08bcec6c4b11209049968325860ce51f0ceda660`；run `31367760555`（`2026-08-10T07:54:20Z`–`08:09:15Z`）：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31367760555`。
+- `rust (stable)` success（`07:54:22Z`–`08:00:15Z`）：Linux 汇总 `975 passed / 0 failed / 1 ignored`，另有 `wisp-acp process tests passed`，WASM check success；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31367760555/job/93389774034`。
+- `rust (1.88.0)` success（`07:54:23Z`–`08:01:15Z`）：同为 `975/0/1` 加 process harness，WASM check success；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31367760555/job/93389774120`。
+- `ui-e2e` failure（`07:54:22Z`–`08:09:14Z`）：明确枚举 `Running 323 tests using 2 workers`，终态 `318 passed / 4 failed / 1 skipped (14.0m)`；job `https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31367760555/job/93389774104`。
+- 原始失败摘要：
+
+```text
+1) tests/ui.spec.ts:2826:5 › Ask Agent once keeps every staged field isolated by parent session
+   selection popup did not expose the "Quote in Ask Agent once" action before the 30000ms timeout
+2) tests/ui.spec.ts:2983:5 › transcript selections add to the main composer without closing the right pane
+   locator('.ctx-menu').getByRole('button', { name: 'Quote in Ask Agent once' })
+   Expected: visible; element(s) not found
+3) tests/ui.spec.ts:3521:5 › selected text can be staged as a removable side-chat quote
+   Expected sessionId: "s-current"; received: "s-3s6ekdnw3l9"
+4) tests/ui.spec.ts:9287:5 › Workflow Studio ACP selection uses a profile and clears the Native-only model
+   dynamic-task-executor resolved, but remained not visible until the 30000ms test timeout
+4 failed
+1 skipped
+318 passed (14.0m)
+```
+
+- 分类：本轮四个断言仍归入首轮的三个产品根因，且都在正常 Linux Chromium 中到达产品断言；不是 runner、网络、安装或 macOS renderer crash。Ask 缺失入口额外命中一个隔离测试，不构成新基础设施故障。依任务书不 rerun 同一 SHA，不修改业务代码或测试；只允许再以证据 docs-only HEAD 运行第三轮，仍红即止损。
+
 ## Plan A Linux CI 第 1 轮：3 个确定性 Playwright 失败
 
 - PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；PR HEAD=`da607c3b977fd93d563ff665eb3329f39fda50d7`；run `31366168439`（`2026-08-10T07:31:01Z`–`07:51:08Z`）：`https://github.com/yeshubiao2017-source/wisp-science/actions/runs/31366168439`。

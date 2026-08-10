@@ -1,5 +1,17 @@
 # 最新上游整合执行进度
 
+## Plan A Linux CI 开工回执（2026-08-10，9 行）
+
+1. 唯一候选：`codex/integrate-upstream-20260807-5a7eb7d`，预检 `HEAD=9a949b511991ce4ff6bbd2052e4211f277c58b81`。
+2. 固定上游：`5a7eb7d9a6baf7cf12c0b67a4fddc8bc555e6ea9` 是候选 ancestor；不改为远端后续提交。
+3. 干净性：`git status --short --branch` 只有分支行，`git diff --exit-code` 为 `0`。
+4. 保护点：本地与 fork 的 `codex/personal-acp-roundtable` 均为 `a2c1a5e92d200188e79b389176683e842c37980b`。
+5. 其他 refs：fork `main=ff7e3f9ff648c9b267fd81074fea19fb31fd18e8`，`my-build=243f4f7d9efd7e7b4d2a50012bfd0b54356de711`。
+6. 远端候选分支当前不存在；push dry-run 只报告新建同名 fork branch。
+7. 外部写范围：普通 push 这一条 branch，并在个人 fork 建一个 base=`main` 的 Draft PR。
+8. 验收：只接受同一 PR HEAD 的 Rust stable、Rust 1.88 与 `ui-e2e` Linux CI 终态。
+9. 最大风险：CI 的确定性失败必须原样保留；不改业务代码、测试、worker、workflow 或阈值求绿。
+
 ## 续验收（2026-08-07）
 
 - 用户要求继续验收；先恢复 Playwright 全量门禁，再进入需要认证的真实 ACP 阶段。

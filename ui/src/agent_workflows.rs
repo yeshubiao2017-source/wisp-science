@@ -1391,13 +1391,12 @@ fn roundtable_template_editor(
 }
 
 fn dynamic_task_editor(
-    task: DynamicTaskForm,
+    key: u32,
     state: AgentPanelState,
     specialists: RwSignal<Vec<Specialist>>,
     models: RwSignal<Vec<ModelProfile>>,
     locale: RwSignal<Locale>,
 ) -> impl IntoView {
-    let key = task.key;
     let remove_key = key;
     let skill_query = create_rw_signal(String::new());
     let filtered_skills = create_memo(move |_| {
@@ -2839,64 +2838,74 @@ fn workflow_graph_editor(
                     ));
                 }></div>
             <aside class="workflow-graph-inspector" data-testid="workflow-graph-inspector">
-                {move || selected_task_key.get().and_then(|key| {
-                    state.dynamic_form.with(|form| {
-                        form.tasks.iter().find(|task| task.key == key).cloned()
-                    }).map(|task| {
-                        let target_key = task.key;
-                        let task_id = task.id.clone();
-                        let dependencies = state.dynamic_form.with(|form| {
-                            task.depends_on.iter().filter_map(|dependency| {
-                                form.tasks.iter()
-                                    .find(|candidate| candidate.id == *dependency)
-                                    .map(|source| (source.key, dependency.clone()))
-                            }).collect::<Vec<_>>()
-                        });
+                <For
+                    each=move || selected_task_key.get().into_iter()
+                    key=|key| *key
+                    children=move |key| {
+                        let target_key = key;
                         view! {
                             <div class="workflow-graph-inspector-head">
                                 <div>
                                     <span>{move || t(locale.get(), "workflow_studio.graph_selected")}</span>
-                                    <strong>{task_id}</strong>
+                                    <strong>{move || task_value(
+                                        state.dynamic_form,
+                                        key,
+                                        |task| task.id.clone(),
+                                    )}</strong>
                                 </div>
                                 <small>{move || t(locale.get(), "workflow_studio.graph_inspector_help")}</small>
                             </div>
                             <div class="workflow-graph-incoming">
                                 <span>{move || t(locale.get(), "workflow_studio.graph_incoming")}</span>
                                 <div>
-                                    {if dependencies.is_empty() {
-                                        view! {
-                                            <small>{t(locale.get(), "workflow_studio.graph_root")}</small>
-                                        }.into_view()
-                                    } else {
-                                        dependencies.into_iter().map(|(source_key, dependency)| {
+                                    {move || {
+                                        let dependencies = state.dynamic_form.with(|form| {
+                                            let Some(task) = form.tasks.iter()
+                                                .find(|task| task.key == key)
+                                            else {
+                                                return Vec::new();
+                                            };
+                                            task.depends_on.iter().filter_map(|dependency| {
+                                                form.tasks.iter()
+                                                    .find(|candidate| candidate.id == *dependency)
+                                                    .map(|source| (source.key, dependency.clone()))
+                                            }).collect::<Vec<_>>()
+                                        });
+                                        if dependencies.is_empty() {
                                             view! {
-                                                <button type="button"
-                                                    data-testid="workflow-graph-remove-edge"
-                                                    title=move || t(
-                                                        locale.get(),
-                                                        "workflow_studio.graph_remove_edge",
-                                                    )
-                                                    on:click=move |_| {
-                                                        state.dynamic_form.update(|form| {
-                                                            form.remove_dependency(
-                                                                source_key,
-                                                                target_key,
-                                                            );
-                                                        });
-                                                        state.error.set(None);
-                                                    }>
-                                                    <code>{dependency}</code>
-                                                    <span aria-hidden="true">{"×"}</span>
-                                                </button>
-                                            }
-                                        }).collect_view()
+                                                <small>{t(locale.get(), "workflow_studio.graph_root")}</small>
+                                            }.into_view()
+                                        } else {
+                                            dependencies.into_iter().map(|(source_key, dependency)| {
+                                                view! {
+                                                    <button type="button"
+                                                        data-testid="workflow-graph-remove-edge"
+                                                        title=move || t(
+                                                            locale.get(),
+                                                            "workflow_studio.graph_remove_edge",
+                                                        )
+                                                        on:click=move |_| {
+                                                            state.dynamic_form.update(|form| {
+                                                                form.remove_dependency(
+                                                                    source_key,
+                                                                    target_key,
+                                                                );
+                                                            });
+                                                            state.error.set(None);
+                                                        }>
+                                                        <code>{dependency}</code>
+                                                        <span aria-hidden="true">{"×"}</span>
+                                                    </button>
+                                                }
+                                            }).collect_view().into_view()
+                                        }
                                     }}
                                 </div>
                             </div>
-                            {dynamic_task_editor(task, state, specialists, models, locale)}
+                            {dynamic_task_editor(key, state, specialists, models, locale)}
                         }
-                    })
-                })}
+                    }
+                />
             </aside>
         </div>
     }

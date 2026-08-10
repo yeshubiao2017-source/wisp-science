@@ -371,6 +371,11 @@ pub fn build(
                 item(
                     "quoteSelectionSideChat",
                     i18n::t(locale, "selection.quote_side_chat"),
+                    quote_payload.clone(),
+                ),
+                item(
+                    "quoteSelectionAskAgentOnce",
+                    i18n::t(locale, "selection.quote_ask_agent_once"),
                     quote_payload,
                 ),
             ];

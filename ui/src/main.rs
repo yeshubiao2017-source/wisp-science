@@ -6660,6 +6660,23 @@ fn App() -> impl IntoView {
                 focus_element_soon(SIDE_CHAT_INPUT_ID);
                 return;
             }
+            if action == "quoteSelectionAskAgentOnce" {
+                let (source, text) = payload
+                    .split_once('\u{1e}')
+                    .unwrap_or(("", payload.as_str()));
+                let source = (!source.is_empty()).then(|| source.to_string());
+                ask_agent_once_quotes
+                    .update(|items| items.push(ComposerQuote::from_selection(text, source)));
+                clear_selection();
+                ensure_right_tab(
+                    RightTab::AskAgentOnce,
+                    show_right,
+                    open_right_tabs,
+                    right_tab,
+                );
+                focus_element_soon(ASK_AGENT_ONCE_INPUT_ID);
+                return;
+            }
             if action == "explainSelection" {
                 clear_selection();
                 send_side_chat((
@@ -9017,7 +9034,16 @@ fn App() -> impl IntoView {
                         .map(|text| (text, None, ev.client_x(), ev.client_y()));
                     selection_popup.set(popup);
                 }
-                on:scroll=move |_| {
+                // Programmatic transcript follow and reflow can scroll after a
+                // selection is made. Only user scroll gestures should dismiss
+                // the position-bound popup; scrollbar presses are already
+                // covered by the window-level mousedown listener above.
+                on:wheel=move |_| {
+                    if selection_popup.get_untracked().is_some() {
+                        selection_popup.set(None);
+                    }
+                }
+                on:touchmove=move |_| {
                     if selection_popup.get_untracked().is_some() {
                         selection_popup.set(None);
                     }

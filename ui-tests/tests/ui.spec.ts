@@ -3006,10 +3006,19 @@ test("transcript selections add to the main composer without closing the right p
   const menu = page.locator(".ctx-menu");
   await expect(menu.getByRole("button", { name: "Add to chat" })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Ask AI in the conversation" })).toHaveCount(0);
+  await expect(menu.getByRole("button", { name: "Quote in side chat" })).toBeVisible();
   await expect(menu.getByRole("button", { name: "Quote in Ask Agent once" })).toBeVisible();
   await menu.getByRole("button", { name: "Add to chat" }).click();
   await expect(page.locator(".composer-reference-chips .quote")).toHaveCount(2);
   await expect(panel).toBeVisible();
+
+  await selectAssistantReplyText(page, "contextmenu");
+  await page.locator(".ctx-menu")
+    .getByRole("button", { name: "Quote in Ask Agent once" })
+    .click();
+  await expect(panel.locator(".ask-agent-once-in-pane")).toBeVisible();
+  await expect(panel.getByTestId("ask-agent-once-quote"))
+    .toContainText(selected.slice(0, 30));
 });
 
 test("Ask Agent once includes only explicitly selected Artifacts", async ({ page }) => {
@@ -3523,6 +3532,8 @@ test("selected text can be staged as a removable side-chat quote", async ({ page
   await composer(page).fill("STEPSDEMO");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText(/60,675 genes/)).toBeVisible({ timeout: 10_000 });
+  const mainSessionId = (await lastInvokeArgs(page, "send_message")).sessionId;
+  expect(mainSessionId).toMatch(/^s-/);
 
   const selected = await selectAssistantReplyText(page);
   await page.locator(".selection-popup")
@@ -3548,7 +3559,7 @@ test("selected text can be staged as a removable side-chat quote", async ({ page
   await panel.getByRole("button", { name: "Send" }).click();
 
   await expect.poll(() => lastInvokeArgs(page, "side_chat")).toMatchObject({
-    sessionId: "s-current",
+    sessionId: mainSessionId,
   });
   const args = await lastInvokeArgs(page, "side_chat");
   expect(args.question).toContain("Why is this important?");
@@ -9295,9 +9306,15 @@ test("Workflow Studio ACP selection uses a profile and clears the Native-only mo
 
   await task.getByTestId("dynamic-task-instruction").fill("Inspect the project");
   await task.locator("details.dynamic-agent-advanced > summary").click();
+  const advanced = task.locator("details.dynamic-agent-advanced");
   const model = task.getByTestId("dynamic-task-model");
+  const executor = task.getByTestId("dynamic-task-executor");
+  await expect(advanced).toHaveJSProperty("open", true);
   await model.selectOption("opus");
-  await task.getByTestId("dynamic-task-executor").selectOption("acp:generic-acp");
+  await expect(advanced).toHaveJSProperty("open", true);
+  await expect(executor).toBeVisible();
+  await executor.selectOption("acp:generic-acp");
+  await expect(advanced).toHaveJSProperty("open", true);
   await expect(model).toBeDisabled();
   await expect(model).toHaveValue("");
   await studio.getByTestId("workflow-save").click();

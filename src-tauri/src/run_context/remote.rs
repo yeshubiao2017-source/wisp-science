@@ -27,7 +27,8 @@ pub(super) fn resolve_input_paths(root: &Path, refs: &[String]) -> Result<Vec<Pa
             {
                 return Err(format!("SSH input must be project-relative: {value}"));
             }
-            let path = std::fs::canonicalize(canonical_root.join(relative))
+            let candidate = canonical_root.join(relative);
+            let path = std::fs::canonicalize(&candidate)
                 .map_err(|e| format!("cannot resolve SSH input {value}: {e}"))?;
             if !path.starts_with(&canonical_root) || !path.is_file() {
                 return Err(format!("SSH input is not a project file: {value}"));
@@ -48,7 +49,7 @@ pub(super) fn resolve_input_paths(root: &Path, refs: &[String]) -> Result<Vec<Pa
             if !names.insert(name.to_string()) {
                 return Err(format!("SSH inputs contain duplicate filename: {name}"));
             }
-            Ok(path)
+            Ok(candidate)
         })
         .collect()
 }
@@ -96,15 +97,18 @@ pub(super) enum PrepareRemote {
     Existing(RemoteRunHandle),
 }
 
-pub(super) fn remote_parts(
+pub(super) fn ssh_parts(
     handle: &RemoteRunHandle,
-) -> (
-    &crate::ssh_hosts::SshConnection,
-    &str,
-    &str,
-    Option<i64>,
-    Option<u64>,
-) {
+) -> Result<
+    (
+        &crate::ssh_hosts::SshConnection,
+        &str,
+        &str,
+        Option<i64>,
+        Option<u64>,
+    ),
+    String,
+> {
     match handle {
         RemoteRunHandle::SshDirect {
             connection,
@@ -113,34 +117,40 @@ pub(super) fn remote_parts(
             pgid,
             start_time,
             ..
-        } => (connection, workdir, token, *pgid, *start_time),
+        } => Ok((connection, workdir, token, *pgid, *start_time)),
+        RemoteRunHandle::LocalDetached { .. } => {
+            Err("SSH helper called for a local detached handle".into())
+        }
     }
+}
+
+fn parse_handle_ack(stdout: &str) -> Result<(String, i64, String), String> {
+    const PREFIX: &str = "__WISP_HANDLE__:";
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(PREFIX))
+        .ok_or_else(|| "launcher did not return a remote handle".to_string())?;
+    let (ack_token, rest) = line
+        .trim()
+        .split_once(':')
+        .ok_or_else(|| "launcher omitted PGID".to_string())?;
+    let (pgid_str, start_identity) = rest
+        .split_once(':')
+        .ok_or_else(|| "launcher omitted process start identity".to_string())?;
+    let pgid = pgid_str
+        .parse::<i64>()
+        .map_err(|_| "launcher returned an invalid PGID".to_string())?;
+    if pgid <= 1 || start_identity.is_empty() {
+        return Err("launcher returned a malformed remote handle".into());
+    }
+    Ok((ack_token.to_string(), pgid, start_identity.to_string()))
 }
 
 pub(super) fn handle_from_ack(
     handle: &RemoteRunHandle,
     stdout: &str,
 ) -> Result<RemoteRunHandle, String> {
-    const PREFIX: &str = "__WISP_HANDLE__:";
-    let line = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix(PREFIX))
-        .ok_or_else(|| "SSH launcher did not return a remote handle".to_string())?;
-    let mut fields = line.trim().split(':');
-    let ack_token = fields.next().unwrap_or_default();
-    let pgid = fields
-        .next()
-        .ok_or_else(|| "SSH launcher omitted PGID".to_string())?
-        .parse::<i64>()
-        .map_err(|_| "SSH launcher returned an invalid PGID".to_string())?;
-    let start_time = fields
-        .next()
-        .ok_or_else(|| "SSH launcher omitted process start time".to_string())?
-        .parse::<u64>()
-        .map_err(|_| "SSH launcher returned an invalid process start time".to_string())?;
-    if fields.next().is_some() || pgid <= 1 {
-        return Err("SSH launcher returned a malformed remote handle".into());
-    }
+    let (ack_token, pgid, start_identity) = parse_handle_ack(stdout)?;
     match handle {
         RemoteRunHandle::SshDirect {
             connection,
@@ -148,15 +158,36 @@ pub(super) fn handle_from_ack(
             token,
             inputs_staged,
             ..
-        } if token == ack_token => Ok(RemoteRunHandle::SshDirect {
-            connection: connection.clone(),
+        } if token == &ack_token => {
+            let start_time = start_identity
+                .parse::<u64>()
+                .map_err(|_| "SSH launcher returned an invalid process start time".to_string())?;
+            Ok(RemoteRunHandle::SshDirect {
+                connection: connection.clone(),
+                workdir: workdir.clone(),
+                token: token.clone(),
+                inputs_staged: *inputs_staged,
+                pgid: Some(pgid),
+                start_time: Some(start_time),
+            })
+        }
+        RemoteRunHandle::LocalDetached {
+            transport,
+            workdir,
+            token,
+            inputs_staged,
+            command_cwd,
+            ..
+        } if token == &ack_token => Ok(RemoteRunHandle::LocalDetached {
+            transport: transport.clone(),
             workdir: workdir.clone(),
             token: token.clone(),
             inputs_staged: *inputs_staged,
             pgid: Some(pgid),
-            start_time: Some(start_time),
+            start_identity: Some(start_identity),
+            command_cwd: command_cwd.clone(),
         }),
-        _ => Err("SSH launcher token does not match this Run".into()),
+        _ => Err("launcher token does not match this Run".into()),
     }
 }
 
@@ -169,7 +200,21 @@ pub(super) fn command_delimiter(token: &str, command: &str) -> String {
 }
 
 pub(super) fn prepare_payload(remote: &RemoteRun) -> String {
-    let (_, workdir, token, _, _) = remote_parts(&remote.handle);
+    match &remote.handle {
+        RemoteRunHandle::SshDirect { .. } => ssh_prepare_payload(remote),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Posix { .. },
+            ..
+        } => super::local_detached::posix_prepare_payload(remote),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Windows { .. },
+            ..
+        } => super::local_detached::windows_prepare_payload(remote),
+    }
+}
+
+fn ssh_prepare_payload(remote: &RemoteRun) -> String {
+    let (_, workdir, token, _, _) = ssh_parts(&remote.handle).expect("ssh prepare");
     let delimiter = command_delimiter(token, &remote.command);
     format!(
         r#"set -eu
@@ -251,16 +296,31 @@ printf '__WISP_PREPARED__\n'
     )
 }
 
+fn script_command_for(
+    handle: &RemoteRunHandle,
+    label: &str,
+    payload: String,
+) -> Result<RunCommand, String> {
+    match handle {
+        RemoteRunHandle::SshDirect { connection, .. } => {
+            ssh_script_command(connection, label, payload)
+        }
+        RemoteRunHandle::LocalDetached { .. } => {
+            super::local_detached::transport_script_command(handle, label, payload)
+        }
+    }
+}
+
 pub(super) async fn prepare_remote(
     runner: &dyn RunCommandRunner,
     remote: &RemoteRun,
 ) -> Result<PrepareRemote, String> {
-    let (connection, _, _, _, _) = remote_parts(&remote.handle);
+    let label = super::local_detached::rpc_action_label(&remote.handle, "prepare");
     let output = checked_output(
-        "SSH prepare",
+        &label,
         runner
             .run(
-                ssh_script_command(connection, "prepare SSH Run", prepare_payload(remote))?,
+                script_command_for(&remote.handle, &label, prepare_payload(remote))?,
                 REMOTE_RPC_TIMEOUT,
             )
             .await,
@@ -325,7 +385,7 @@ pub(super) async fn stage_remote_inputs(
     {
         return Err("SSH lifecycle lease expired before input staging".into());
     }
-    let (connection, workdir, _, _, _) = remote_parts(&remote.handle);
+    let (connection, workdir, _, _, _) = ssh_parts(&remote.handle)?;
     let mut args = connection.scp_option_args()?;
     args.extend(input_paths.iter().map(|path| scp_local_path(path)));
     args.push(format!("{}:{workdir}/inputs/", connection.target()?));
@@ -472,7 +532,21 @@ pub(super) fn scp_local_path(path: &Path) -> String {
 }
 
 pub(super) fn launch_payload(handle: &RemoteRunHandle) -> String {
-    let (_, workdir, token, _, _) = remote_parts(handle);
+    match handle {
+        RemoteRunHandle::SshDirect { .. } => ssh_launch_payload(handle),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Posix { .. },
+            ..
+        } => super::local_detached::posix_launch_payload(handle),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Windows { .. },
+            ..
+        } => super::local_detached::windows_launch_payload(handle),
+    }
+}
+
+fn ssh_launch_payload(handle: &RemoteRunHandle) -> String {
+    let (_, workdir, token, _, _) = ssh_parts(handle).expect("ssh launch");
     format!(
         r#"set -eu
 workdir="$HOME/{workdir}"
@@ -515,12 +589,12 @@ pub(super) async fn launch_remote(
     runner: &dyn RunCommandRunner,
     handle: &RemoteRunHandle,
 ) -> Result<RemoteRunHandle, String> {
-    let (connection, _, _, _, _) = remote_parts(handle);
+    let label = super::local_detached::rpc_action_label(handle, "launch");
     let output = checked_output(
-        "SSH launch",
+        &label,
         runner
             .run(
-                ssh_script_command(connection, "launch SSH Run", launch_payload(handle))?,
+                script_command_for(handle, &label, launch_payload(handle))?,
                 REMOTE_RPC_TIMEOUT,
             )
             .await,
@@ -543,7 +617,10 @@ pub(super) async fn ensure_remote_started(
             Ok(handle)
         }
         PrepareRemote::Prepared => {
-            if !remote.input_refs.is_empty() && !remote.handle.inputs_staged() {
+            if matches!(remote.handle, RemoteRunHandle::SshDirect { .. })
+                && !remote.input_refs.is_empty()
+                && !remote.handle.inputs_staged()
+            {
                 stage_remote_inputs(store, owner_id, runner, remote).await?;
                 remote.handle.mark_inputs_staged();
                 let handle_json =
@@ -567,16 +644,30 @@ pub(super) async fn ensure_remote_started(
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("Run not found: {}", remote.run_id))?;
             if run.status == wisp_store::RunStatus::Cancelling {
-                return Err("SSH Run was cancelled before launch".into());
+                return Err("Run was cancelled before launch".into());
             }
             if !store
                 .renew_run_lifecycle(&remote.run_id, owner_id, REMOTE_START_LEASE_SECS)
                 .await
                 .map_err(|e| e.to_string())?
             {
-                return Err("SSH lifecycle lease expired before launch".into());
+                return Err("lifecycle lease expired before launch".into());
             }
-            launch_remote(runner, &remote.handle).await
+            match launch_remote(runner, &remote.handle).await {
+                Ok(handle) => Ok(handle),
+                Err(launch_error) if remote.handle.is_local_detached() => {
+                    // The Windows launch host can time out after its detached
+                    // supervisor has already acknowledged the command. Re-read
+                    // the idempotent control directory before declaring the Run
+                    // failed; this observes an existing handle but never starts
+                    // the command a second time.
+                    match prepare_remote(runner, remote).await {
+                        Ok(PrepareRemote::Existing(handle)) => Ok(handle),
+                        _ => Err(launch_error),
+                    }
+                }
+                Err(error) => Err(error),
+            }
         }
     }
 }
@@ -598,7 +689,21 @@ pub(super) struct RemotePoll {
 }
 
 pub(super) fn poll_payload(handle: &RemoteRunHandle) -> Result<String, String> {
-    let (_, workdir, token, pgid, start_time) = remote_parts(handle);
+    match handle {
+        RemoteRunHandle::SshDirect { .. } => ssh_poll_payload(handle),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Posix { .. },
+            ..
+        } => super::local_detached::posix_poll_payload(handle),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Windows { .. },
+            ..
+        } => super::local_detached::windows_poll_payload(handle),
+    }
+}
+
+fn ssh_poll_payload(handle: &RemoteRunHandle) -> Result<String, String> {
+    let (_, workdir, token, pgid, start_time) = ssh_parts(handle)?;
     let (pgid, start_time) = pgid
         .zip(start_time)
         .ok_or_else(|| "SSH Run handle has not been confirmed".to_string())?;
@@ -648,10 +753,24 @@ tail -c 4000 "$workdir/stderr.log" 2>/dev/null || true
     ))
 }
 
+fn parse_status_exit_code(code: &str, kind: &str) -> Result<i64, String> {
+    let code = code.trim();
+    // Older Windows supervisors could write `done:` with a null ExitCode before
+    // WaitForExit; treat the empty code as 0 so recovery can finish the Run.
+    if code.is_empty() {
+        return Ok(0);
+    }
+    code.parse::<i64>()
+        .map_err(|_| format!("SSH poll returned an invalid {kind} code"))
+}
+
 pub(super) fn parse_remote_poll(stdout: &str) -> Result<RemotePoll, String> {
     const STATUS: &str = "__WISP_RUN_STATUS__:";
     const STDOUT: &str = "__WISP_STDOUT__\n";
     const STDERR: &str = "\n__WISP_STDERR__\n";
+    // Windows PowerShell Write-Output emits CRLF; normalize before marker splits
+    // so local_detached polls are not stuck as transport errors forever.
+    let stdout = stdout.replace("\r\n", "\n").replace('\r', "\n");
     let start = stdout
         .find(STATUS)
         .ok_or_else(|| "SSH poll response omitted status".to_string())?;
@@ -670,15 +789,9 @@ pub(super) fn parse_remote_poll(stdout: &str) -> Result<RemotePoll, String> {
     } else if status == "cancelled" {
         RemotePollState::Cancelled
     } else if let Some(code) = status.strip_prefix("finished:") {
-        RemotePollState::Finished(
-            code.parse::<i64>()
-                .map_err(|_| "SSH poll returned an invalid exit code".to_string())?,
-        )
+        RemotePollState::Finished(parse_status_exit_code(code, "exit")?)
     } else if let Some(code) = status.strip_prefix("timed_out:") {
-        RemotePollState::TimedOut(
-            code.parse::<i64>()
-                .map_err(|_| "SSH poll returned an invalid timeout code".to_string())?,
-        )
+        RemotePollState::TimedOut(parse_status_exit_code(code, "timeout")?)
     } else if let Some(reason) = status.strip_prefix("lost:") {
         RemotePollState::Lost(reason.into())
     } else {
@@ -695,12 +808,12 @@ pub(super) async fn poll_remote(
     runner: &dyn RunCommandRunner,
     handle: &RemoteRunHandle,
 ) -> Result<RemotePoll, String> {
-    let (connection, _, _, _, _) = remote_parts(handle);
+    let label = super::local_detached::rpc_action_label(handle, "poll");
     let output = checked_output(
-        "SSH poll",
+        &label,
         runner
             .run(
-                ssh_script_command(connection, "poll SSH Run", poll_payload(handle)?)?,
+                script_command_for(handle, &label, poll_payload(handle)?)?,
                 REMOTE_RPC_TIMEOUT,
             )
             .await,
@@ -717,7 +830,21 @@ pub(super) enum RemoteCancel {
 }
 
 pub(super) fn cancel_payload(handle: &RemoteRunHandle) -> Result<String, String> {
-    let (_, workdir, token, pgid, start_time) = remote_parts(handle);
+    match handle {
+        RemoteRunHandle::SshDirect { .. } => ssh_cancel_payload(handle),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Posix { .. },
+            ..
+        } => super::local_detached::posix_cancel_payload(handle),
+        RemoteRunHandle::LocalDetached {
+            transport: super::LocalTransport::Windows { .. },
+            ..
+        } => super::local_detached::windows_cancel_payload(handle),
+    }
+}
+
+fn ssh_cancel_payload(handle: &RemoteRunHandle) -> Result<String, String> {
+    let (_, workdir, token, pgid, start_time) = ssh_parts(handle)?;
     let (pgid, start_time) = pgid
         .zip(start_time)
         .ok_or_else(|| "SSH Run handle has not been confirmed".to_string())?;
@@ -784,6 +911,7 @@ printf '__WISP_CANCEL__:cancelled\n'
 
 pub(super) fn parse_remote_cancel(stdout: &str) -> Result<RemoteCancel, String> {
     const PREFIX: &str = "__WISP_CANCEL__:";
+    let stdout = stdout.replace("\r\n", "\n").replace('\r', "\n");
     let value = stdout
         .lines()
         .find_map(|line| line.strip_prefix(PREFIX))
@@ -791,12 +919,12 @@ pub(super) fn parse_remote_cancel(stdout: &str) -> Result<RemoteCancel, String> 
     if value == "cancelled" {
         Ok(RemoteCancel::Cancelled)
     } else if let Some(code) = value.strip_prefix("finished:") {
-        Ok(RemoteCancel::Finished(code.parse::<i64>().map_err(
-            |_| "SSH cancel returned an invalid exit code".to_string(),
+        Ok(RemoteCancel::Finished(parse_status_exit_code(
+            code, "exit",
         )?))
     } else if let Some(code) = value.strip_prefix("timed_out:") {
-        Ok(RemoteCancel::TimedOut(code.parse::<i64>().map_err(
-            |_| "SSH cancel returned an invalid timeout code".to_string(),
+        Ok(RemoteCancel::TimedOut(parse_status_exit_code(
+            code, "timeout",
         )?))
     } else if let Some(reason) = value.strip_prefix("lost:") {
         Ok(RemoteCancel::Lost(reason.into()))
@@ -809,12 +937,12 @@ pub(super) async fn cancel_remote(
     runner: &dyn RunCommandRunner,
     handle: &RemoteRunHandle,
 ) -> Result<RemoteCancel, String> {
-    let (connection, _, _, _, _) = remote_parts(handle);
+    let label = super::local_detached::rpc_action_label(handle, "cancel");
     let output = checked_output(
-        "SSH cancel",
+        &label,
         runner
             .run(
-                ssh_script_command(connection, "cancel SSH Run", cancel_payload(handle)?)?,
+                script_command_for(handle, &label, cancel_payload(handle)?)?,
                 REMOTE_RPC_TIMEOUT,
             )
             .await,
@@ -837,6 +965,29 @@ pub(super) fn remote_poll_delay_secs(consecutive_transport_errors: u32) -> u64 {
     }
 }
 
+pub(super) fn local_poll_delay_secs(consecutive_transport_errors: u32) -> u64 {
+    match consecutive_transport_errors {
+        0 | 1 => 1,
+        2 => 2,
+        _ => 5,
+    }
+}
+
+pub(super) fn remote_poll_interval_for(
+    handle: &RemoteRunHandle,
+    consecutive_transport_errors: u32,
+) -> Duration {
+    if cfg!(test) {
+        return Duration::from_millis(10);
+    }
+    let secs = if handle.is_local_detached() {
+        local_poll_delay_secs(consecutive_transport_errors)
+    } else {
+        remote_poll_delay_secs(consecutive_transport_errors)
+    };
+    Duration::from_secs(secs)
+}
+
 pub(super) fn remote_poll_interval(consecutive_transport_errors: u32) -> Duration {
     if cfg!(test) {
         Duration::from_millis(10)
@@ -851,7 +1002,10 @@ pub(super) fn permanent_remote_start_error(error: &str) -> bool {
         "requires setsid",
         "requires timeout",
         "requires bash",
+        "requires nohup",
+        "requires powershell",
         "process group did not start",
+        "command process did not start",
         "permission denied",
         "too many authentication failures",
         "host key verification failed",

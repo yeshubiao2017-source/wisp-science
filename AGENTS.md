@@ -6,6 +6,8 @@ wisp-science is a Rust/Tauri/Leptos local-first scientific computing agent. The 
 
 Do not implement broad product vision in one change. Prefer small PRs that add one durable abstraction, persistence table, tool, UI surface, or testable behavior at a time.
 
+This branch is the personal product line. Treat `docs/personal-fork-maintenance.md` as the authority for its branch, updater, upstream-sync, and acceptance boundaries. Do not install an official in-app update from a personal build until it has an independent bundle identifier, signed feed, and release assets.
+
 ## Repository Layout
 
 - `crates/wisp-core/`: agent loop, context management, memory, provenance helpers.

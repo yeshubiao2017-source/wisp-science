@@ -35,7 +35,13 @@ extern "C" {
         args: JsValue,
         timeout_ms: u32,
     ) -> Result<JsValue, JsValue>;
+    #[wasm_bindgen(catch, js_name = download_app_update)]
+    pub(crate) async fn download_app_update(
+        callback: &js_sys::Function,
+    ) -> Result<JsValue, JsValue>;
     pub(crate) async fn listen(event: &str, cb: &js_sys::Function) -> JsValue;
+    #[wasm_bindgen(js_name = listen_current_window)]
+    pub(crate) async fn listen_current_window(event: &str, cb: &js_sys::Function) -> JsValue;
     #[wasm_bindgen(js_name = listen_native_file_drop)]
     pub(crate) async fn listen_native_file_drop(cb: &js_sys::Function) -> JsValue;
     pub(crate) async fn mount_preview(kind: &str, el_id: &str, payload: &str) -> JsValue;
@@ -85,12 +91,15 @@ extern "C" {
     fn preserve_chat_scroll_on_prepend(scroller_id: &str, content_id: &str);
     fn jump_chat_scroll(scroller_id: &str, selector: &str);
     fn jump_chat_scroll_last_user(scroller_id: &str);
+    fn follow_run_outputs();
 }
 
 #[wasm_bindgen(module = "/src/marks.js")]
 extern "C" {
     /// Underline the given saved excerpts (JSON string array) in the transcript.
     pub(crate) fn set_saved_marks(json: &str);
+    /// Cancel a pending underline pass scheduled by `set_saved_marks`.
+    pub(crate) fn cancel_saved_marks_apply();
     /// Scroll the first occurrence of a saved excerpt into view.
     pub(crate) fn reveal_saved_mark(text: &str);
 }
@@ -110,7 +119,7 @@ pub(crate) fn attach_chat_autoscroll() {
     attach_chat_scroll(CHAT_SCROLLER_ID, CHAT_THREAD_ID);
 }
 
-/// Nudge the chat view to follow new content (respects the user's scroll-up).
+/// Nudge the chat view after a non-transcript layout change (respects scroll-up).
 pub(crate) fn schedule_chat_follow() {
     notify_chat_scroll(CHAT_SCROLLER_ID);
 }
@@ -118,6 +127,12 @@ pub(crate) fn schedule_chat_follow() {
 /// Force the chat view to jump to the bottom (e.g. after switching sessions).
 pub(crate) fn force_chat_bottom() {
     force_chat_scroll_bottom(CHAT_SCROLLER_ID);
+}
+
+/// Re-pin every run output panel to the bottom after a run-list refresh
+/// rebuilt the cards (unless the user scrolled that panel up).
+pub(crate) fn schedule_run_output_follow() {
+    follow_run_outputs();
 }
 
 /// Keep the first previously visible transcript row in place after older rows
@@ -128,10 +143,7 @@ pub(crate) fn preserve_chat_prepend_position() {
 
 /// Jump to a user turn and pause bottom-follow until the user returns there.
 pub(crate) fn jump_chat_to_user(index: usize) {
-    jump_chat_scroll(
-        CHAT_SCROLLER_ID,
-        &format!("[data-user-index=\"{index}\"]"),
-    );
+    jump_chat_scroll(CHAT_SCROLLER_ID, &format!("[data-user-index=\"{index}\"]"));
 }
 
 /// Jump to one rendered transcript item by its UI row index.

@@ -13,8 +13,8 @@ use wisp_acp::{
         self,
         schema::{
             v1::{
-                AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest,
-                AuthenticateResponse, CancelNotification, CloseSessionRequest,
+                AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodTerminal,
+                AuthenticateRequest, AuthenticateResponse, CancelNotification, CloseSessionRequest,
                 CloseSessionResponse, ContentBlock, ContentChunk, InitializeRequest,
                 InitializeResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
                 NewSessionResponse, PermissionOption, PermissionOptionKind, PromptRequest,
@@ -30,8 +30,8 @@ use wisp_acp::{
         },
         Agent, Client, ConnectionTo, JsonRpcMessage, JsonRpcNotification, UntypedMessage,
     },
-    AcpAgentProfile, AcpError, AcpPermissionKind, AcpSessionEvent, AcpSessionHandle, AcpStopReason,
-    AcpUpdateKind,
+    AcpAgentProfile, AcpAuthMethodKind, AcpError, AcpPermissionKind, AcpSessionEvent,
+    AcpSessionHandle, AcpStopReason, AcpUpdateKind,
 };
 
 fn main() -> ExitCode {
@@ -99,8 +99,19 @@ async fn test_full_lifecycle() -> Result<(), String> {
     check(handle.info().protocol_version == 1, "ACP v1 handshake")?;
     check(handle.is_alive(), "handle alive after launch")?;
     check(
-        handle.info().auth_methods.len() == 1,
+        handle.info().auth_methods.len() == 2,
         "auth method discovery",
+    )?;
+    let terminal_auth = handle
+        .info()
+        .auth_methods
+        .iter()
+        .find(|method| method.id == "fake-terminal-login")
+        .ok_or("terminal auth method missing")?;
+    check(
+        terminal_auth.kind == AcpAuthMethodKind::Terminal
+            && terminal_auth.args == ["--login", "subscription"],
+        "terminal auth method details",
     )?;
     let unauthenticated = handle
         .new_session(std::env::current_dir().map_err(stringify)?, vec![])
@@ -418,6 +429,11 @@ async fn serve_fake(scenario: &str) -> acp::Result<()> {
         .name("wisp-acp-fake")
         .on_receive_request(
             async move |request: InitializeRequest, responder, _cx| {
+                if !request.client_capabilities.auth.terminal {
+                    return responder.respond_with_error(acp::util::internal_error(
+                        "client did not advertise terminal authentication",
+                    ));
+                }
                 let protocol = if mismatch {
                     ProtocolVersion::V0
                 } else {
@@ -437,10 +453,16 @@ async fn serve_fake(scenario: &str) -> acp::Result<()> {
                 responder.respond(
                     InitializeResponse::new(protocol)
                         .agent_capabilities(capabilities)
-                        .auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                            "fake-login",
-                            "Fake login",
-                        ))]),
+                        .auth_methods(vec![
+                            AuthMethod::Agent(AuthMethodAgent::new("fake-login", "Fake login")),
+                            AuthMethod::Terminal(
+                                AuthMethodTerminal::new(
+                                    "fake-terminal-login",
+                                    "Fake terminal login",
+                                )
+                                .args(vec!["--login".into(), "subscription".into()]),
+                            ),
+                        ]),
                 )
             },
             acp::on_receive_request!(),

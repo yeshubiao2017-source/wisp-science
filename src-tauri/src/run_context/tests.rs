@@ -6,6 +6,19 @@ use std::path::PathBuf;
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
 
+#[test]
+fn dirty_patch_secret_filter_rejects_high_signal_credentials() {
+    assert!(contains_obvious_secret(
+        "+-----BEGIN OPENSSH PRIVATE KEY-----\n+payload"
+    ));
+    assert!(contains_obvious_secret(
+        "+Authorization: Bearer publication-token"
+    ));
+    assert!(!contains_obvious_secret(
+        "+let api_key = std::env::var(\"API_KEY\")?;"
+    ));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn process_runner_keeps_only_bounded_output_tails() {
@@ -112,6 +125,47 @@ impl wisp_tools::ToolEnv for RunToolTestEnv {
     async fn emit(&self, _event: wisp_tools::ToolEvent) {}
 }
 
+struct DenyRunToolEnv(PathBuf);
+
+#[async_trait::async_trait]
+impl wisp_tools::ToolEnv for DenyRunToolEnv {
+    fn project_root(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    async fn confirm(&self, _message: &str) -> bool {
+        false
+    }
+
+    async fn emit(&self, _event: wisp_tools::ToolEvent) {}
+}
+
+#[tokio::test]
+async fn denied_dangerous_run_stops_the_model_batch() {
+    use wisp_tools::{Tool, ToolControl};
+    let tmp = std::env::temp_dir().join(format!("wisp_run_deny_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    let tool = RunInContextTool::new(store, RunManager::new(), "p".into(), None);
+
+    let result = tool
+        .run(
+            &serde_json::json!({
+                "context_id": "local",
+                "command": "rm -rf generated-output"
+            }),
+            &DenyRunToolEnv(tmp.clone()),
+        )
+        .await;
+
+    assert!(!result.success);
+    assert_eq!(result.control, ToolControl::StopBatch);
+    drop(tool);
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
 #[tokio::test]
 async fn run_in_context_can_suspend_until_terminal_without_get_run_calls() {
     use wisp_tools::Tool;
@@ -124,9 +178,15 @@ async fn run_in_context_can_suspend_until_terminal_without_get_run_calls() {
         .create_project("p", "project", &tmp.to_string_lossy())
         .await
         .unwrap();
-    let manager = RunManager::with_runner(Arc::new(FakeRunRunner {
-        output: ok_output("finished\n"),
-    }));
+    let runner = Arc::new(ScriptedRunRunner::new(vec![
+        ok_output("__WISP_PREPARED__\n"),
+        ok_output("__WISP_HANDLE__:token-will-be-replaced"),
+        ok_output(&poll_response("finished:0", "finished", "")),
+    ]));
+    runner
+        .synthesize_launch_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let manager = RunManager::with_runner(runner);
     let tool = RunInContextTool::new(store, manager, "p".into(), None);
     let result = tool
         .run(
@@ -142,7 +202,7 @@ async fn run_in_context_can_suspend_until_terminal_without_get_run_calls() {
     assert!(result.success, "{}", result.content);
     let run: wisp_store::RunRecord = serde_json::from_str(&result.content).unwrap();
     assert_eq!(run.status, wisp_store::RunStatus::Succeeded);
-    assert_eq!(run.stdout_tail.as_deref(), Some("finished\n"));
+    assert_eq!(run.stdout_tail.as_deref(), Some("finished"));
     let _ = std::fs::remove_dir_all(tmp);
 }
 
@@ -158,13 +218,19 @@ async fn run_in_context_wait_reports_a_failed_run_as_a_failed_tool_call() {
         .create_project("p", "project", &tmp.to_string_lossy())
         .await
         .unwrap();
-    let manager = RunManager::with_runner(Arc::new(FakeRunRunner {
-        output: Ok(RunCommandOutput {
-            exit_code: 127,
-            stdout: String::new(),
-            stderr: "python: command not found".into(),
-        }),
-    }));
+    let runner = Arc::new(ScriptedRunRunner::new(vec![
+        ok_output("__WISP_PREPARED__\n"),
+        ok_output("__WISP_HANDLE__:token-will-be-replaced"),
+        ok_output(&poll_response(
+            "finished:127",
+            "",
+            "python: command not found",
+        )),
+    ]));
+    runner
+        .synthesize_launch_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let manager = RunManager::with_runner(runner);
     let tool = RunInContextTool::new(store, manager, "p".into(), None);
     let result = tool
         .run(
@@ -184,6 +250,117 @@ async fn run_in_context_wait_reports_a_failed_run_as_a_failed_tool_call() {
     let run: wisp_store::RunRecord = serde_json::from_str(&result.content).unwrap();
     assert_eq!(run.status, wisp_store::RunStatus::Failed);
     assert_eq!(run.exit_code, Some(127));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn run_in_context_preflight_blocks_missing_packages_before_creating_a_run() {
+    use wisp_tools::Tool;
+    let tmp =
+        std::env::temp_dir().join(format!("wisp_run_preflight_fail_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "project", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    let manager = RunManager::with_runner(Arc::new(FakeRunRunner {
+        output: Ok(RunCommandOutput {
+            exit_code: 9,
+            stdout: "3.12.4\n".into(),
+            stderr: "missing modules: decoupler".into(),
+        }),
+    }));
+    let tool = RunInContextTool::new(store.clone(), manager, "p".into(), None);
+
+    let result = tool
+        .run(
+            &serde_json::json!({
+                "context_id": "local",
+                "command": "python analysis.py",
+                "preflight": {
+                    "language": "python",
+                    "packages": ["decoupler"]
+                }
+            }),
+            &RunToolTestEnv(tmp.clone()),
+        )
+        .await;
+
+    assert!(!result.success);
+    assert!(result.content.contains("\"run_submitted\":false"));
+    assert!(result.content.contains("missing modules: decoupler"));
+    assert!(store.list_runs_by_project("p").await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+#[tokio::test]
+async fn run_in_context_preflight_is_structured_and_persisted_with_the_run() {
+    use wisp_tools::Tool;
+    let tmp = std::env::temp_dir().join(format!("wisp_run_preflight_ok_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "project", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    let runner = Arc::new(ScriptedRunRunner::new(vec![
+        ok_output("3.12.4\n"),
+        ok_output("__WISP_PREPARED__\n"),
+        ok_output("__WISP_HANDLE__:token-will-be-replaced"),
+        ok_output(&poll_response("finished:0", "analysis complete", "")),
+    ]));
+    runner
+        .synthesize_launch_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let manager = RunManager::with_runner(runner.clone());
+    let tool = RunInContextTool::new(store.clone(), manager, "p".into(), None);
+
+    let result = tool
+        .run(
+            &serde_json::json!({
+                "context_id": "local",
+                "command": "python analysis.py",
+                "wait_for_completion": true,
+                "preflight": {
+                    "language": "python",
+                    "packages": ["pandas"]
+                }
+            }),
+            &RunToolTestEnv(tmp.clone()),
+        )
+        .await;
+
+    assert!(result.success, "{}", result.content);
+    let run: wisp_store::RunRecord = serde_json::from_str(&result.content).unwrap();
+    assert_eq!(run.status, wisp_store::RunStatus::Succeeded);
+    let snapshot: serde_json::Value = serde_json::from_str(&run.env_snapshot_json).unwrap();
+    assert_eq!(snapshot["preflight"]["status"], "passed");
+    assert_eq!(snapshot["preflight"]["language"], "python");
+    assert!(snapshot["preflight"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["name"] == "packages" && check["status"] == "passed"));
+    let commands = runner.commands.lock().unwrap();
+    assert_eq!(commands[0].script, "python interpreter/package preflight");
+    assert!(commands[1].script.starts_with("prepare "));
+    let prepare = commands[1].stdin.as_deref().unwrap();
+    #[cfg(windows)]
+    {
+        // Windows prepare embeds the command as base64 into command.ps1.
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode("python analysis.py");
+        assert!(prepare.contains(&encoded), "{prepare}");
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(prepare.contains("python analysis.py"));
+    }
     let _ = std::fs::remove_dir_all(tmp);
 }
 
@@ -360,6 +537,74 @@ async fn submit_run_records_success() {
 }
 
 #[tokio::test]
+async fn local_run_binds_inputs_before_execution_and_snapshots_environment() {
+    let tmp = std::env::temp_dir().join(format!("wisp_local_run_inputs_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(tmp.join("data")).unwrap();
+    std::fs::write(tmp.join("data/input.csv"), b"x\n1\n").unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "proj", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    store.create_frame("f", "p", "OPERON", "m").await.unwrap();
+    let runner = FakeRunRunner {
+        output: Ok(RunCommandOutput {
+            exit_code: 0,
+            stdout: "ok".into(),
+            stderr: String::new(),
+        }),
+    };
+
+    let result = submit_run_with_runner(
+        &store,
+        "p",
+        Some("f"),
+        SubmitRunRequest {
+            context_id: "local".into(),
+            command: "python analysis.py".into(),
+            title: None,
+            timeout_secs: Some(5),
+            input_paths: Some(vec!["data/input.csv".into()]),
+            output_specs: None,
+        },
+        &runner,
+        Some(tmp.clone()),
+    )
+    .await
+    .unwrap();
+
+    let inputs = store.list_run_inputs(&result.run_id).await.unwrap();
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0].basis, wisp_store::LineageBasis::Declared);
+    assert_eq!(inputs[0].confidence, wisp_store::LineageConfidence::Exact);
+    let version = store
+        .get_artifact_version(inputs[0].artifact_version_id.as_deref().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        version.materialization,
+        wisp_store::ArtifactMaterialization::Snapshot
+    );
+    let snapshot = tmp.join(&version.storage_path);
+    std::fs::write(tmp.join("data/input.csv"), b"x\n2\n").unwrap();
+    assert_eq!(std::fs::read(snapshot).unwrap(), b"x\n1\n");
+    assert!(store
+        .get_run_environment_snapshot(&result.run_id)
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        store.list_run_code_snapshots(&result.run_id).await.unwrap()[0].source_text,
+        "python analysis.py"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
 async fn submit_run_records_failure() {
     let tmp = std::env::temp_dir().join(format!(
         "wisp_submit_run_fail_{}.sqlite",
@@ -440,6 +685,7 @@ async fn submit_run_harvests_output_specs_on_success() {
                 glob: "results/*.tsv".into(),
                 kind: "table".into(),
                 residency: crate::harvest::OutputResidency::Auto,
+                logical_key: None,
                 max_file_mb: Some(1),
                 max_total_mb: Some(1),
             }]),
@@ -470,35 +716,66 @@ async fn background_run_can_be_cancelled_without_waiting_for_the_command() {
     ));
     let store = wisp_store::Store::open(&tmp).await.unwrap();
     store.create_project("p", "proj", "").await.unwrap();
-    let manager = RunManager::with_runner(Arc::new(PendingRunRunner));
+    let mut run = wisp_store::RunRecord::new("local-run", "p", "local", "Local", "local_detached");
+    run.command = Some("long-running-analysis".into());
+    run.timeout_secs = Some(60);
+    run.remote_workdir = Some("~/.wisp-science/runs/local-run".into());
+    run.remote_handle_json =
+        Some(serde_json::to_string(&test_local_handle("local-run", true, None)).unwrap());
+    run.status = wisp_store::RunStatus::Running;
+    store.create_run(&run).await.unwrap();
+    let runner = Arc::new(ScriptedRunRunner::new(vec![ok_output(
+        "__WISP_CANCEL__:cancelled\n",
+    )]));
+    let cancel_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *runner.rpc_gate.lock().unwrap() = Some(cancel_gate.clone());
+    let manager = RunManager::with_runner(runner);
 
-    let submitted = manager
-        .submit(
-            store.clone(),
-            "p".into(),
-            None,
-            SubmitRunRequest {
-                context_id: "local".into(),
-                command: "long-running-analysis".into(),
-                title: None,
-                timeout_secs: Some(60),
-                input_paths: None,
-                output_specs: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-    assert_eq!(submitted.status, wisp_store::RunStatus::Submitted);
+    manager.cancel(&store, "local-run").await.unwrap();
+    assert_eq!(
+        store.get_run("local-run").await.unwrap().unwrap().status,
+        wisp_store::RunStatus::Cancelling
+    );
     assert!(manager.has_in_flight_project(&store, "p").await.unwrap());
     assert!(!manager
         .has_in_flight_project(&store, "other-project")
         .await
         .unwrap());
+    cancel_gate.add_permits(1);
+    assert_eq!(
+        wait_for_terminal(&store, "local-run").await.status,
+        wisp_store::RunStatus::Cancelled
+    );
 
-    manager.cancel(&store, &submitted.run_id).await.unwrap();
-    let run = store.get_run(&submitted.run_id).await.unwrap().unwrap();
-    assert_eq!(run.status, wisp_store::RunStatus::Cancelled);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[tokio::test]
+async fn second_cancel_force_finishes_a_wedged_cancelling_run() {
+    let tmp =
+        std::env::temp_dir().join(format!("wisp_force_cancel_{}.sqlite", uuid::Uuid::new_v4()));
+    let store = wisp_store::Store::open(&tmp).await.unwrap();
+    store.create_project("p", "proj", "").await.unwrap();
+    let mut run = wisp_store::RunRecord::new("stuck-run", "p", "local", "Local", "local_detached");
+    run.command = Some("Write-Host stuck".into());
+    run.timeout_secs = Some(60);
+    run.remote_workdir = Some("~\\.wisp-science\\runs\\stuck-run".into());
+    run.remote_handle_json =
+        Some(serde_json::to_string(&test_local_handle("stuck-run", true, None)).unwrap());
+    run.status = wisp_store::RunStatus::Cancelling;
+    run.last_poll_error = Some("SSH cancel response omitted status".into());
+    store.create_run(&run).await.unwrap();
+    // Cancel RPC stays wedged; the second cancel must not wait on it.
+    let runner = Arc::new(ScriptedRunRunner::new(vec![]));
+    let cancel_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *runner.rpc_gate.lock().unwrap() = Some(cancel_gate);
+    let manager = RunManager::with_runner(runner);
+
+    manager.cancel(&store, "stuck-run").await.unwrap();
+    assert_eq!(
+        store.get_run("stuck-run").await.unwrap().unwrap().status,
+        wisp_store::RunStatus::Cancelled
+    );
 
     let _ = std::fs::remove_file(&tmp);
 }
@@ -713,6 +990,64 @@ async fn ssh_launch_failure_stops_after_the_first_attempt() {
             .count(),
         1
     );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn local_launch_timeout_reattaches_when_supervisor_acknowledged() {
+    let tmp = std::env::temp_dir().join(format!(
+        "wisp_local_launch_reattach_{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "proj", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+
+    let handle = test_local_handle("local-run", false, None);
+    let RemoteRunHandle::LocalDetached { token, .. } = &handle else {
+        unreachable!()
+    };
+    let token = token.clone();
+    let mut run = wisp_store::RunRecord::new("local-run", "p", "local", "Local", "local_detached");
+    run.command = Some("long-analysis".into());
+    run.timeout_secs = Some(60);
+    run.remote_handle_json = Some(serde_json::to_string(&handle).unwrap());
+    store.create_run(&run).await.unwrap();
+    assert!(store
+        .activate_run_lifecycle("local-run", wisp_store::RunStatus::Submitted, "owner", 360)
+        .await
+        .unwrap());
+
+    let runner = ScriptedRunRunner::new(vec![
+        ok_output("__WISP_PREPARED__\n"),
+        Err("run_in_context timed out after 20s".into()),
+        ok_output(&format!("__WISP_HANDLE__:{token}:4242:999\n")),
+    ]);
+    let mut remote = RemoteRun {
+        run_id: "local-run".into(),
+        project_id: "p".into(),
+        frame_id: None,
+        command: "long-analysis".into(),
+        timeout: Duration::from_secs(60),
+        input_refs: Vec::new(),
+        output_specs: Vec::new(),
+        harvest_root: Some(tmp.clone()),
+        handle,
+    };
+
+    let confirmed = ensure_remote_started(&store, "owner", &runner, &mut remote)
+        .await
+        .unwrap();
+
+    assert!(confirmed.is_confirmed());
+    let commands = runner.commands.lock().unwrap();
+    assert_eq!(commands.len(), 3);
+    assert!(commands[2].script.starts_with("prepare local Run"));
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -951,11 +1286,41 @@ fn remote_control_payloads_are_valid_posix_shell() {
         harvest_root: None,
         handle: test_handle("payload", true),
     };
+    let local = RemoteRun {
+        run_id: "local-payload".into(),
+        project_id: "p".into(),
+        frame_id: None,
+        command: "printf '%s\\n' ok".into(),
+        timeout: Duration::from_secs(60),
+        input_refs: Vec::new(),
+        output_specs: Vec::new(),
+        harvest_root: None,
+        handle: test_local_handle("local-payload", true, Some("/home/user/project")),
+    };
+    let wsl = RemoteRun {
+        run_id: "wsl-payload".into(),
+        project_id: "p".into(),
+        frame_id: None,
+        command: "printf '%s\\n' ok".into(),
+        timeout: Duration::from_secs(60),
+        input_refs: Vec::new(),
+        output_specs: Vec::new(),
+        harvest_root: None,
+        handle: test_wsl_handle("wsl-payload", true, Some(r"C:\Users\me\project")),
+    };
     let scripts = [
         prepare_payload(&remote),
         launch_payload(&remote.handle),
         poll_payload(&remote.handle).unwrap(),
         cancel_payload(&remote.handle).unwrap(),
+        prepare_payload(&local),
+        launch_payload(&local.handle),
+        poll_payload(&local.handle).unwrap(),
+        cancel_payload(&local.handle).unwrap(),
+        prepare_payload(&wsl),
+        launch_payload(&wsl.handle),
+        poll_payload(&wsl.handle).unwrap(),
+        cancel_payload(&wsl.handle).unwrap(),
     ];
     for script in scripts {
         let mut child = std::process::Command::new("sh")
@@ -971,6 +1336,18 @@ fn remote_control_payloads_are_valid_posix_shell() {
             .unwrap();
         assert!(child.wait().unwrap().success(), "invalid shell payload");
     }
+    let local_prepare = prepare_payload(&local);
+    assert!(local_prepare.contains("sleep 60"));
+    assert!(!local_prepare.contains("setsid timeout"));
+    // A relaunched supervisor must never rerun the command.
+    assert!(local_prepare.contains("if [ -f _submitted ]; then"));
+    // The local project root is entered directly; WSL goes through wslpath.
+    assert!(local_prepare.contains("cd '/home/user/project' || exit 125"));
+    assert!(!local_prepare.contains("wslpath"));
+    let wsl_prepare = prepare_payload(&wsl);
+    assert!(wsl_prepare.contains(r#"cd "$(wslpath 'C:\Users\me\project')" || exit 125"#));
+    // Signals to the app's process group must not reach a detached supervisor.
+    assert!(launch_payload(&local.handle).contains("nohup setsid sh"));
 }
 
 #[test]
@@ -1006,6 +1383,101 @@ struct FakeRunRunner {
     output: Result<RunCommandOutput, String>,
 }
 
+struct StreamingRunRunner;
+
+#[async_trait::async_trait]
+impl RunCommandRunner for StreamingRunRunner {
+    async fn run(
+        &self,
+        _command: RunCommand,
+        _timeout: Duration,
+    ) -> Result<RunCommandOutput, String> {
+        unreachable!("streaming lifecycle must call run_streaming")
+    }
+
+    async fn run_streaming(
+        &self,
+        _command: RunCommand,
+        _timeout: Duration,
+        updates: tokio::sync::mpsc::UnboundedSender<RunOutputUpdate>,
+    ) -> Result<RunCommandOutput, String> {
+        updates
+            .send(RunOutputUpdate {
+                stream: RunOutputStream::Stdout,
+                chunk: b"phase 1 complete\n".to_vec(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1_300)).await;
+        updates
+            .send(RunOutputUpdate {
+                stream: RunOutputStream::Stderr,
+                chunk: b"warning: slow API\n".to_vec(),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        Ok(RunCommandOutput {
+            exit_code: 0,
+            stdout: "phase 1 complete\n".into(),
+            stderr: "warning: slow API\n".into(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn local_run_streams_bounded_output_and_heartbeat_before_completion() {
+    let tmp = std::env::temp_dir().join(format!("wisp_run_stream_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "project", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    let run = wisp_store::RunRecord::new("streaming", "p", "local", "Streaming", "command");
+    store.create_run(&run).await.unwrap();
+    assert!(store
+        .activate_run_lifecycle(
+            "streaming",
+            wisp_store::RunStatus::Running,
+            "stream-owner",
+            60,
+        )
+        .await
+        .unwrap());
+
+    let task_store = store.clone();
+    let task = tokio::spawn(async move {
+        run_with_lifecycle_lease(
+            &task_store,
+            "streaming",
+            "stream-owner",
+            &StreamingRunRunner,
+            RunCommand {
+                context_id: "local".into(),
+                program: "unused".into(),
+                args: Vec::new(),
+                script: "stream test".into(),
+                cwd: None,
+                stdin: None,
+                envs: Vec::new(),
+            },
+            Duration::from_secs(10),
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let live = store.get_run("streaming").await.unwrap().unwrap();
+    assert_eq!(live.status, wisp_store::RunStatus::Running);
+    assert_eq!(live.stdout_tail.as_deref(), Some("phase 1 complete\n"));
+    assert!(live.last_polled_at.is_some(), "heartbeat was not recorded");
+
+    let output = task.await.unwrap().unwrap();
+    assert_eq!(output.exit_code, 0);
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
 #[async_trait::async_trait]
 impl RunCommandRunner for FakeRunRunner {
     async fn run(
@@ -1014,19 +1486,6 @@ impl RunCommandRunner for FakeRunRunner {
         _timeout: Duration,
     ) -> Result<RunCommandOutput, String> {
         self.output.clone()
-    }
-}
-
-struct PendingRunRunner;
-
-#[async_trait::async_trait]
-impl RunCommandRunner for PendingRunRunner {
-    async fn run(
-        &self,
-        _command: RunCommand,
-        _timeout: Duration,
-    ) -> Result<RunCommandOutput, String> {
-        std::future::pending().await
     }
 }
 
@@ -1064,21 +1523,31 @@ impl RunCommandRunner for ScriptedRunRunner {
         command: RunCommand,
         _timeout: Duration,
     ) -> Result<RunCommandOutput, String> {
-        if matches!(command.script.as_str(), "poll SSH Run" | "cancel SSH Run") {
+        let is_poll_or_cancel =
+            command.script.starts_with("poll ") || command.script.starts_with("cancel ");
+        if is_poll_or_cancel {
             let gate = self.rpc_gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 let _permit = gate.acquire().await.unwrap();
             }
         }
-        if command.script == "prepare SSH Run" {
+        if command.script.starts_with("prepare ") {
             if let Some(payload) = command.stdin.as_deref() {
-                let token = payload
-                    .lines()
-                    .find_map(|line| {
-                        line.strip_prefix("  printf '%s\\n' '")?
-                            .strip_suffix("' > \"$workdir/token.tmp\"")
-                    })
-                    .map(str::to_string);
+                // Posix and Windows prepare payloads both write a token; parse
+                // each form independently so a failed Posix prefix match does
+                // not short-circuit the Windows branch via `?`.
+                let token = payload.lines().find_map(|line| {
+                    line.strip_prefix("  printf '%s\\n' '")
+                        .and_then(|rest| rest.strip_suffix("' > \"$workdir/token.tmp\""))
+                        .or_else(|| {
+                            line.trim()
+                                .strip_prefix(
+                                    "Set-Content -LiteralPath ($tokenPath + '.tmp') -Value '",
+                                )
+                                .and_then(|rest| rest.strip_suffix("' -Encoding ascii"))
+                        })
+                        .map(str::to_string)
+                });
                 *self.token.lock().unwrap() = token;
             }
         }
@@ -1089,7 +1558,7 @@ impl RunCommandRunner for ScriptedRunRunner {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(format!("unexpected command: {}", command.script)))?;
-        if command.script == "launch SSH Run"
+        if command.script.starts_with("launch ")
             && self
                 .synthesize_launch_ack
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -1197,6 +1666,31 @@ fn parses_remote_input_progress_without_confusing_missing_files() {
     assert!(!parsed.contains_key("missing.fastq.gz"));
 }
 
+#[test]
+fn parse_remote_poll_accepts_windows_crlf_markers() {
+    // PowerShell Write-Output uses CRLF; without normalization the host keeps
+    // retrying poll forever even after the command has already finished.
+    let raw = "__WISP_RUN_STATUS__:finished:0\r\n__WISP_STDOUT__\r\nCIM/launch fix test OK\r\n\r\n__WISP_STDERR__\r\n\r\n";
+    let poll = remote::parse_remote_poll(raw).unwrap();
+    assert_eq!(poll.state, remote::RemotePollState::Finished(0));
+    assert_eq!(poll.stdout, "CIM/launch fix test OK");
+    assert_eq!(poll.stderr, "");
+}
+
+#[test]
+fn parse_remote_poll_accepts_empty_finished_exit_code() {
+    // A Windows supervisor that read ExitCode before WaitForExit wrote `done:`.
+    let raw = "__WISP_RUN_STATUS__:finished:\n__WISP_STDOUT__\nok\n__WISP_STDERR__\n\n";
+    let poll = remote::parse_remote_poll(raw).unwrap();
+    assert_eq!(poll.state, remote::RemotePollState::Finished(0));
+}
+
+#[test]
+fn parse_remote_cancel_accepts_empty_finished_exit_code() {
+    let cancel = remote::parse_remote_cancel("__WISP_CANCEL__:finished:\r\n").unwrap();
+    assert_eq!(cancel, remote::RemoteCancel::Finished(0));
+}
+
 fn poll_response(status: &str, stdout: &str, stderr: &str) -> String {
     format!("__WISP_RUN_STATUS__:{status}\n__WISP_STDOUT__\n{stdout}\n__WISP_STDERR__\n{stderr}\n")
 }
@@ -1216,6 +1710,53 @@ fn test_handle(run_id: &str, confirmed: bool) -> RemoteRunHandle {
         inputs_staged: false,
         pgid: confirmed.then_some(4242),
         start_time: confirmed.then_some(999),
+    }
+}
+
+fn test_local_handle(run_id: &str, confirmed: bool, command_cwd: Option<&str>) -> RemoteRunHandle {
+    // Match the host platform's real local transport so cancel/poll helpers
+    // exercise the same payloads production uses.
+    #[cfg(windows)]
+    let transport = LocalTransport::Windows {
+        context_id: "local".into(),
+    };
+    #[cfg(not(windows))]
+    let transport = LocalTransport::Posix {
+        context_id: "local".into(),
+        program: "sh".into(),
+        args: vec!["-s".into()],
+    };
+    RemoteRunHandle::LocalDetached {
+        transport,
+        workdir: format!(".wisp-science/runs/{run_id}"),
+        token: "test-token".into(),
+        inputs_staged: true,
+        pgid: confirmed.then_some(4242),
+        start_identity: confirmed.then(|| "999".into()),
+        command_cwd: command_cwd.map(str::to_string),
+    }
+}
+
+#[cfg(unix)]
+fn test_wsl_handle(run_id: &str, confirmed: bool, command_cwd: Option<&str>) -> RemoteRunHandle {
+    RemoteRunHandle::LocalDetached {
+        transport: LocalTransport::Posix {
+            context_id: "wsl:Ubuntu".into(),
+            program: "wsl.exe".into(),
+            args: vec![
+                "-d".into(),
+                "Ubuntu".into(),
+                "--".into(),
+                "sh".into(),
+                "-s".into(),
+            ],
+        },
+        workdir: format!(".wisp-science/runs/{run_id}"),
+        token: "test-token".into(),
+        inputs_staged: true,
+        pgid: confirmed.then_some(4242),
+        start_identity: confirmed.then(|| "999".into()),
+        command_cwd: command_cwd.map(str::to_string),
     }
 }
 
@@ -1307,4 +1848,405 @@ async fn wait_for_terminal(store: &wisp_store::Store, run_id: &str) -> wisp_stor
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+async fn local_and_wsl_timeout_accepts_values_above_300s() {
+    let tmp = std::env::temp_dir().join(format!("wisp_timeout_clamp_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "proj", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    store.create_frame("f", "p", "OPERON", "m").await.unwrap();
+    store
+        .upsert_execution_context(&wisp_store::ExecutionContext::new("local", "Local").unwrap())
+        .await
+        .unwrap();
+    let mut wsl = wisp_store::ExecutionContext::new("wsl:Ubuntu", "Ubuntu").unwrap();
+    wsl.config_json = serde_json::json!({ "distro": "Ubuntu" }).to_string();
+    store.upsert_execution_context(&wsl).await.unwrap();
+    store
+        .set_session_execution_context_enabled("f", "wsl:Ubuntu", true)
+        .await
+        .unwrap();
+
+    for (context_id, frame_id) in [("local", None), ("wsl:Ubuntu", Some("f"))] {
+        let prepared = create_run_record(
+            &store,
+            "p",
+            frame_id,
+            SubmitRunRequest {
+                context_id: context_id.into(),
+                command: "sleep 1".into(),
+                title: None,
+                timeout_secs: Some(3600),
+                input_paths: None,
+                output_specs: None,
+            },
+            Some(tmp.clone()),
+            wisp_store::RunStatus::Submitted,
+            "owner",
+            REMOTE_START_LEASE_SECS,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.timeout, Duration::from_secs(3600));
+        let run = store.get_run(&prepared.run_id).await.unwrap().unwrap();
+        assert_eq!(run.timeout_secs, Some(3600));
+        assert_eq!(run.kind, "local_detached");
+        assert!(run
+            .remote_handle_json
+            .as_deref()
+            .unwrap()
+            .contains("local_detached"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn local_detached_run_finishes_from_poller() {
+    let tmp = std::env::temp_dir().join(format!("wisp_local_lifecycle_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "proj", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    store
+        .upsert_execution_context(&wisp_store::ExecutionContext::new("local", "Local").unwrap())
+        .await
+        .unwrap();
+    let runner = Arc::new(ScriptedRunRunner::new(vec![
+        ok_output("__WISP_PREPARED__\n"),
+        ok_output("__WISP_HANDLE__:token-will-be-replaced"),
+    ]));
+    runner
+        .synthesize_launch_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    runner.push(ok_output(&poll_response("finished:0", "local-done", "")));
+    let poll_gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *runner.rpc_gate.lock().unwrap() = Some(poll_gate.clone());
+    let manager = RunManager::with_runner(runner.clone());
+    let submitted = manager
+        .submit(
+            store.clone(),
+            "p".into(),
+            None,
+            SubmitRunRequest {
+                context_id: "local".into(),
+                command: "printf done".into(),
+                title: Some("Local analysis".into()),
+                timeout_secs: Some(7200),
+                input_paths: None,
+                output_specs: None,
+            },
+            Some(tmp.clone()),
+        )
+        .await
+        .unwrap();
+    let workdir = submitted.remote_workdir.as_deref().unwrap();
+    #[cfg(windows)]
+    assert!(workdir.starts_with("~\\.wisp-science\\runs\\"), "{workdir}");
+    #[cfg(not(windows))]
+    assert!(workdir.starts_with("~/.wisp-science/runs/"), "{workdir}");
+    poll_gate.add_permits(1);
+    let finished = wait_for_terminal(&store, &submitted.run_id).await;
+    assert_eq!(finished.status, wisp_store::RunStatus::Succeeded);
+    assert_eq!(finished.stdout_tail.as_deref(), Some("local-done"));
+    assert_eq!(finished.timeout_secs, Some(7200));
+    let commands = runner.commands.lock().unwrap();
+    let prepare = commands[0].stdin.as_deref().unwrap();
+    #[cfg(windows)]
+    {
+        let shell = local_detached::windows_powershell_program();
+        assert!(
+            commands.iter().any(|command| command.program == shell),
+            "expected host shell {shell}"
+        );
+        // Timeout lives inside the base64-encoded supervisor.ps1 body.
+        use base64::Engine as _;
+        let supervisor = String::from_utf8(
+            base64::engine::general_purpose::STANDARD
+                .decode(
+                    prepare
+                        .lines()
+                        .find(|line| {
+                            line.starts_with("[System.IO.File]::WriteAllText($supervisorPath")
+                        })
+                        .and_then(|line| line.split("FromBase64String('").nth(1))
+                        .and_then(|rest| rest.split('\'').next())
+                        .expect("supervisor base64 in prepare payload"),
+                )
+                .expect("valid supervisor base64"),
+        )
+        .expect("utf8 supervisor script");
+        assert!(supervisor.contains("AddSeconds(7200)"), "{supervisor}");
+    }
+    #[cfg(not(windows))]
+    {
+        assert!(commands.iter().any(|command| command.program == "sh"));
+        assert!(prepare.contains("sleep 7200"), "{prepare}");
+        assert!(!prepare.contains("setsid timeout"));
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn wsl_detached_run_uses_wsl_transport_and_finishes() {
+    let tmp = std::env::temp_dir().join(format!("wisp_wsl_lifecycle_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "proj", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    store.create_frame("f", "p", "OPERON", "m").await.unwrap();
+    let mut wsl = wisp_store::ExecutionContext::new("wsl:Ubuntu", "Ubuntu").unwrap();
+    wsl.config_json = serde_json::json!({ "distro": "Ubuntu" }).to_string();
+    store.upsert_execution_context(&wsl).await.unwrap();
+    store
+        .set_session_execution_context_enabled("f", "wsl:Ubuntu", true)
+        .await
+        .unwrap();
+    let runner = Arc::new(ScriptedRunRunner::new(vec![
+        ok_output("__WISP_PREPARED__\n"),
+        ok_output("__WISP_HANDLE__:token-will-be-replaced"),
+        ok_output(&poll_response("finished:0", "wsl-done", "")),
+    ]));
+    runner
+        .synthesize_launch_ack
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let manager = RunManager::with_runner(runner.clone());
+    let submitted = manager
+        .submit(
+            store.clone(),
+            "p".into(),
+            Some("f".into()),
+            SubmitRunRequest {
+                context_id: "wsl:Ubuntu".into(),
+                command: "sleep 1 && echo done".into(),
+                title: None,
+                timeout_secs: Some(600),
+                input_paths: None,
+                output_specs: None,
+            },
+            Some(tmp.clone()),
+        )
+        .await
+        .unwrap();
+    let finished = wait_for_terminal(&store, &submitted.run_id).await;
+    assert_eq!(finished.status, wisp_store::RunStatus::Succeeded);
+    assert_eq!(finished.timeout_secs, Some(600));
+    let commands = runner.commands.lock().unwrap();
+    assert!(commands.iter().all(|command| command.program == "wsl.exe"));
+    assert!(commands[0].args.contains(&"-d".to_string()));
+    assert!(commands[0].args.contains(&"Ubuntu".to_string()));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn windows_control_payloads_contain_process_identity_and_timeout() {
+    let remote = RemoteRun {
+        run_id: "win".into(),
+        project_id: "p".into(),
+        frame_id: None,
+        command: "Write-Output ok".into(),
+        timeout: Duration::from_secs(120),
+        input_refs: Vec::new(),
+        output_specs: Vec::new(),
+        harvest_root: None,
+        handle: RemoteRunHandle::LocalDetached {
+            transport: LocalTransport::Windows {
+                context_id: "local".into(),
+            },
+            workdir: ".wisp-science/runs/win".into(),
+            token: "test-token".into(),
+            inputs_staged: true,
+            pgid: Some(4242),
+            start_identity: Some("639000105000000000".into()),
+            command_cwd: Some(r"C:\project".into()),
+        },
+    };
+    use base64::Engine as _;
+    let prepare = prepare_payload(&remote);
+    assert!(prepare.contains("FromBase64String"));
+    assert!(prepare.contains("__WISP_PREPARED__"));
+    let supervisor = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(
+                prepare
+                    .lines()
+                    .find(|line| line.starts_with("[System.IO.File]::WriteAllText($supervisorPath"))
+                    .and_then(|line| line.split("FromBase64String('").nth(1))
+                    .and_then(|rest| rest.split('\'').next())
+                    .expect("supervisor base64 in prepare payload"),
+            )
+            .expect("valid supervisor base64"),
+    )
+    .expect("utf8 supervisor script");
+    // The supervisor must be idempotent and use a culture-stable identity from
+    // System.Diagnostics.Process; CIM can be unavailable or miss fast exits.
+    assert!(supervisor.contains("if (Test-Path -LiteralPath (Join-Path $workdir '_submitted'))"));
+    assert!(supervisor.contains("$proc.StartTime.ToUniversalTime().Ticks"));
+    assert!(!supervisor.contains("Get-CimInstance"));
+    // Start-Process -PassThru + RedirectStandard* returns a null ExitCode on
+    // Windows PowerShell 5.1; the .NET Process API works on both 5.1 and 7.
+    assert!(supervisor.contains("New-Object System.Diagnostics.ProcessStartInfo"));
+    assert!(supervisor.contains("CopyToAsync"));
+    assert!(supervisor.contains("-ExecutionPolicy Bypass"));
+    assert!(!supervisor.contains("Start-Process @startParams"));
+    let launch = launch_payload(&remote.handle);
+    assert!(launch.contains("Start-Process"));
+    assert!(launch.contains("'-ExecutionPolicy','Bypass','-File'"));
+    // Supervisor must follow the host engine (pwsh when present, else powershell).
+    assert!(launch.contains("GetCurrentProcess().MainModule.FileName"));
+    // Only the launcher that created the lock may start the supervisor, and a
+    // live lock owner must not be raced.
+    assert!(launch.contains("if ($acquired)"));
+    assert!(launch.contains("Get-Process -Id $ownerId"));
+    assert!(launch.contains("supervisor.stderr.log"));
+    assert!(launch.contains("local supervisor did not acknowledge launch: "));
+    let poll = poll_payload(&remote.handle).unwrap();
+    assert!(poll.contains("Get-Process -Id 4242"));
+    assert!(poll.contains("__WISP_RUN_STATUS__"));
+    assert!(poll.contains("StartTime.ToUniversalTime().Ticks"));
+    // Log tails must share the writer's handle and stay bounded.
+    assert!(poll.contains("[System.IO.FileShare]::ReadWrite"));
+    assert!(!poll.contains("ReadAllBytes"));
+    let cancel = cancel_payload(&remote.handle).unwrap();
+    assert!(cancel.contains("taskkill.exe"));
+    assert!(cancel.contains("__WISP_CANCEL__"));
+    assert!(cancel.contains("StartTime.ToUniversalTime().Ticks"));
+}
+
+#[test]
+fn windows_transport_executes_stdin_as_one_script() {
+    let handle = RemoteRunHandle::LocalDetached {
+        transport: LocalTransport::Windows {
+            context_id: "local".into(),
+        },
+        workdir: ".wisp-science/runs/win".into(),
+        token: "test-token".into(),
+        inputs_staged: true,
+        pgid: None,
+        start_identity: None,
+        command_cwd: None,
+    };
+    let command =
+        local_detached::transport_script_command(&handle, "prepare local Run", "exit 0".into())
+            .unwrap();
+    assert_eq!(
+        command.program,
+        local_detached::windows_powershell_program()
+    );
+    // `-Command -` parses stdin line-by-line like an interactive session on
+    // Windows PowerShell 5.1; the same form works under pwsh.
+    assert!(!command.args.contains(&"-".to_string()));
+    assert!(command
+        .args
+        .contains(&"[Console]::In.ReadToEnd() | Invoke-Expression".to_string()));
+    assert_eq!(command.stdin.as_deref(), Some("exit 0"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_shell_prefers_pwsh_when_present_on_path() {
+    let program = local_detached::windows_powershell_program();
+    let has_pwsh = std::env::var_os("PATH")
+        .map(|path| {
+            std::env::split_paths(&path)
+                .any(|dir| dir.join("pwsh.exe").is_file() || dir.join("pwsh").is_file())
+        })
+        .unwrap_or(false);
+    if has_pwsh {
+        assert_eq!(program, "pwsh");
+    } else {
+        assert_eq!(program, "powershell");
+    }
+}
+
+#[test]
+fn handle_ack_preserves_identities_containing_colons_and_spaces() {
+    let handle = test_local_handle("mac", false, None);
+    let confirmed = remote::handle_from_ack(
+        &handle,
+        "__WISP_HANDLE__:test-token:4242:Mon Aug  3 10:55:00 2026\n",
+    )
+    .unwrap();
+    let RemoteRunHandle::LocalDetached {
+        pgid,
+        start_identity,
+        ..
+    } = confirmed
+    else {
+        panic!("expected LocalDetached");
+    };
+    assert_eq!(pgid, Some(4242));
+    assert_eq!(start_identity.as_deref(), Some("Mon Aug  3 10:55:00 2026"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_detached_real_shell_lifecycle() {
+    let tmp = std::env::temp_dir().join(format!("wisp_local_real_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = wisp_store::Store::open(&tmp.join("wisp.sqlite"))
+        .await
+        .unwrap();
+    store
+        .create_project("p", "proj", &tmp.to_string_lossy())
+        .await
+        .unwrap();
+    store
+        .upsert_execution_context(&wisp_store::ExecutionContext::new("local", "Local").unwrap())
+        .await
+        .unwrap();
+    let manager = RunManager::new();
+    let submitted = manager
+        .submit(
+            store.clone(),
+            "p".into(),
+            None,
+            SubmitRunRequest {
+                context_id: "local".into(),
+                command: "printf 'real-shell-ok\\n'".into(),
+                title: Some("Real local".into()),
+                timeout_secs: Some(60),
+                input_paths: None,
+                output_specs: None,
+            },
+            Some(tmp.clone()),
+        )
+        .await
+        .unwrap();
+    let finished = wait_for_terminal(&store, &submitted.run_id).await;
+    assert_eq!(
+        finished.status,
+        wisp_store::RunStatus::Succeeded,
+        "stderr={:?} poll_error={:?} handle={:?}",
+        finished.stderr_tail,
+        finished.last_poll_error,
+        finished.remote_handle_json
+    );
+    assert_eq!(finished.exit_code, Some(0));
+    assert!(finished
+        .stdout_tail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("real-shell-ok"));
+    if let Some(workdir) = finished.remote_workdir.as_deref() {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let path = workdir.replacen("~", &home, 1);
+        let _ = std::fs::remove_dir_all(path);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
 }

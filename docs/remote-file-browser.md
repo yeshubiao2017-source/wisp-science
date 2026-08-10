@@ -6,6 +6,8 @@ file, create a folder, and refresh the current directory. Right-click a local
 file or folder to rename or delete it. These operations are constrained to the
 project root, reject path separators in names, and never overwrite an existing
 entry; deleting a non-empty folder requires an explicit confirmation.
+Right-clicking a local folder can also add its path to chat, allowing the agent
+to inspect its files and directory structure with the normal project tools.
 
 Selecting an SSH context opens the remote user's home directory and supports:
 
@@ -33,6 +35,17 @@ Remote PDF, DOCX, XLSX, and PPTX previews use the same raw-byte IPC and bounded
 OOXML validation as local previews. The remote size check runs before transfer;
 Office archives are then checked locally for entry count, expanded size,
 compression ratio, unsafe paths, macros, ActiveX, and embedded OLE content.
+Other supported rich-document formats (legacy Word/PowerPoint/Excel,
+OpenDocument, RTF, and EPUB) are converted locally to Markdown with AnyDoc for
+preview and agent reading. Text-based PDFs are extractable by the agent; scanned
+PDFs still require OCR or a vision-capable model.
+
+Large text, code, CSV, and log previews (local or remote) load only a bounded
+head — about 1 MiB by default, and at most 8 000 rendered lines in the UI —
+instead of the whole file. Remote text uses an SSH `head`/`dd` sample plus the
+real file size so a multi-GB MEDLINE dump never crosses the wire just for a
+preview. The UI shows a short note when content is truncated. Binary and office
+previews still require a complete under-budget payload.
 
 ## Manual smoke test
 

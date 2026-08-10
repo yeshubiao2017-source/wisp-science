@@ -42,11 +42,20 @@ Click a row to edit. HTTP and ACP both use Cancel / Save on the subpage.
 
 4. Click **Save Agent**.
 5. Click **Test Connection**. A success message means Wisp could launch the process and complete ACP `initialize`.
-6. If auth methods appear after the test, click the advertised button (for example browser login). Credentials stay with the agent; Wisp does not store them in SQLite.
+6. If auth methods appear after the test, click the advertised button. Agent-managed
+   auth continues in the Agent; terminal auth opens a dedicated Wisp terminal
+   tab with the Agent's exact argv. Finish login there, then run **Test
+   Connection** again. Credentials stay with the Agent CLI; Wisp does not store
+   them in SQLite.
 7. Close the dialog, open the model picker again, and select the ACP Agent under **ACP Agents**.
-8. Send a prompt. The first prompt locks that session to the selected agent.
+8. Before sending the first prompt, selecting a normal Models entry again
+   releases the prepared ACP session and keeps the draft and attachments in the
+   same empty conversation. The first sent prompt locks that conversation to
+   the selected Agent.
 
-To switch back to a normal HTTP model profile, start another empty session and pick a Models entry instead.
+After an ACP conversation has messages, selecting a normal HTTP model profile
+automatically starts a separate native conversation. The ACP transcript remains
+unchanged, and the current draft and attachments move with the composer.
 
 ## Example profiles
 
@@ -109,16 +118,118 @@ npm install -g @agentclientprotocol/claude-agent-acp
 | Command | `claude-agent-acp` |
 | Arguments | _(empty)_ |
 
+Claude subscription login is exposed by the adapter as ACP terminal
+authentication. After **Test Connection**, click **Claude Subscription**. Wisp
+opens an in-app terminal running the adapter's advertised `--cli auth login
+--claudeai` argv. Complete the browser/terminal flow there; Wisp never reads or
+copies the resulting Claude credential.
+
+On macOS, prefer the absolute path returned by `which claude-agent-acp` when
+Wisp is opened from Finder, because Finder does not inherit every interactive
+shell PATH entry.
+
+On Apple Silicon, a terminal warning that the CPU lacks AVX usually means the
+adapter was installed by an x86_64 Node under Rosetta and therefore selected
+the x86_64 Claude SDK binary. Do not install the warning's x64 Bun fallback.
+Either reinstall the adapter with an arm64 Node, or point the adapter at an
+already-installed native Claude Code binary. The latter can be expressed
+without a shell wrapper:
+
+| Field | Value |
+| --- | --- |
+| Command | `/usr/bin/env` |
+| Arguments, line 1 | `CLAUDE_CODE_EXECUTABLE=/absolute/path/to/claude` |
+| Arguments, line 2 | `/absolute/path/to/arm64/node` |
+| Arguments, line 3 | `/absolute/path/to/claude-agent-acp/dist/index.js` |
+
+Run `file` on the Node and Claude executables first: both should report `arm64`
+or a universal binary on an Apple Silicon Mac.
+
+### Kimi Code native ACP
+
+Kimi Code 0.30 or newer includes an ACP server, so no npm adapter is needed:
+
+```bash
+kimi --version
+kimi acp
+```
+
+In Wisp:
+
+| Field | Value |
+| --- | --- |
+| Label | `Kimi ACP` |
+| Command | `kimi` (on macOS prefer the absolute path returned by `which kimi`) |
+| Arguments | `acp` |
+
+After **Test Connection**, click the login method advertised by Kimi. This uses
+Kimi's own account/device flow and its own credential store. A message that
+says `Authentication required` means ACP connectivity succeeded but Kimi login
+has not been completed yet.
+
 ## Using an ACP session
 
-- Select the agent on an empty session, then chat normally.
+- Select the agent on an empty session. Wisp initializes the ACP session without
+  sending a prompt, so the Agent's `Model`, `Reasoning effort`, and mode options
+  are available from the compact model menu before the first message.
 - Selecting an ACP Agent from a conversation that already has messages creates
   and opens a fresh ACP session automatically. Existing transcript history is
   left unchanged because ACP cannot bind it as native session history.
+- Before the first message, selecting a normal Models entry again releases the
+  prepared ACP process and binding without replacing the empty Wisp frame.
+- After the first ACP message, selecting a normal Models entry creates a fresh
+  native conversation instead. ACP and HTTP Harnesses are never mixed in one
+  conversation; the current draft and attachments are preserved across the
+  transition.
 - Permission cards show the exact options the agent returns; choose one to continue.
 - If the agent advertises session config options (model, mode, …), open the compact ACP model menu beside Send to adjust them.
 - Stop cancels the active ACP turn for the bound session.
+- Session creation/resume is bounded to 30 seconds and also observes Stop. If an
+  Agent waits for login during `session/new`, Wisp terminates that launch and
+  asks you to finish sign-in instead of leaving the composer stuck indefinitely.
 - After restart, Wisp reconnects only when the same profile fingerprint and project path still match and the agent supports resume/load. Editing Command/Arguments creates a new fingerprint; start a fresh session.
+
+### Defaults for new ACP sessions
+
+Open **Settings → Models → ACP Agents**, select a saved Agent, then use
+**Refresh options** under **Defaults for new sessions**. Wisp starts a
+throwaway session and lists only the model, reasoning-effort, and Thinking
+options that this Agent currently advertises through ACP.
+
+- Each field can be changed later or reset to **Agent default**.
+- Saving a preset affects only ACP sessions created afterwards. Existing direct
+  sessions and hidden `@` participant sessions keep their current settings.
+- The compact model menu remains a current-session override.
+- The `@` participant chip shows the saved preset, for example
+  `@Claude ACP · Opus · High`.
+- Assistant messages save the session's actual advertised configuration
+  snapshot, so later preset edits do not rewrite transcript history.
+- If an Agent upgrade removes a saved option or value, Wisp skips that stale
+  item, keeps the Agent default, and shows a warning. Other valid preset fields
+  still apply.
+
+Wisp does not hard-code Codex, Claude, or Kimi model names. The Agent's ACP
+`configOptions` remain authoritative, so the exact choices can differ by CLI
+version, account, and subscription.
+
+## Using ACP Agents as shared-conversation participants
+
+Keep the conversation on Wisp's normal model, type `@` in the composer, and
+select a configured ACP Agent. The selection appears as an explicit participant
+chip. Each message can target exactly one ACP participant.
+
+Wisp gives every `(parent conversation, ACP profile)` pair a hidden child frame
+and its own ACP session. The visible parent remains the canonical transcript.
+Before a participant turn, Wisp sends a bounded delta of parent messages that
+participant has not seen yet, excluding replies already produced by the same
+participant. After the turn, tool snapshots and the assistant reply are mirrored
+to the parent with profile label, profile fingerprint, and ACP session
+provenance.
+
+This participant mode is separate from a conversation that is directly bound
+to one ACP Agent; the two modes cannot be mixed in the same frame. The first
+slice does not implement `@all`, parallel roundtables, agent-to-agent mentions,
+automatic synthesis, or rewind after an ACP participant has joined.
 
 Wisp injects its scientific MCP bridge into the ACP session, so the external
 agent can call bundled Wisp tools while it works in the project directory. The
@@ -147,6 +258,8 @@ tools with the OS permissions described under **Current limits**.
 
 Composer references work in ACP sessions too:
 
+- `@` can select one configured ACP Agent as the recipient of a turn in a
+  normal Wisp conversation.
 - `/` adds the selected enabled skill's rendered `SKILL.md` guidance to that
   ACP prompt as text.
 - `#` adds the selected session transcript as reference-only text, with the
@@ -219,7 +332,10 @@ can be imported into the current project without copy/paste (#464).
 | Symptom | Likely fix |
 | --- | --- |
 | Test Connection fails immediately | Command not on PATH, wrong Windows wrapper (`npx` vs `npx.cmd`), or Arguments still glued into Command |
-| Auth button fails | Finish login/API key setup for the underlying agent outside Wisp, then retest |
+| Claude has no login button | Upgrade to this build and retest; Wisp must advertise ACP terminal authentication |
+| Login opens a terminal | Expected for Claude. Finish the official CLI flow in that tab, then click Test Connection again |
+| `Authentication required` | ACP is reachable but the underlying Claude/Kimi CLI is not logged in |
+| Session setup times out | Complete the Agent's advertised login, retest, and retry the message |
 | “selection is locked after the first prompt” | Expected; create a new empty session to change backend |
 | “profile or project path changed” | Profile Command/Arguments or project cwd changed; start a new ACP session |
 | Agent runs but has no science tools | Confirm the session started through Wisp (MCP bridge is injected automatically) |
@@ -234,7 +350,15 @@ can be imported into the current project without copy/paste (#464).
 
 - Local stdio only — no remote / WSL / SSH ACP transport yet
 - No in-app ACP registry installer — configure an already-installed agent command
-- No ACP rewind/fork, image/audio prompt blocks, or client-provided terminal/filesystem in this release
+- No ACP rewind/fork, image/audio prompt blocks, or general client-provided
+  terminal/filesystem methods in this release. The in-app terminal is used only
+  for an Agent's explicitly advertised ACP terminal-auth argv.
+- Shared-conversation participant bindings are local to the current project
+  database and are not yet reconstructed by project export/import
+- Participant turns do not yet run automatic review; request review explicitly
+  after the reply if needed
+- A conversation cannot be rewound after an ACP participant has joined because
+  ACP v1 cannot rewind the participant's hidden external session
 - Harness writes (memory, artifacts, research graph, persistent runtime) are not yet exposed through ACP
 - The local agent process has the OS permissions of the Wisp user
 

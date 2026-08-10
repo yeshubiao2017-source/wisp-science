@@ -7,7 +7,8 @@
 
 use crate::{
     bio_domains, connect_mcp, load_disabled_connectors, load_disabled_skills,
-    load_enabled_skill_names, load_mcp_connections, run_context, skill_paths, ActiveProject,
+    load_enabled_skill_names, load_mcp_connections, load_skill_index, load_skill_tags, run_context,
+    ActiveProject,
 };
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
@@ -16,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use wisp_skills::{list_resources, SkillIndex};
+use wisp_skills::{list_resources, SkillIndex, SkillSource};
 use wisp_store::Store;
 use wisp_tools::{Approval, Tool, ToolEnv, ToolEvent, ToolResult};
 
@@ -95,7 +96,7 @@ impl BridgeServer {
                 vec![],
             ),
         ));
-        let host = SkillIndex::load(&skill_paths(&cfg.project_root));
+        let host = load_skill_index(&cfg.project_root);
         let plugin_paths = crate::plugins::enabled_plugin_manifests(&store, &cfg.project_id)
             .await
             .into_iter()
@@ -103,7 +104,11 @@ impl BridgeServer {
                 manifest.skill_paths(Path::new(&installation.install_root))
             })
             .collect::<Vec<_>>();
-        let plugins = SkillIndex::load(&plugin_paths);
+        let plugin_sources = plugin_paths
+            .into_iter()
+            .map(|path| (path, SkillSource::Plugin))
+            .collect::<Vec<_>>();
+        let plugins = SkillIndex::load_scoped(&plugin_sources);
         let always_enabled = plugins
             .all()
             .iter()
@@ -936,6 +941,8 @@ async fn filter_skills(
     raw: SkillIndex,
     always_enabled: &HashSet<String>,
 ) -> SkillIndex {
+    let tags = load_skill_tags(store).await;
+    let raw = raw.with_tag_overrides(&tags);
     let mut enabled = if let Some(enabled) = load_enabled_skill_names(store, project_id).await {
         enabled
     } else {
@@ -1197,15 +1204,46 @@ fn list_execution_contexts_tool_schema() -> Value {
 fn run_in_context_tool_schema() -> Value {
     json!({
         "name": "wisp_run_in_context",
-        "description": "Submit a persisted background Wisp Run in an execution context (`local`, `ssh:<alias>`, or `wsl:<distro>`). Set wait_for_completion=true for direct model-free waiting, or call wisp_monitor_run exactly once with the returned id. Never poll with wisp_get_run. Dangerous commands require approval and are rejected in this non-interactive bridge.",
+        "description": "Submit a persisted background Wisp Run in an execution context (`local`, `ssh:<alias>`, or `wsl:<distro>`). For Python/R work, declare a safe preflight for interpreter, package, file, and syntax checks; it never installs packages or executes the requested command as a dry run. Set wait_for_completion=true for direct model-free waiting, or call wisp_monitor_run exactly once with the returned id. Never poll with wisp_get_run. Dangerous commands require approval and are rejected in this non-interactive bridge.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "context_id": { "type": "string", "description": "Execution context id, e.g. local, ssh:gpu, wsl:Ubuntu" },
                 "command": { "type": "string", "description": "Command to execute in that context" },
                 "title": { "type": "string", "description": "Short run title" },
-                "timeout_secs": { "type": "integer", "description": "Job wall timeout. SSH: 1s..7d (default 4h); local/WSL: 1s..300s" },
+                "timeout_secs": { "type": "integer", "description": "Job wall timeout in seconds: 1s..7d (default 4h) for local, WSL, and SSH" },
                 "wait_for_completion": { "type": "boolean", "description": "Suspend the tool until the Run is terminal without repeatedly calling wisp_get_run (default false)" },
+                "preflight": {
+                    "type": "object",
+                    "description": "Safe declarative Python/R checks performed before Run submission",
+                    "properties": {
+                        "language": { "type": "string", "enum": ["python", "r"] },
+                        "packages": {
+                            "type": "array",
+                            "description": "Explicit Python import module names or R package names; nothing is installed",
+                            "items": { "type": "string" },
+                            "maxItems": 32
+                        },
+                        "paths": {
+                            "type": "array",
+                            "description": "Project-relative files that must exist",
+                            "items": { "type": "string" },
+                            "maxItems": 32
+                        },
+                        "syntax_paths": {
+                            "type": "array",
+                            "description": "Project-relative .py/.R files to parse without executing",
+                            "items": { "type": "string" },
+                            "maxItems": 32
+                        },
+                        "allow_warnings": {
+                            "type": "boolean",
+                            "description": "Proceed after non-fatal warnings only after explicit user approval"
+                        }
+                    },
+                    "required": ["language"],
+                    "additionalProperties": false
+                },
                 "input_paths": {
                     "type": "array",
                     "description": "Optional project-relative files staged flat into an SSH Run workdir",

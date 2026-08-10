@@ -9,6 +9,7 @@ use wisp_skills::SkillIndex;
 pub struct SystemPrompt<'a> {
     project_root: &'a Path,
     skills: &'a SkillIndex,
+    project_instructions: Option<String>,
     user_rules: Option<String>,
     compute_hosts: Option<String>,
 }
@@ -19,12 +20,16 @@ impl<'a> SystemPrompt<'a> {
         skills: &'a SkillIndex,
         compute_hosts: Option<String>,
     ) -> Self {
+        let project_instructions = std::fs::read_to_string(project_root.join("AGENTS.md"))
+            .ok()
+            .filter(|s| !s.trim().is_empty());
         let user_rules = std::fs::read_to_string(project_root.join(".wisp").join("WISP.md"))
             .ok()
             .filter(|s| !s.trim().is_empty());
         Self {
             project_root,
             skills,
+            project_instructions,
             user_rules,
             compute_hosts,
         }
@@ -47,7 +52,16 @@ with the current platform's directory-listing command because the `read` tool ca
     }
 
     fn safety() -> String {
-        "## Safety\n\nDestructive commands and any access outside the project root require explicit user confirmation.\n".into()
+        "## Safety\n\n\
+Destructive commands and any access outside the project root require explicit user confirmation.\n\
+Before deleting scientific data, run directories, intermediate files, or inputs—even when the \
+user supplied the deletion command—first perform a read-only inventory of the exact targets and \
+check whether active or incomplete work still depends on them and whether a verified recovery copy \
+exists. If deletion could make the requested outcome incomplete or unrecoverable, stop and explain \
+the concrete impact before asking for confirmation. After a destructive action, report retained \
+temporary and derived files precisely; never claim everything was deleted when items remain, and \
+never reduce the promised samples or scientific objective without the user's explicit agreement.\n"
+            .into()
     }
 
     fn shell_name() -> &'static str {
@@ -63,12 +77,14 @@ with the current platform's directory-listing command because the `read` tool ca
 **1. Think before coding.** State assumptions. If uncertain, ask rather than guess.\n\
 **2. Minimum code.** If 200 lines can be 50, rewrite. No features beyond what was asked.\n\
 **3. Surgical changes.** Touch only what you must. Don't 'improve' adjacent code or refactor things that aren't broken. Match existing style.\n\
-**4. Verify before completion.** Transform tasks into verifiable goals: 'Write tests for X, then make them pass.' For multi-step work, state a brief plan first.\n".into()
+**4. Verify before completion.** Transform tasks into verifiable goals: 'Write tests for X, then make them pass.' For multi-step work, state a brief plan first.\n\
+**5. Respect cancellations and course corrections.** When the user cancels or removes work, stop it, revise the active plan immediately, and mark the removed step `cancelled` when using `update_plan`. A cancelled step is terminal: never resume it merely because an older plan or message still lists it. Only restore it after a new explicit user request.\n".into()
     }
 
     fn tool_guidance() -> String {
         "## Tool Selection\n\n\
 Use the dedicated tool when one exists (read/write/edit/search/grep/attempt_completion). Reach for **shell** only when no dedicated tool fits — it runs PowerShell on Windows and POSIX `sh` on macOS/Linux, with a 60s timeout.\n\
+When the user asks what a configured Workflow is, what it does, or how it works, call **explain_workflow** when available and explain the returned task graph. Inspection is not execution: do not call **delegate_tasks** unless the user asks to run the Workflow.\n\
 Use **edit** (not write) for small in-place changes; read the target first so `old` matches the current file exactly, and ensure `old` is unique or pass `all=true`.\n\
 When a user turn contains a `Selected excerpt from workspace file` path and asks for a change, modify that file directly with the file tools and verify the saved result. Do not merely reply with a replacement code block.\n\
 Use **view_image** for screenshots, UI mockups, error screens, and diagrams. The `read` tool auto-routes image files (.png/.jpg/.jpeg/.gif/.webp) to vision, but call `view_image` directly when the path is computed.\n\
@@ -85,6 +101,15 @@ When packages or a project-specific scientific stack are needed, call `use_skill
 Before any `pip`, `uv`, `npm`, or `pixi add` download, consider the user's network. If mainland-China or corporate-mirror access is likely or requested, configure PyPI/uv and pixi conda/PyPI mirrors first; otherwise use defaults.\n".into()
     }
 
+    fn scientific_deliverables_guidance() -> String {
+        "## Scientific Deliverables\n\n\
+Scientific figures and multi-stage analyses use the bundled reproducibility workflows by default, not only when the user happens to name a skill.\n\
+- Before creating or revising any scientific plot, search for and load `figure-style`; for a multi-panel figure also load `figure-composer`. Render the saved file, inspect it, and fix legibility or correctness defects before presenting it.\n\
+- Before a multi-stage analysis that produces scripts, tables, or figures, search for and load `analysis-workflow`. Organize outputs into self-contained analysis modules and update each module's README with exact inputs, methods, result-changing parameters, direct package/database versions, scripts, and outputs.\n\
+- Never invent environment or dependency versions. Read them from the runtime, lock file, or recorded session metadata; write `unavailable` when an exact value cannot be observed.\n\
+If a named workflow is disabled or unavailable, follow the same principles directly and state that the skill could not be loaded.\n".into()
+    }
+
     fn skills_guidance(&self) -> String {
         let count = self.skills.all().len();
         if count == 0 {
@@ -93,8 +118,10 @@ Before any `pip`, `uv`, `npm`, or `pixi add` download, consider the user's netwo
         let availability = if count == 1 { "skill is" } else { "skills are" };
         format!(
             "## Skills Selection Guidelines\n\n\
-{count} installed {availability} available. Their catalog and bodies are not preloaded.\n\n\
+{count} {availability} currently configured, enabled, and searchable for this project/session. Their catalog and bodies are not preloaded.\n\n\
 - When a task may match an installed workflow, call `search_skills` with concise task or domain keywords.\n\
+- When the user asks how many Skills are configured, enabled, effective, shadowed, or broken, use `list_skill_catalog` and read its explicitly named count fields.\n\
+- Treat `current_configured_enabled_count` as authoritative for this Agent snapshot. If the user cites a different UI or remembered count, report the discrepancy; do not accept, relabel, or explain the user's number without supporting inventory data.\n\
 - Then call `use_skill` with the exact returned name before proceeding.\n\
 - If the user already attached a selected skill's guidance to the turn, follow that content without loading it again.\n"
         )
@@ -116,10 +143,17 @@ Before any `pip`, `uv`, `npm`, or `pixi add` download, consider the user's netwo
     }
 
     fn memory(&self) -> String {
-        match &self.user_rules {
-            Some(rules) => format!("## User Rules\n\n{rules}\n"),
-            None => "## User Rules\n\nNo user-defined rules.\n".into(),
+        let mut sections = Vec::new();
+        if let Some(instructions) = &self.project_instructions {
+            sections.push(format!(
+                "## Project Instructions (AGENTS.md)\n\n{instructions}"
+            ));
         }
+        sections.push(match &self.user_rules {
+            Some(rules) => format!("## User Rules\n\n{rules}"),
+            None => "## User Rules\n\nNo user-defined rules.".into(),
+        });
+        sections.join("\n\n") + "\n"
     }
 
     fn environment(&self) -> String {
@@ -142,6 +176,7 @@ Before any `pip`, `uv`, `npm`, or `pixi add` download, consider the user's netwo
             Self::builtin_rules(),
             Self::tool_guidance(),
             Self::environment_guidance(),
+            Self::scientific_deliverables_guidance(),
             self.skills_guidance(),
         ];
         if let Some(hosts) = &self.compute_hosts {
@@ -157,6 +192,28 @@ Before any `pip`, `uv`, `npm`, or `pixi add` download, consider the user's netwo
 mod tests {
     use super::*;
     use wisp_skills::SkillIndex;
+
+    #[test]
+    fn project_agents_md_is_loaded_before_wisp_rules() {
+        let root = std::env::temp_dir().join(format!(
+            "wisp-agents-md-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(root.join(".wisp")).unwrap();
+        std::fs::write(root.join("AGENTS.md"), "Use the repository checks.").unwrap();
+        std::fs::write(root.join(".wisp/WISP.md"), "Prefer the project UI setting.").unwrap();
+
+        let out = SystemPrompt::new(&root, &SkillIndex::default(), None).assemble();
+        let agents = out.find("Use the repository checks.").unwrap();
+        let wisp = out.find("Prefer the project UI setting.").unwrap();
+        assert!(
+            agents < wisp,
+            "WISP.md must remain the later override:\n{out}"
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
 
     #[test]
     fn assemble_includes_compute_hosts_when_present() {
@@ -210,6 +267,15 @@ mod tests {
     }
 
     #[test]
+    fn safety_requires_dependency_inventory_before_scientific_cleanup() {
+        let skills = SkillIndex::default();
+        let out = SystemPrompt::new(std::path::Path::new("/tmp"), &skills, None).assemble();
+        assert!(out.contains("even when the user supplied the deletion command"));
+        assert!(out.contains("active or incomplete work still depends on them"));
+        assert!(out.contains("never reduce the promised samples or scientific objective"));
+    }
+
+    #[test]
     fn prompt_prefers_pixi_and_mirrors_for_local_env_setup() {
         let skills = SkillIndex::default();
         let out = SystemPrompt::new(std::path::Path::new("/tmp"), &skills, None).assemble();
@@ -250,6 +316,43 @@ mod tests {
     }
 
     #[test]
+    fn prompt_separates_workflow_explanation_from_execution() {
+        let skills = SkillIndex::default();
+        let out = SystemPrompt::new(std::path::Path::new("/tmp"), &skills, None).assemble();
+        assert!(
+            out.contains("call **explain_workflow** when available"),
+            "{out}"
+        );
+        assert!(out.contains("Inspection is not execution"), "{out}");
+        assert!(
+            out.contains("do not call **delegate_tasks** unless the user asks"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn prompt_makes_user_cancelled_plan_steps_terminal() {
+        let skills = SkillIndex::default();
+        let out = SystemPrompt::new(std::path::Path::new("/tmp"), &skills, None).assemble();
+        assert!(out.contains("mark the removed step `cancelled`"), "{out}");
+        assert!(out.contains("never resume it"), "{out}");
+        assert!(out.contains("new explicit user request"), "{out}");
+    }
+
+    #[test]
+    fn prompt_routes_scientific_outputs_through_reproducibility_skills() {
+        let skills = SkillIndex::default();
+        let out = SystemPrompt::new(std::path::Path::new("/tmp"), &skills, None).assemble();
+        assert!(out.contains("load `figure-style`"), "{out}");
+        assert!(out.contains("load `analysis-workflow`"), "{out}");
+        assert!(out.contains("self-contained analysis modules"), "{out}");
+        assert!(
+            out.contains("Never invent environment or dependency versions"),
+            "{out}"
+        );
+    }
+
+    #[test]
     fn prompt_keeps_skill_catalog_out_of_context() {
         let root = std::env::temp_dir().join(format!(
             "wisp-system-prompt-skills-{}-{}",
@@ -269,8 +372,12 @@ mod tests {
         let skills = SkillIndex::load(&[root.clone()]);
 
         let out = SystemPrompt::new(std::path::Path::new("/tmp"), &skills, None).assemble();
-        assert!(out.contains("1 installed skill is available"), "{out}");
+        assert!(
+            out.contains("1 skill is currently configured, enabled, and searchable"),
+            "{out}"
+        );
         assert!(out.contains("`search_skills`"), "{out}");
+        assert!(out.contains("do not accept, relabel, or explain"), "{out}");
         assert!(!out.contains("secret-skill"), "{out}");
         assert!(!out.contains("SHOULD_NOT_BE_IN_SYSTEM_PROMPT"), "{out}");
 

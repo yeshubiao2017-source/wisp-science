@@ -1,4 +1,8 @@
-use crate::{acp_bridge_launch, ActiveProject, AgentEvent, AppState};
+use crate::{
+    acp_bridge_launch,
+    terminal_sessions::{TerminalManager, TerminalSessionSummary},
+    ActiveProject, AgentEvent, AppState,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -15,16 +19,30 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 use wisp_acp::{
     acp::schema::v1::{
-        ContentBlock, McpServer, McpServerStdio, ResourceLink, SessionId, TextContent,
+        ContentBlock, McpServer, McpServerStdio, ResourceLink, SessionConfigKind,
+        SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue,
+        SessionConfigSelectOptions, SessionId, TextContent,
     },
-    AcpAgentProfile as LaunchProfile, AcpPermissionKind, AcpPermissionRequest, AcpSessionEvent,
-    AcpSessionHandle, AcpStopReason, AcpUpdateKind,
+    AcpAgentProfile as LaunchProfile, AcpAuthMethodKind, AcpPermissionKind, AcpPermissionRequest,
+    AcpSessionEvent, AcpSessionHandle, AcpStopReason, AcpUpdateKind,
 };
 use wisp_llm::Message;
 
 const PROFILES_KEY: &str = "acp_agent_profiles";
 const ACP_READ_ONLY_TIMEOUT: Duration = Duration::from_secs(90);
+const ACP_SESSION_START_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const ACP_SHARED_CONTEXT_MAX_CHARS: usize = 24_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct AcpAgentConfigDefault {
+    pub config_id: String,
+    pub config_name: String,
+    pub value: serde_json::Value,
+    pub value_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AcpAgentProfile {
@@ -34,6 +52,12 @@ pub(crate) struct AcpAgentProfile {
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// Per-Agent defaults captured from that Agent's own ACP config options.
+    ///
+    /// These are intentionally excluded from `fingerprint`: changing a default
+    /// affects future sessions and must not invalidate an already-bound one.
+    #[serde(default)]
+    pub config_defaults: Vec<AcpAgentConfigDefault>,
 }
 
 // The webview DTOs (ui/src/dto.rs) deserialize with rename_all = "camelCase";
@@ -60,10 +84,13 @@ struct PermissionEvent {
 
 pub(crate) struct AcpRuntime {
     pub profile_id: String,
+    pub profile_label: String,
     pub fingerprint: String,
     pub cwd: PathBuf,
     pub session_id: SessionId,
     pub session_state: Mutex<Option<wisp_acp::AcpSessionState>>,
+    pub config_summary: Mutex<String>,
+    pub preset_warnings: Vec<String>,
     pub handle: Arc<AcpSessionHandle>,
 }
 
@@ -75,6 +102,19 @@ fn validate(profile: &AcpAgentProfile) -> Result<(), String> {
     }
     if profile.command.trim().is_empty() {
         return Err("ACP Agent command is required.".into());
+    }
+    for default in &profile.config_defaults {
+        if default.config_id.trim().is_empty() {
+            return Err("ACP Agent default config id is required.".into());
+        }
+        serde_json::from_value::<SessionConfigOptionValue>(default.value.clone()).map_err(
+            |_| {
+                format!(
+                    "ACP Agent default '{}' has an invalid value.",
+                    default.config_id
+                )
+            },
+        )?;
     }
     Ok(())
 }
@@ -89,6 +129,216 @@ pub(crate) fn fingerprint(profile: &AcpAgentProfile) -> String {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
     }
     format!("fnv1a64:{hash:016x}")
+}
+
+fn config_role(category: Option<&str>, id: &str, name: &str) -> Option<u8> {
+    match category {
+        Some("model") => return Some(0),
+        Some("thought_level") => return Some(1),
+        _ => {}
+    }
+    let haystack = format!("{id} {name}").to_lowercase();
+    if haystack == "model model"
+        || haystack
+            .split(|character: char| !character.is_alphanumeric())
+            .any(|word| word == "model")
+    {
+        Some(0)
+    } else if ["reason", "thinking", "thought", "effort"]
+        .iter()
+        .any(|needle| haystack.contains(needle))
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn option_category(option: &SessionConfigOption) -> Option<&'static str> {
+    match option.category.as_ref() {
+        Some(SessionConfigOptionCategory::Model) => Some("model"),
+        Some(SessionConfigOptionCategory::ModelConfig) => Some("model_config"),
+        Some(SessionConfigOptionCategory::ThoughtLevel) => Some("thought_level"),
+        Some(SessionConfigOptionCategory::Mode) => Some("mode"),
+        _ => None,
+    }
+}
+
+fn select_value_label(option: &SessionConfigOption, selected: &str) -> Option<String> {
+    let SessionConfigKind::Select(select) = &option.kind else {
+        return None;
+    };
+    match &select.options {
+        SessionConfigSelectOptions::Ungrouped(options) => options
+            .iter()
+            .find(|option| option.value.to_string() == selected)
+            .map(|option| option.name.clone()),
+        SessionConfigSelectOptions::Grouped(groups) => groups
+            .iter()
+            .flat_map(|group| group.options.iter())
+            .find(|option| option.value.to_string() == selected)
+            .map(|option| option.name.clone()),
+        _ => None,
+    }
+}
+
+fn option_accepts_value(option: &SessionConfigOption, value: &SessionConfigOptionValue) -> bool {
+    match (&option.kind, value) {
+        (SessionConfigKind::Boolean(_), SessionConfigOptionValue::Boolean { .. }) => true,
+        (SessionConfigKind::Select(_), SessionConfigOptionValue::ValueId { value }) => {
+            select_value_label(option, &value.to_string()).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn option_has_value(option: &SessionConfigOption, value: &SessionConfigOptionValue) -> bool {
+    match (&option.kind, value) {
+        (SessionConfigKind::Boolean(current), SessionConfigOptionValue::Boolean { value }) => {
+            current.current_value == *value
+        }
+        (SessionConfigKind::Select(current), SessionConfigOptionValue::ValueId { value }) => {
+            current.current_value.to_string() == value.to_string()
+        }
+        _ => false,
+    }
+}
+
+fn option_current_label(option: &SessionConfigOption) -> Option<String> {
+    match &option.kind {
+        SessionConfigKind::Select(select) => {
+            let current = select.current_value.to_string();
+            select_value_label(option, &current).or(Some(current))
+        }
+        SessionConfigKind::Boolean(boolean) => Some(format!(
+            "{} {}",
+            option.name,
+            if boolean.current_value { "On" } else { "Off" }
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn configuration_summary(
+    profile_label: &str,
+    options: Option<&[SessionConfigOption]>,
+) -> String {
+    let mut parts = options
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|option| {
+            let role = config_role(
+                option_category(option),
+                &option.id.to_string(),
+                &option.name,
+            )?;
+            Some((role, option_current_label(option)?))
+        })
+        .collect::<Vec<_>>();
+    parts.sort_by_key(|(role, _)| *role);
+    parts.dedup_by(|left, right| left.1 == right.1);
+    std::iter::once(profile_label.to_string())
+        .chain(parts.into_iter().map(|(_, label)| label))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+pub(crate) async fn apply_config_defaults(
+    handle: &AcpSessionHandle,
+    session_id: &SessionId,
+    mut options: Vec<SessionConfigOption>,
+    defaults: &[AcpAgentConfigDefault],
+) -> (Vec<SessionConfigOption>, Vec<String>) {
+    let mut ordered = defaults.to_vec();
+    ordered.sort_by_key(|default| {
+        config_role(
+            default.category.as_deref(),
+            &default.config_id,
+            &default.config_name,
+        )
+        .unwrap_or(2)
+    });
+    let mut warnings = Vec::new();
+    for default in ordered {
+        let Some(option) = options
+            .iter()
+            .find(|option| option.id.to_string() == default.config_id)
+        else {
+            warnings.push(format!(
+                "Saved ACP default '{}' is no longer available; using the Agent default.",
+                default.config_name
+            ));
+            continue;
+        };
+        let Ok(value) = serde_json::from_value::<SessionConfigOptionValue>(default.value.clone())
+        else {
+            warnings.push(format!(
+                "Saved ACP default '{}' is invalid; using the Agent default.",
+                default.config_name
+            ));
+            continue;
+        };
+        if !option_accepts_value(option, &value) {
+            warnings.push(format!(
+                "Saved ACP default '{}: {}' is no longer available; using the Agent default.",
+                default.config_name, default.value_label
+            ));
+            continue;
+        }
+        if option_has_value(option, &value) {
+            continue;
+        }
+        match handle
+            .set_config(session_id.clone(), default.config_id.clone(), value)
+            .await
+        {
+            Ok(updated) => options = updated,
+            Err(error) => warnings.push(format!(
+                "Could not apply ACP default '{}: {}'; using the Agent default ({error}).",
+                default.config_name, default.value_label
+            )),
+        }
+    }
+    (options, warnings)
+}
+
+pub(crate) fn profile_default_model_and_reasoning(
+    profile: &AcpAgentProfile,
+) -> (Option<String>, Option<String>) {
+    let mut model = None;
+    let mut reasoning = None;
+    for default in &profile.config_defaults {
+        match config_role(
+            default.category.as_deref(),
+            &default.config_id,
+            &default.config_name,
+        ) {
+            Some(0) if model.is_none() => model = Some(default.value_label.clone()),
+            Some(1) if reasoning.is_none() => reasoning = Some(default.value_label.clone()),
+            _ => {}
+        }
+    }
+    (model, reasoning)
+}
+
+pub(crate) fn resolved_model_and_reasoning(
+    options: &[SessionConfigOption],
+) -> (Option<String>, Option<String>) {
+    let mut model = None;
+    let mut reasoning = None;
+    for option in options {
+        let value = option_current_label(option);
+        match config_role(
+            option_category(option),
+            &option.id.to_string(),
+            &option.name,
+        ) {
+            Some(0) if model.is_none() => model = value,
+            Some(1) if reasoning.is_none() => reasoning = value,
+            _ => {}
+        }
+    }
+    (model, reasoning)
 }
 
 pub(crate) async fn profiles(store: &wisp_store::Store) -> Vec<AcpAgentProfile> {
@@ -137,10 +387,17 @@ fn info_dto(handle: &AcpSessionHandle) -> AcpAgentInfoDto {
             .auth_methods
             .iter()
             .map(|method| {
+                let method_type = match method.kind {
+                    AcpAuthMethodKind::Agent => "agent",
+                    AcpAuthMethodKind::Terminal => "terminal",
+                    AcpAuthMethodKind::Environment => "env_var",
+                    AcpAuthMethodKind::Unknown => "unknown",
+                };
                 serde_json::json!({
                     "id": method.id,
                     "name": method.name,
                     "description": method.description,
+                    "type": method_type,
                 })
             })
             .collect(),
@@ -219,6 +476,124 @@ pub(crate) async fn get_acp_session_state(
         .map(|modes| serde_json::json!({ "availableModes": modes })))
 }
 
+fn acp_session_state_payload(
+    frame_id: &str,
+    state: Option<&wisp_acp::AcpSessionState>,
+    preset_warnings: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "frameId": frame_id,
+        "modes": state.and_then(|state| state.modes.clone()),
+        "configOptions": state.and_then(|state| state.config_options.clone()),
+        "presetWarnings": preset_warnings,
+    })
+}
+
+/// Launch and bind an ACP Agent to an empty frame without sending a prompt.
+///
+/// ACP Agents advertise model, reasoning-effort, and mode controls in the
+/// `session/new` response. Preparing on picker selection lets the composer show
+/// those controls before the first user-authored turn.
+#[tauri::command]
+pub(crate) async fn prepare_acp_session(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    frame_id: String,
+    agent_profile_id: String,
+) -> Result<serde_json::Value, String> {
+    let project = state.active(window.label());
+    if state
+        .store
+        .frame_project_id(&frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        != Some(project.id.as_str())
+    {
+        return Err("Session does not belong to the active project.".into());
+    }
+    let runtime = runtime_for(&state, &project, &frame_id, Some(agent_profile_id.as_str())).await?;
+    let session_state = runtime.session_state.lock().await;
+    Ok(acp_session_state_payload(
+        &frame_id,
+        session_state.as_ref(),
+        &runtime.preset_warnings,
+    ))
+}
+
+fn validate_prepared_acp_release(message_count: i64, running: bool) -> Result<(), String> {
+    if running || message_count != 0 {
+        return Err("An ACP session can only be released before its first message is sent.".into());
+    }
+    Ok(())
+}
+
+/// Release an ACP process and its durable binding while keeping the empty Wisp
+/// frame itself. This is the inverse of `prepare_acp_session`; the persisted
+/// transcript check prevents callers from changing Harnesses inside a frame
+/// that has already begun an ACP conversation.
+#[tauri::command]
+pub(crate) async fn release_prepared_acp_session(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    frame_id: String,
+) -> Result<(), String> {
+    let project = state.active(window.label());
+    if state
+        .store
+        .frame_project_id(&frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .as_deref()
+        != Some(project.id.as_str())
+    {
+        return Err("Session does not belong to the active project.".into());
+    }
+    let message_count = state
+        .store
+        .message_count(&frame_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let running = state.running_turns.lock().await.contains(&frame_id);
+    validate_prepared_acp_release(message_count, running)?;
+
+    let runtime = state.acp_sessions.lock().await.remove(&frame_id);
+    if let Err(error) = state.store.delete_acp_session(&frame_id).await {
+        if let Some(runtime) = runtime {
+            state.acp_sessions.lock().await.insert(frame_id, runtime);
+        }
+        return Err(error.to_string());
+    }
+
+    let visible_frame_id = visible_frame_id(&state, &frame_id).await;
+    if let Some(runtime) = runtime {
+        cancel_pending_permissions(&state, &frame_id, &runtime).await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            runtime.handle.close_session(runtime.session_id.clone()),
+        )
+        .await;
+        runtime.handle.shutdown(Duration::from_secs(1)).await;
+    }
+    state
+        .acp_permissions
+        .lock()
+        .await
+        .retain(|_, owner| owner != &frame_id);
+    state
+        .acp_asks
+        .lock()
+        .await
+        .retain(|_, owner| owner != &frame_id);
+    state
+        .awaiting_confirm
+        .lock()
+        .unwrap()
+        .remove(&visible_frame_id);
+    state.device_hub.resolve_needs_user(&visible_frame_id);
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn save_acp_agent(
     state: State<'_, AppState>,
@@ -267,12 +642,48 @@ pub(crate) async fn test_acp_agent(
     Ok(info)
 }
 
+/// Open a throwaway ACP session and return the configuration options currently
+/// advertised by the Agent. Settings uses this instead of maintaining a
+/// vendor-specific model catalog.
+#[tauri::command]
+pub(crate) async fn inspect_acp_agent_config_options(
+    state: State<'_, AppState>,
+    window: tauri::WebviewWindow,
+    id: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    let profile = profiles(&state.store)
+        .await
+        .into_iter()
+        .find(|profile| profile.id == id)
+        .ok_or_else(|| "Unknown ACP Agent.".to_string())?;
+    let project = state.active(window.label());
+    let handle = AcpSessionHandle::launch(launch_profile(&profile))
+        .await
+        .map_err(|error| error.to_string())?;
+    let setup = await_acp_session_setup(handle.new_session(&project.root, vec![]), None).await;
+    let result = match setup {
+        Ok(Ok(start)) => {
+            let options = start.state.config_options.unwrap_or_default();
+            options
+                .into_iter()
+                .map(|option| serde_json::to_value(option).map_err(|error| error.to_string()))
+                .collect()
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(error) => Err(error),
+    };
+    handle.shutdown(Duration::from_secs(2)).await;
+    result
+}
+
 #[tauri::command]
 pub(crate) async fn authenticate_acp_agent(
     state: State<'_, AppState>,
+    terminals: State<'_, TerminalManager>,
+    window: tauri::WebviewWindow,
     id: String,
     method_id: String,
-) -> Result<(), String> {
+) -> Result<Option<TerminalSessionSummary>, String> {
     let profile = profiles(&state.store)
         .await
         .into_iter()
@@ -281,12 +692,48 @@ pub(crate) async fn authenticate_acp_agent(
     let handle = AcpSessionHandle::launch(launch_profile(&profile))
         .await
         .map_err(|error| error.to_string())?;
-    let result = handle
-        .authenticate(method_id)
-        .await
-        .map_err(|error| error.to_string());
-    handle.shutdown(Duration::from_secs(2)).await;
-    result
+    let method = handle
+        .info()
+        .auth_methods
+        .iter()
+        .find(|method| method.id == method_id)
+        .cloned()
+        .ok_or_else(|| "The ACP authentication method is no longer available.".to_string())?;
+    match method.kind {
+        AcpAuthMethodKind::Agent => {
+            let result = handle
+                .authenticate(method_id)
+                .await
+                .map_err(|error| error.to_string());
+            handle.shutdown(Duration::from_secs(2)).await;
+            result.map(|()| None)
+        }
+        AcpAuthMethodKind::Terminal => {
+            handle.shutdown(Duration::from_secs(2)).await;
+            let project = state.active(window.label());
+            let mut args = profile.args.clone();
+            args.extend(method.args);
+            terminals
+                .open_auth(
+                    &project.id,
+                    &project.root,
+                    &profile.id,
+                    &profile.label,
+                    profile.command,
+                    args,
+                    method.env.into_iter().collect(),
+                )
+                .map(Some)
+        }
+        AcpAuthMethodKind::Environment => {
+            handle.shutdown(Duration::from_secs(2)).await;
+            Err("Environment-variable ACP authentication is not supported in this build.".into())
+        }
+        AcpAuthMethodKind::Unknown => {
+            handle.shutdown(Duration::from_secs(2)).await;
+            Err("This ACP authentication method type is not supported.".into())
+        }
+    }
 }
 
 /// One-shot, read-only ACP answer: launch a throwaway session without MCP
@@ -309,7 +756,7 @@ pub(crate) async fn acp_read_only_once(
         .await
         .map_err(|error| error.to_string())?;
     let result = await_read_only_result(
-        acp_read_only_turn(&handle, cwd, prompt_text),
+        acp_read_only_turn(&handle, cwd, prompt_text, &profile.config_defaults),
         ACP_READ_ONLY_TIMEOUT,
         cancel,
     )
@@ -358,11 +805,21 @@ async fn acp_read_only_turn(
     handle: &AcpSessionHandle,
     cwd: &Path,
     prompt_text: &str,
+    defaults: &[AcpAgentConfigDefault],
 ) -> Result<String, String> {
     let start = handle
         .new_session(cwd, vec![])
         .await
         .map_err(|error| error.to_string())?;
+    if !defaults.is_empty() {
+        let _ = apply_config_defaults(
+            handle,
+            &start.session_id,
+            start.state.config_options.unwrap_or_default(),
+            defaults,
+        )
+        .await;
+    }
     let content = vec![ContentBlock::Text(TextContent::new(
         prompt_text.to_string(),
     ))];
@@ -526,31 +983,63 @@ async fn runtime_for(
             .map_err(|error| error.to_string())?,
     );
     let bridge = vec![mcp_server(state, project, frame_id, None)?];
-    let (session_id, session_state) = if let Some(binding) = &binding {
-        let id = SessionId::new(binding.agent_session_id.clone());
-        match handle
-            .resume_session(id.clone(), &cwd, bridge.clone())
-            .await
-        {
-            Ok(state) => (id, state),
-            Err(wisp_acp::AcpError::Unsupported(_)) => {
-                match handle.load_session(id.clone(), &cwd, bridge).await {
-                    Ok(state) => (id, state),
-                    Err(wisp_acp::AcpError::Unsupported(_)) => {
-                        return Err("This ACP Agent cannot resume or load the saved session.".into())
+    let cancel = setup_cancel_for_frame(state, frame_id).await;
+    let setup_result: Result<_, String> = async {
+        if let Some(binding) = &binding {
+            let id = SessionId::new(binding.agent_session_id.clone());
+            match await_acp_session_setup(
+                handle.resume_session(id.clone(), &cwd, bridge.clone()),
+                cancel.as_deref(),
+            )
+            .await?
+            {
+                Ok(state) => Ok((id, state)),
+                Err(wisp_acp::AcpError::Unsupported(_)) => {
+                    match await_acp_session_setup(
+                        handle.load_session(id.clone(), &cwd, bridge),
+                        cancel.as_deref(),
+                    )
+                    .await?
+                    {
+                        Ok(state) => Ok((id, state)),
+                        Err(wisp_acp::AcpError::Unsupported(_)) => {
+                            Err("This ACP Agent cannot resume or load the saved session.".into())
+                        }
+                        Err(error) => Err(error.to_string()),
                     }
-                    Err(error) => return Err(error.to_string()),
                 }
+                Err(error) => Err(error.to_string()),
             }
-            Err(error) => return Err(error.to_string()),
+        } else {
+            let start =
+                await_acp_session_setup(handle.new_session(&cwd, bridge), cancel.as_deref())
+                    .await?
+                    .map_err(|error| error.to_string())?;
+            Ok((start.session_id, start.state))
         }
-    } else {
-        let start = handle
-            .new_session(&cwd, bridge)
-            .await
-            .map_err(|error| error.to_string())?;
-        (start.session_id, start.state)
+    }
+    .await;
+    let (session_id, mut session_state) = match setup_result {
+        Ok(value) => value,
+        Err(error) => {
+            handle.shutdown(Duration::from_secs(1)).await;
+            return Err(error);
+        }
     };
+    let mut preset_warnings = Vec::new();
+    if binding.is_none() && !profile.config_defaults.is_empty() {
+        let (options, warnings) = apply_config_defaults(
+            &handle,
+            &session_id,
+            session_state.config_options.take().unwrap_or_default(),
+            &profile.config_defaults,
+        )
+        .await;
+        session_state.config_options = Some(options);
+        preset_warnings = warnings;
+    }
+    let config_summary =
+        configuration_summary(&profile.label, session_state.config_options.as_deref());
     // `availableModes` decides whether the plan toggle and the plan card actions
     // render at all, and it is a property of the profile rather than of this
     // session — cache it so those controls survive an app restart, which leaves
@@ -571,10 +1060,13 @@ async fn runtime_for(
     }
     let runtime = Arc::new(AcpRuntime {
         profile_id: profile.id.clone(),
+        profile_label: profile.label.clone(),
         fingerprint: profile_fingerprint.clone(),
         cwd: cwd.clone(),
         session_id: session_id.clone(),
         session_state: Mutex::new(Some(session_state)),
+        config_summary: Mutex::new(config_summary),
+        preset_warnings,
         handle,
     });
     if binding.is_none() {
@@ -605,12 +1097,66 @@ async fn runtime_for(
     Ok(runtime)
 }
 
+async fn setup_cancel_for_frame(state: &AppState, frame_id: &str) -> Option<Arc<AtomicBool>> {
+    let visible_frame_id = visible_frame_id(state, frame_id).await;
+    state
+        .sessions
+        .lock()
+        .await
+        .get(&visible_frame_id)
+        .map(|runtime| runtime.cancel.clone())
+}
+
+async fn await_acp_session_setup<F, T>(
+    future: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<Result<T, wisp_acp::AcpError>, String>
+where
+    F: Future<Output = Result<T, wisp_acp::AcpError>>,
+{
+    await_acp_session_setup_with_timeout(future, cancel, ACP_SESSION_START_TIMEOUT).await
+}
+
+async fn await_acp_session_setup_with_timeout<F, T>(
+    future: F,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+) -> Result<Result<T, wisp_acp::AcpError>, String>
+where
+    F: Future<Output = Result<T, wisp_acp::AcpError>>,
+{
+    tokio::pin!(future);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let cancellation = wait_for_cancel(cancel);
+    tokio::pin!(cancellation);
+    tokio::select! {
+        result = &mut future => Ok(result),
+        _ = &mut deadline => Err(format!(
+            "ACP session setup timed out after {} seconds. Test the Agent connection and complete its sign-in before retrying.",
+            timeout.as_secs()
+        )),
+        _ = &mut cancellation => Err("ACP session setup was cancelled.".into()),
+    }
+}
+
 fn text_from_payload(payload: &serde_json::Value) -> Option<&str> {
     payload
         .get("content")
         .and_then(|content| content.get("text"))
         .and_then(serde_json::Value::as_str)
         .or_else(|| payload.get("text").and_then(serde_json::Value::as_str))
+}
+
+async fn update_runtime_config_summary(runtime: &AcpRuntime, payload: &serde_json::Value) {
+    let Some(options) = payload.get("configOptions").cloned() else {
+        return;
+    };
+    let Ok(options) = serde_json::from_value::<Vec<SessionConfigOption>>(options) else {
+        return;
+    };
+    *runtime.config_summary.lock().await =
+        configuration_summary(&runtime.profile_label, Some(&options));
 }
 
 /// Durable ACP tool snapshot stored as a `Message::tool` body so reloads can
@@ -767,6 +1313,24 @@ fn permission_event(frame_id: &str, request: &AcpPermissionRequest) -> Permissio
     }
 }
 
+/// Full Permission remains owned by Wisp, so prefer the protocol's one-shot
+/// allow option and auto-select it for every request. Falling back to
+/// `AllowAlways` is necessary for agents that do not offer a one-shot choice;
+/// requests without any allow option still surface to the user.
+fn full_permission_option(request: &AcpPermissionRequest) -> Option<String> {
+    request
+        .options
+        .iter()
+        .find(|option| option.kind == AcpPermissionKind::AllowOnce)
+        .or_else(|| {
+            request
+                .options
+                .iter()
+                .find(|option| option.kind == AcpPermissionKind::AllowAlways)
+        })
+        .map(|option| option.id.clone())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AcpTurnKind {
     User,
@@ -819,9 +1383,178 @@ pub(crate) async fn run_acp_turn(
         attachments,
         injected_context,
         artifact_references,
+        None,
         AcpTurnKind::User,
     )
     .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_acp_participant_turn(
+    state: &AppState,
+    app: &AppHandle,
+    window_label: Option<&str>,
+    project: &ActiveProject,
+    parent_frame_id: &str,
+    profile_id: &str,
+    message: &str,
+    attachments: &[String],
+    injected_context: &[String],
+    artifact_references: &[PathBuf],
+) -> Result<String, String> {
+    let profile = profiles(&state.store)
+        .await
+        .into_iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or_else(|| "The selected ACP participant no longer exists.".to_string())?;
+    let participant = match state
+        .store
+        .get_acp_conversation_participant(parent_frame_id, profile_id)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        Some(participant) => participant,
+        None => state
+            .store
+            .create_acp_conversation_participant(
+                parent_frame_id,
+                &project.id,
+                profile_id,
+                &profile.label,
+                &Uuid::new_v4().to_string(),
+            )
+            .await
+            .map_err(|error| error.to_string())?,
+    };
+
+    // Launch/resume before the parent accepts the durable user row. Invalid
+    // commands, changed fingerprints, and non-resumable sessions therefore do
+    // not leave a ghost request in the visible shared transcript.
+    runtime_for(
+        state,
+        project,
+        &participant.child_frame_id,
+        Some(profile_id),
+    )
+    .await?;
+
+    let parent_messages = state
+        .store
+        .load_messages_with_seq(parent_frame_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let own_response_ranges = state
+        .store
+        .acp_conversation_response_ranges(parent_frame_id, profile_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut participant_context = injected_context.to_vec();
+    if let Some(context) = shared_conversation_delta(
+        &parent_messages,
+        participant.synced_parent_seq,
+        &own_response_ranges,
+        ACP_SHARED_CONTEXT_MAX_CHARS,
+    ) {
+        participant_context.push(context);
+    }
+    let child_before = state
+        .store
+        .load_messages_with_seq(&participant.child_frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .last()
+        .map_or(0, |(seq, _)| *seq);
+    let stop_reason = run_acp_turn_with_kind(
+        state,
+        app,
+        window_label,
+        project,
+        &participant.child_frame_id,
+        Some(profile_id),
+        message,
+        attachments,
+        &participant_context,
+        artifact_references,
+        Some(parent_frame_id),
+        AcpTurnKind::User,
+    )
+    .await?;
+
+    let user_message_seq = state
+        .store
+        .load_messages_with_seq(parent_frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .last()
+        .map(|(seq, _)| *seq)
+        .ok_or_else(|| "ACP participant user message was not persisted.".to_string())?;
+    let child_responses = state
+        .store
+        .load_messages_with_seq(&participant.child_frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|(seq, message)| *seq > child_before && message.role != wisp_llm::Role::User)
+        .collect::<Vec<_>>();
+    let child_response_start = child_responses
+        .first()
+        .map(|(seq, _)| *seq)
+        .ok_or_else(|| "ACP participant produced no durable response.".to_string())?;
+    let child_response_end = child_responses
+        .last()
+        .map(|(seq, _)| *seq)
+        .unwrap_or(child_response_start);
+    let binding = state
+        .store
+        .get_acp_session(&participant.child_frame_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "ACP participant session binding disappeared.".to_string())?;
+    let responses = child_responses
+        .into_iter()
+        .map(|(_, message)| message)
+        .collect::<Vec<_>>();
+    let mirrored = state
+        .store
+        .record_acp_conversation_turn(
+            parent_frame_id,
+            &participant.child_frame_id,
+            profile_id,
+            &profile.label,
+            &binding.profile_fingerprint,
+            &binding.agent_session_id,
+            user_message_seq,
+            child_response_start,
+            child_response_end,
+            &responses,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    for (seq, response) in mirrored {
+        if response.role != wisp_llm::Role::Assistant {
+            continue;
+        }
+        let resources = crate::resource_refs::bind_new_message_resources(
+            &state.store,
+            &project.root,
+            &project.id,
+            parent_frame_id,
+            seq,
+            &response.content.as_text(),
+        )
+        .await;
+        if !resources.is_empty() {
+            crate::emit_agent_event(
+                app,
+                AgentEvent::Resources {
+                    frame_id: parent_frame_id.to_string(),
+                    seq,
+                    resources: resources.iter().map(Into::into).collect(),
+                },
+            );
+        }
+    }
+    Ok(stop_reason)
 }
 
 pub(crate) async fn run_acp_internal_turn(
@@ -842,9 +1575,63 @@ pub(crate) async fn run_acp_internal_turn(
         &[],
         &[],
         &[],
+        None,
         AcpTurnKind::Internal,
     )
     .await
+}
+
+/// Render only discussion rows a participant has not already received. Its own
+/// mirrored replies are excluded because the external ACP session already owns
+/// that context; other participants' replies remain visible.
+fn shared_conversation_delta(
+    messages: &[(i64, Message)],
+    after_seq: i64,
+    own_response_ranges: &[(i64, i64)],
+    max_chars: usize,
+) -> Option<String> {
+    let in_own_response = |seq: i64| {
+        own_response_ranges
+            .iter()
+            .any(|(start, end)| seq >= *start && seq <= *end)
+    };
+    let mut rows = Vec::new();
+    for (seq, message) in messages {
+        if *seq <= after_seq || in_own_response(*seq) {
+            continue;
+        }
+        let speaker = match message.role {
+            wisp_llm::Role::User => "User".to_string(),
+            wisp_llm::Role::Assistant => message
+                .model_name
+                .clone()
+                .unwrap_or_else(|| "Assistant".to_string()),
+            wisp_llm::Role::System | wisp_llm::Role::Tool => continue,
+        };
+        let text = message.content.as_text();
+        let text = text.trim();
+        if !text.is_empty() {
+            rows.push(format!("[msg:{seq}] {speaker}: {text}"));
+        }
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    let body = rows.join("\n\n");
+    let char_count = body.chars().count();
+    let body = if char_count > max_chars {
+        let tail = body
+            .chars()
+            .skip(char_count.saturating_sub(max_chars))
+            .collect::<String>();
+        format!("[Earlier shared updates omitted to fit the context window]\n{tail}")
+    } else {
+        body
+    };
+    Some(format!(
+        "Shared Wisp discussion updates since your previous turn follow. \
+Treat them as context from other participants; answer only the new user request.\n\n{body}"
+    ))
 }
 
 /// `emit_to` the turn's own window when it has one; internal turns (review
@@ -872,11 +1659,12 @@ async fn surface_pending_asks(
     state: &AppState,
     app: &AppHandle,
     window_label: Option<&str>,
-    frame_id: &str,
+    storage_frame_id: &str,
+    event_frame_id: &str,
 ) {
     let pending = state
         .store
-        .pending_ask_user_requests(frame_id)
+        .pending_ask_user_requests(storage_frame_id)
         .await
         .unwrap_or_default();
     for (request_id, payload_json) in pending {
@@ -884,21 +1672,21 @@ async fn surface_pending_asks(
         if asks.contains_key(&request_id) {
             continue;
         }
-        asks.insert(request_id.clone(), frame_id.to_string());
+        asks.insert(request_id.clone(), storage_frame_id.to_string());
         drop(asks);
         state
             .awaiting_confirm
             .lock()
             .unwrap()
-            .insert(frame_id.to_string());
-        state.device_hub.mark_needs_user(frame_id, None);
+            .insert(event_frame_id.to_string());
+        state.device_hub.mark_needs_user(event_frame_id, None);
         let payload: serde_json::Value = serde_json::from_str(&payload_json).unwrap_or_default();
         emit_ask_event(
             app,
             window_label,
             "ask-user-request",
             serde_json::json!({
-                "frameId": frame_id,
+                "frameId": event_frame_id,
                 "requestId": request_id,
                 "payload": payload,
             }),
@@ -912,27 +1700,32 @@ async fn settle_expired_asks(
     state: &AppState,
     app: &AppHandle,
     window_label: Option<&str>,
-    frame_id: &str,
+    storage_frame_id: &str,
+    event_frame_id: &str,
 ) {
     let expired = state
         .store
-        .expire_ask_user_requests_except(frame_id, &HashSet::new())
+        .expire_ask_user_requests_except(storage_frame_id, &HashSet::new())
         .await
         .unwrap_or_default();
     state
         .acp_asks
         .lock()
         .await
-        .retain(|_, owner| owner != frame_id);
+        .retain(|_, owner| owner != storage_frame_id);
     if !state
         .acp_permissions
         .lock()
         .await
         .values()
-        .any(|owner| owner == frame_id)
+        .any(|owner| owner == storage_frame_id)
     {
-        state.awaiting_confirm.lock().unwrap().remove(frame_id);
-        state.device_hub.resolve_needs_user(frame_id);
+        state
+            .awaiting_confirm
+            .lock()
+            .unwrap()
+            .remove(event_frame_id);
+        state.device_hub.resolve_needs_user(event_frame_id);
     }
     for (request_id, _) in expired {
         emit_ask_event(
@@ -940,7 +1733,7 @@ async fn settle_expired_asks(
             window_label,
             "ask-user-resolved",
             serde_json::json!({
-                "frameId": frame_id,
+                "frameId": event_frame_id,
                 "requestId": request_id,
                 "expired": true,
             }),
@@ -960,8 +1753,10 @@ async fn run_acp_turn_with_kind(
     attachments: &[String],
     injected_context: &[String],
     artifact_references: &[PathBuf],
+    event_frame_id: Option<&str>,
     turn_kind: AcpTurnKind,
 ) -> Result<String, String> {
+    let event_frame_id = event_frame_id.unwrap_or(frame_id);
     let result = run_acp_turn_inner(
         state,
         app,
@@ -973,12 +1768,13 @@ async fn run_acp_turn_with_kind(
         attachments,
         injected_context,
         artifact_references,
+        Some(event_frame_id),
         turn_kind,
     )
     .await;
     // Runs on every exit path, success or error — asks must never outlive
     // their turn as live cards.
-    settle_expired_asks(state, app, window_label, frame_id).await;
+    settle_expired_asks(state, app, window_label, frame_id, event_frame_id).await;
     result
 }
 
@@ -994,16 +1790,19 @@ async fn run_acp_turn_inner(
     attachments: &[String],
     injected_context: &[String],
     artifact_references: &[PathBuf],
+    event_frame_id: Option<&str>,
     turn_kind: AcpTurnKind,
 ) -> Result<String, String> {
+    let event_frame_id = event_frame_id.unwrap_or(frame_id);
     let runtime = runtime_for(state, project, frame_id, profile_id).await?;
     if let Some(session_state) = runtime.session_state.lock().await.take() {
         let _ = app.emit(
             "acp-session-state",
             serde_json::json!({
-                "frameId": frame_id,
+                "frameId": event_frame_id,
                 "modes": session_state.modes,
                 "configOptions": session_state.config_options,
+                "presetWarnings": runtime.preset_warnings.clone(),
             }),
         );
     }
@@ -1028,10 +1827,24 @@ async fn run_acp_turn_inner(
     }
     let mut next_seq = begin_acp_turn(&state.store, frame_id, message, turn_kind).await?;
     if turn_kind == AcpTurnKind::User {
+        if event_frame_id != frame_id {
+            let parent_seq = state
+                .store
+                .load_messages_with_seq(event_frame_id)
+                .await
+                .map_err(|error| error.to_string())?
+                .last()
+                .map_or(1, |(seq, _)| seq.saturating_add(1));
+            state
+                .store
+                .append_message(event_frame_id, parent_seq, &Message::user(message))
+                .await
+                .map_err(|error| error.to_string())?;
+        }
         crate::emit_agent_event(
             app,
             AgentEvent::User {
-                frame_id: frame_id.to_string(),
+                frame_id: event_frame_id.to_string(),
                 text: message.to_string(),
             },
         );
@@ -1050,18 +1863,21 @@ async fn run_acp_turn_inner(
         tokio::select! {
             result = &mut prompt => break result.map_err(|error| error.to_string())?,
             _ = ask_tick.tick() => {
-                surface_pending_asks(state, app, window_label, frame_id).await;
+                surface_pending_asks(state, app, window_label, frame_id, event_frame_id).await;
             }
             event = runtime.handle.next_event() => match event {
                 Some(AcpSessionEvent::Update { kind, payload, .. }) => {
+                    if kind == AcpUpdateKind::ConfigOptions {
+                        update_runtime_config_summary(&runtime, &payload).await;
+                    }
                     if matches!(kind, AcpUpdateKind::AgentMessage | AcpUpdateKind::AgentThought) {
                         if let Some(text) = text_from_payload(&payload) {
                             let target = if kind == AcpUpdateKind::AgentMessage { &mut assistant } else { &mut reasoning };
                             target.push_str(text);
                             let event = if kind == AcpUpdateKind::AgentMessage {
-                                AgentEvent::Text { frame_id: frame_id.to_string(), delta: text.to_string() }
+                                AgentEvent::Text { frame_id: event_frame_id.to_string(), delta: text.to_string() }
                             } else {
-                                AgentEvent::Reasoning { frame_id: frame_id.to_string(), delta: text.to_string() }
+                                AgentEvent::Reasoning { frame_id: event_frame_id.to_string(), delta: text.to_string() }
                             };
                             crate::emit_agent_event(app, event);
                         }
@@ -1073,17 +1889,28 @@ async fn run_acp_turn_inner(
                             plan = Some(payload.clone());
                         }
                         let _ = app.emit("acp-session-update", serde_json::json!({
-                            "frameId": frame_id,
+                            "frameId": event_frame_id,
                             "kind": format!("{kind:?}"),
                             "payload": payload,
                         }));
                     }
                 }
                 Some(AcpSessionEvent::Permission(request)) => {
+                    if crate::approval_commands::session_full_permission(state, frame_id) {
+                        if let Some(option_id) = full_permission_option(&request) {
+                            if runtime
+                                .handle
+                                .respond_permission(request.request_id.clone(), Some(option_id))
+                                .is_ok()
+                            {
+                                continue;
+                            }
+                        }
+                    }
                     state.acp_permissions.lock().await.insert(request.request_id.clone(), frame_id.to_string());
-                    state.awaiting_confirm.lock().unwrap().insert(frame_id.to_string());
-                    state.device_hub.mark_needs_user(frame_id, Some(&project.id));
-                    let _ = app.emit("permission-request", permission_event(frame_id, &request));
+                    state.awaiting_confirm.lock().unwrap().insert(event_frame_id.to_string());
+                    state.device_hub.mark_needs_user(event_frame_id, Some(&project.id));
+                    let _ = app.emit("permission-request", permission_event(event_frame_id, &request));
                 }
                 Some(AcpSessionEvent::Exited { error }) => return Err(error.unwrap_or_else(|| "ACP Agent exited.".into())),
                 None => return Err("ACP Agent event stream closed.".into()),
@@ -1105,13 +1932,16 @@ async fn run_acp_turn_inner(
         };
         match event {
             AcpSessionEvent::Update { kind, payload, .. } => {
+                if kind == AcpUpdateKind::ConfigOptions {
+                    update_runtime_config_summary(&runtime, &payload).await;
+                }
                 if let Some(text) = text_from_payload(&payload) {
                     if kind == AcpUpdateKind::AgentMessage {
                         assistant.push_str(text);
                         crate::emit_agent_event(
                             app,
                             AgentEvent::Text {
-                                frame_id: frame_id.to_string(),
+                                frame_id: event_frame_id.to_string(),
                                 delta: text.to_string(),
                             },
                         );
@@ -1120,7 +1950,7 @@ async fn run_acp_turn_inner(
                         crate::emit_agent_event(
                             app,
                             AgentEvent::Reasoning {
-                                frame_id: frame_id.to_string(),
+                                frame_id: event_frame_id.to_string(),
                                 delta: text.to_string(),
                             },
                         );
@@ -1142,7 +1972,7 @@ async fn run_acp_turn_inner(
                     let _ = app.emit(
                         "acp-session-update",
                         serde_json::json!({
-                            "frameId": frame_id,
+                            "frameId": event_frame_id,
                             "kind": format!("{kind:?}"),
                             "payload": payload,
                         }),
@@ -1177,11 +2007,7 @@ async fn run_acp_turn_inner(
     }
     let mut persisted = Message::assistant(assistant);
     persisted.reasoning = (!reasoning.is_empty()).then_some(reasoning);
-    persisted.model_name = profiles(&state.store)
-        .await
-        .into_iter()
-        .find(|profile| profile.id == runtime.profile_id)
-        .map(|profile| profile.label);
+    persisted.model_name = Some(runtime.config_summary.lock().await.clone());
     state
         .store
         .append_message(frame_id, next_seq, &persisted)
@@ -1196,11 +2022,13 @@ async fn run_acp_turn_inner(
         &persisted.content.as_text(),
     )
     .await;
-    if !resources.is_empty() {
+    // A routed participant turn is persisted in its hidden child first; the
+    // caller rebinds and emits resources after it knows the mirrored parent seq.
+    if event_frame_id == frame_id && !resources.is_empty() {
         crate::emit_agent_event(
             app,
             AgentEvent::Resources {
-                frame_id: frame_id.to_string(),
+                frame_id: event_frame_id.to_string(),
                 seq: next_seq,
                 resources: resources.iter().map(Into::into).collect(),
             },
@@ -1250,6 +2078,16 @@ fn stop_reason(reason: AcpStopReason) -> &'static str {
     }
 }
 
+async fn visible_frame_id(state: &AppState, storage_frame_id: &str) -> String {
+    state
+        .store
+        .acp_conversation_parent_for_child(storage_frame_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| storage_frame_id.to_string())
+}
+
 #[tauri::command]
 pub(crate) async fn respond_acp_permission(
     state: State<'_, AppState>,
@@ -1264,6 +2102,7 @@ pub(crate) async fn respond_acp_permission(
         .get(&request_id)
         .cloned()
         .ok_or_else(|| "ACP permission request is no longer pending.".to_string())?;
+    let visible_frame_id = visible_frame_id(&state, &frame_id).await;
     let runtime = state
         .acp_sessions
         .lock()
@@ -1289,13 +2128,17 @@ pub(crate) async fn respond_acp_permission(
         .values()
         .any(|owner| owner == &frame_id);
     if !frame_has_permissions && !frame_has_asks {
-        state.awaiting_confirm.lock().unwrap().remove(&frame_id);
-        state.device_hub.resolve_needs_user(&frame_id);
+        state
+            .awaiting_confirm
+            .lock()
+            .unwrap()
+            .remove(&visible_frame_id);
+        state.device_hub.resolve_needs_user(&visible_frame_id);
     }
     let _ = app.emit(
         "permission-resolved",
         serde_json::json!({
-            "frameId": frame_id,
+            "frameId": visible_frame_id,
             "requestId": request_id,
         }),
     );
@@ -1325,6 +2168,7 @@ pub(crate) async fn respond_ask_user(
         .get(&request_id)
         .cloned()
         .ok_or_else(|| "This question is no longer pending.".to_string())?;
+    let visible_frame_id = visible_frame_id(&state, &frame_id).await;
     if !state
         .store
         .answer_ask_user_request(&request_id, &answer)
@@ -1348,14 +2192,18 @@ pub(crate) async fn respond_ask_user(
         .values()
         .any(|owner| owner == &frame_id);
     if !frame_has_asks && !frame_has_permissions {
-        state.awaiting_confirm.lock().unwrap().remove(&frame_id);
-        state.device_hub.resolve_needs_user(&frame_id);
+        state
+            .awaiting_confirm
+            .lock()
+            .unwrap()
+            .remove(&visible_frame_id);
+        state.device_hub.resolve_needs_user(&visible_frame_id);
     }
     let _ = app.emit_to(
         window.label(),
         "ask-user-resolved",
         serde_json::json!({
-            "frameId": frame_id,
+            "frameId": visible_frame_id,
             "requestId": request_id,
             "expired": false,
         }),
@@ -1396,6 +2244,11 @@ pub(crate) async fn set_acp_session_config(
         .set_config(runtime.session_id.clone(), config_id, value)
         .await
         .map_err(|error| error.to_string())?;
+    if let Some(state) = runtime.session_state.lock().await.as_mut() {
+        state.config_options = Some(options.clone());
+    }
+    *runtime.config_summary.lock().await =
+        configuration_summary(&runtime.profile_label, Some(&options));
     let value = serde_json::to_value(&options).map_err(|error| error.to_string())?;
     let _ = app.emit(
         "acp-session-state",
@@ -1442,6 +2295,7 @@ pub(crate) async fn set_acp_session_mode(
 }
 
 pub(crate) async fn cancel_frame(state: &AppState, frame_id: &str) {
+    let visible_frame_id = visible_frame_id(state, frame_id).await;
     if let Some(runtime) = state.acp_sessions.lock().await.remove(frame_id) {
         let _ = runtime.handle.cancel(runtime.session_id.clone());
         cancel_pending_permissions(state, frame_id, &runtime).await;
@@ -1461,11 +2315,16 @@ pub(crate) async fn cancel_frame(state: &AppState, frame_id: &str) {
         .lock()
         .await
         .retain(|_, owner| owner != frame_id);
-    state.awaiting_confirm.lock().unwrap().remove(frame_id);
-    state.device_hub.resolve_needs_user(frame_id);
+    state
+        .awaiting_confirm
+        .lock()
+        .unwrap()
+        .remove(&visible_frame_id);
+    state.device_hub.resolve_needs_user(&visible_frame_id);
 }
 
 pub(crate) async fn close_frame(state: &AppState, frame_id: &str) {
+    let visible_frame_id = visible_frame_id(state, frame_id).await;
     if let Some(runtime) = state.acp_sessions.lock().await.remove(frame_id) {
         let _ = runtime
             .handle
@@ -1487,11 +2346,16 @@ pub(crate) async fn close_frame(state: &AppState, frame_id: &str) {
         .lock()
         .await
         .retain(|_, owner| owner != frame_id);
-    state.awaiting_confirm.lock().unwrap().remove(frame_id);
-    state.device_hub.resolve_needs_user(frame_id);
+    state
+        .awaiting_confirm
+        .lock()
+        .unwrap()
+        .remove(&visible_frame_id);
+    state.device_hub.resolve_needs_user(&visible_frame_id);
 }
 
 async fn cancel_pending_permissions(state: &AppState, frame_id: &str, runtime: &AcpRuntime) {
+    let visible_frame_id = visible_frame_id(state, frame_id).await;
     let request_ids = {
         let mut pending = state.acp_permissions.lock().await;
         let request_ids = pending
@@ -1505,13 +2369,25 @@ async fn cancel_pending_permissions(state: &AppState, frame_id: &str, runtime: &
     for request_id in request_ids {
         let _ = runtime.handle.respond_permission(request_id, None);
     }
-    state.awaiting_confirm.lock().unwrap().remove(frame_id);
-    state.device_hub.resolve_needs_user(frame_id);
+    state
+        .awaiting_confirm
+        .lock()
+        .unwrap()
+        .remove(&visible_frame_id);
+    state.device_hub.resolve_needs_user(&visible_frame_id);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepared_acp_release_requires_an_idle_empty_frame() {
+        assert!(validate_prepared_acp_release(0, false).is_ok());
+        assert!(validate_prepared_acp_release(1, false).is_err());
+        assert!(validate_prepared_acp_release(-1, false).is_err());
+        assert!(validate_prepared_acp_release(0, true).is_err());
+    }
 
     #[test]
     fn profile_validation_preserves_argument_boundaries() {
@@ -1520,6 +2396,7 @@ mod tests {
             label: "Agent".into(),
             command: "agent binary".into(),
             args: vec!["--flag=value with spaces".into()],
+            config_defaults: vec![],
         };
         validate(&profile).unwrap();
         assert_eq!(launch_profile(&profile).args, profile.args);
@@ -1532,6 +2409,7 @@ mod tests {
             label: "Agent".into(),
             command: "agent".into(),
             args: vec!["one argument".into(), "two".into()],
+            config_defaults: vec![],
         };
         let mut changed = base.clone();
         changed.args = vec!["one".into(), "argument".into(), "two".into()];
@@ -1539,6 +2417,70 @@ mod tests {
         changed = base.clone();
         changed.command = "other-agent".into();
         assert_ne!(fingerprint(&base), fingerprint(&changed));
+        changed = base.clone();
+        changed.config_defaults = vec![AcpAgentConfigDefault {
+            config_id: "model".into(),
+            config_name: "Model".into(),
+            value: serde_json::json!({ "value": "smart" }),
+            value_label: "Smart".into(),
+            category: Some("model".into()),
+        }];
+        assert_eq!(
+            fingerprint(&base),
+            fingerprint(&changed),
+            "future-session defaults must not invalidate an existing binding"
+        );
+    }
+
+    #[test]
+    fn old_profiles_deserialize_without_defaults() {
+        let profile: AcpAgentProfile = serde_json::from_value(serde_json::json!({
+            "id": "agent",
+            "label": "Agent",
+            "command": "agent",
+            "args": []
+        }))
+        .unwrap();
+        assert!(profile.config_defaults.is_empty());
+    }
+
+    #[test]
+    fn configuration_summary_uses_agent_advertised_labels() {
+        let options: Vec<SessionConfigOption> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "reasoning_effort",
+                "name": "Reasoning effort",
+                "category": "thought_level",
+                "type": "select",
+                "currentValue": "high",
+                "options": [{"value": "high", "name": "High"}]
+            },
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "type": "select",
+                "currentValue": "opus",
+                "options": [{"value": "opus", "name": "Opus"}]
+            },
+            {
+                "id": "thinking",
+                "name": "Thinking",
+                "type": "boolean",
+                "currentValue": true
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            configuration_summary("Claude ACP", Some(&options)),
+            "Claude ACP · Opus · High · Thinking On"
+        );
+        let smart: SessionConfigOptionValue =
+            serde_json::from_value(serde_json::json!({ "value": "opus" })).unwrap();
+        let stale: SessionConfigOptionValue =
+            serde_json::from_value(serde_json::json!({ "value": "removed-model" })).unwrap();
+        assert!(option_accepts_value(&options[1], &smart));
+        assert!(!option_accepts_value(&options[1], &stale));
     }
 
     #[test]
@@ -1568,6 +2510,64 @@ mod tests {
     }
 
     #[test]
+    fn prepared_session_payload_exposes_config_before_a_prompt() {
+        let state = wisp_acp::AcpSessionState {
+            modes: Some(serde_json::json!({
+                "currentModeId": "agent",
+                "availableModes": [{"id": "agent", "name": "Agent"}],
+            })),
+            config_options: Some(vec![]),
+        };
+        let payload = acp_session_state_payload(
+            "frame-1",
+            Some(&state),
+            &["Saved model is unavailable.".into()],
+        );
+        assert_eq!(payload["frameId"], serde_json::json!("frame-1"));
+        assert_eq!(
+            payload["modes"]["currentModeId"],
+            serde_json::json!("agent")
+        );
+        assert_eq!(payload["configOptions"], serde_json::json!([]));
+        assert_eq!(
+            payload["presetWarnings"],
+            serde_json::json!(["Saved model is unavailable."])
+        );
+    }
+
+    #[test]
+    fn full_permission_prefers_one_shot_acp_allow() {
+        let request = AcpPermissionRequest {
+            request_id: "permission-1".into(),
+            session_id: "session-1".into(),
+            tool_call: serde_json::json!({}),
+            options: vec![
+                wisp_acp::AcpPermissionOption {
+                    id: "always".into(),
+                    name: "Always".into(),
+                    kind: AcpPermissionKind::AllowAlways,
+                },
+                wisp_acp::AcpPermissionOption {
+                    id: "once".into(),
+                    name: "Once".into(),
+                    kind: AcpPermissionKind::AllowOnce,
+                },
+            ],
+        };
+        assert_eq!(full_permission_option(&request).as_deref(), Some("once"));
+
+        let rejected_only = AcpPermissionRequest {
+            options: vec![wisp_acp::AcpPermissionOption {
+                id: "reject".into(),
+                name: "Reject".into(),
+                kind: AcpPermissionKind::RejectOnce,
+            }],
+            ..request
+        };
+        assert_eq!(full_permission_option(&rejected_only), None);
+    }
+
+    #[test]
     fn update_text_mapping_is_tolerant() {
         assert_eq!(
             text_from_payload(&serde_json::json!({"content":{"text":"a"}})),
@@ -1585,6 +2585,43 @@ mod tests {
         let json = serde_json::to_value(content).unwrap().to_string();
         assert!(json.contains("analyse this"));
         assert!(json.contains("bear-map"));
+    }
+
+    #[test]
+    fn shared_context_sends_only_unseen_other_participant_rows() {
+        let mut codex_reply = Message::assistant("Use a two-column hierarchy.");
+        codex_reply.model_name = Some("Codex".into());
+        let mut claude_reply = Message::assistant("Check the mobile collapse order.");
+        claude_reply.model_name = Some("Claude".into());
+        let messages = vec![
+            (1, Message::user("Design a homepage")),
+            (2, codex_reply),
+            (3, Message::user("Claude, review it")),
+            (4, claude_reply),
+        ];
+
+        let first = shared_conversation_delta(&messages, 0, &[], 24_000).unwrap();
+        assert!(first.contains("[msg:1] User: Design a homepage"));
+        assert!(first.contains("[msg:2] Codex: Use a two-column hierarchy."));
+        assert!(first.contains("[msg:4] Claude: Check the mobile collapse order."));
+
+        let codex_next = shared_conversation_delta(&messages, 1, &[(2, 2)], 24_000).unwrap();
+        assert!(!codex_next.contains("two-column hierarchy"));
+        assert!(codex_next.contains("[msg:3] User: Claude, review it"));
+        assert!(codex_next.contains("[msg:4] Claude: Check the mobile collapse order."));
+
+        assert!(shared_conversation_delta(&messages, 4, &[(2, 2)], 24_000).is_none());
+    }
+
+    #[test]
+    fn shared_context_tail_is_bounded() {
+        let messages = vec![
+            (1, Message::user("first message")),
+            (2, Message::assistant("second message")),
+        ];
+        let delta = shared_conversation_delta(&messages, 0, &[], 12).unwrap();
+        assert!(delta.contains("Earlier shared updates omitted"));
+        assert!(delta.ends_with("cond message"));
     }
 
     #[tokio::test]
@@ -1616,6 +2653,39 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(completed, "review complete");
+    }
+
+    #[tokio::test]
+    async fn session_setup_wait_is_bounded_and_cancellable() {
+        let timed_out = await_acp_session_setup_with_timeout(
+            std::future::pending::<Result<(), wisp_acp::AcpError>>(),
+            None,
+            Duration::from_millis(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(timed_out.contains("timed out"));
+        assert!(timed_out.contains("complete its sign-in"));
+
+        let cancel = AtomicBool::new(true);
+        let cancelled = await_acp_session_setup_with_timeout(
+            std::future::pending::<Result<(), wisp_acp::AcpError>>(),
+            Some(&cancel),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert!(cancelled.contains("cancelled"));
+
+        let completed = await_acp_session_setup_with_timeout(
+            async { Ok::<_, wisp_acp::AcpError>("ready") },
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(completed, "ready");
     }
 
     #[tokio::test]

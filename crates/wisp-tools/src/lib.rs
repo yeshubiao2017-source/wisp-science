@@ -20,11 +20,44 @@ pub mod shell;
 pub mod tool;
 pub mod write;
 
-pub use env::{Approval, ConfirmDecision, ImageData, ToolEnv, ToolEvent, ToolResult};
+pub use env::{
+    Approval, ConfirmDecision, ImageData, ToolControl, ToolEnv, ToolEvent, ToolResourceLease,
+    ToolResult,
+};
 pub use tool::Tool;
 
 use serde_json::Value;
+use std::collections::HashSet;
 use wisp_llm::ToolSchema;
+
+/// Where a schema in the model request comes from. This is intentionally a
+/// request-time view rather than tool metadata: deferred MCP tools collapse
+/// into the two dynamic search/dispatch schemas below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSchemaOrigin {
+    BuiltIn,
+    Dynamic,
+    Subagent,
+}
+
+const BUILT_IN_SCHEMA_NAMES: &[&str] = &[
+    "read",
+    "write",
+    "edit",
+    "search",
+    "grep",
+    "shell",
+    "view_image",
+    "update_plan",
+    "attempt_completion",
+    "list_skill_catalog",
+    "search_skills",
+    "use_skill",
+    "search_memory",
+    "append_memory",
+];
+
+const SUBAGENT_SCHEMA_NAMES: &[&str] = &["explore", "delegate_tasks", "get_delegated_result"];
 
 const SEARCH_MCP_TOOLS: &str = "search_mcp_tools";
 const USE_MCP_TOOL: &str = "use_mcp_tool";
@@ -122,21 +155,50 @@ impl Registry {
     }
 
     pub fn schemas(&self) -> Vec<ToolSchema> {
-        let mut schemas: Vec<_> = self
-            .tools
-            .iter()
-            .filter(|tool| !tool.defer_schema())
-            .map(|tool| tool.schema())
-            .collect();
+        self.schemas_with_origins().0
+    }
+
+    /// Return the exact schema list sent to the provider plus one aligned
+    /// origin per schema, so context accounting can explain the fixed payload
+    /// without rebuilding or guessing at it in the UI.
+    pub fn schemas_with_origins(&self) -> (Vec<ToolSchema>, Vec<ToolSchemaOrigin>) {
+        let mut schemas = Vec::new();
+        let mut origins = Vec::new();
+        for tool in self.tools.iter().filter(|tool| !tool.defer_schema()) {
+            schemas.push(tool.schema());
+            origins.push(if SUBAGENT_SCHEMA_NAMES.contains(&tool.name()) {
+                ToolSchemaOrigin::Subagent
+            } else if BUILT_IN_SCHEMA_NAMES.contains(&tool.name()) {
+                ToolSchemaOrigin::BuiltIn
+            } else {
+                ToolSchemaOrigin::Dynamic
+            });
+        }
         if self.tools.iter().any(|tool| tool.defer_schema()) {
             schemas.push(search_mcp_tools_schema());
+            origins.push(ToolSchemaOrigin::Dynamic);
             schemas.push(use_mcp_tool_schema());
+            origins.push(ToolSchemaOrigin::Dynamic);
         }
-        schemas
+        (schemas, origins)
     }
 
     pub fn names(&self) -> Vec<&str> {
         self.tools.iter().map(|t| t.name()).collect()
+    }
+
+    /// Every name the approval gate may see: registered tool targets plus
+    /// virtual schemas such as the deferred MCP search/dispatch gateway.
+    pub fn approval_names(&self) -> HashSet<String> {
+        self.tools
+            .iter()
+            .map(|tool| tool.name().to_string())
+            .chain(
+                self.schemas()
+                    .into_iter()
+                    .map(|schema| schema.function.name),
+            )
+            .collect()
     }
 
     pub fn get(&self, name: &str) -> Option<&dyn Tool> {
@@ -217,7 +279,8 @@ impl Registry {
                 .await
         {
             env.emit(ToolEvent::Result { ok: false }).await;
-            return ToolResult::fail(format!("tool '{SEARCH_MCP_TOOLS}' was denied by the user"));
+            return ToolResult::fail(format!("tool '{SEARCH_MCP_TOOLS}' was denied by the user"))
+                .stop_batch();
         }
         let result = self.search_mcp_tools(args);
         env.emit(ToolEvent::Result { ok: result.success }).await;
@@ -316,10 +379,19 @@ async fn run_registered_tool(tool: &dyn Tool, args: &Value, env: &dyn ToolEnv) -
     }
     // Per-tool approval gate. `Deny` blocks before the call card even shows;
     // `Ask` shows the card then routes through `confirm`; `Allow` runs as before.
-    let approval = match (env.approval_mode(name).await, tool.minimum_approval()) {
-        (env::Approval::Deny, _) => env::Approval::Deny,
-        (env::Approval::Ask, _) | (_, env::Approval::Ask) => env::Approval::Ask,
-        _ => env::Approval::Allow,
+    let host_approval = env.approval_mode(name).await;
+    let approval = if host_approval == env::Approval::Deny {
+        // An explicit block remains a hard policy even in Full Permission.
+        env::Approval::Deny
+    } else if env.approval_bypass() {
+        // Full Permission suppresses both host prompts and a tool's built-in
+        // minimum approval requirement. Plan mode already gated mutations
+        // above, before this branch.
+        env::Approval::Allow
+    } else if host_approval == env::Approval::Ask || tool.minimum_approval() == env::Approval::Ask {
+        env::Approval::Ask
+    } else {
+        env::Approval::Allow
     };
     if approval == env::Approval::Deny {
         return ToolResult::fail(format!("tool '{name}' is blocked by the approval policy"));
@@ -337,8 +409,15 @@ async fn run_registered_tool(tool: &dyn Tool, args: &Value, env: &dyn ToolEnv) -
     .await;
     if approval == env::Approval::Ask && !env.confirm(&format!("Run tool '{name}'?")).await {
         env.emit(ToolEvent::Result { ok: false }).await;
-        return ToolResult::fail(format!("tool '{name}' was denied by the user"));
+        return ToolResult::fail(format!("tool '{name}' was denied by the user")).stop_batch();
     }
+    let _resource_lease = match env.acquire_tool_resources(name, args).await {
+        Ok(lease) => lease,
+        Err(error) => {
+            env.emit(ToolEvent::Result { ok: false }).await;
+            return ToolResult::fail(error).stop_batch();
+        }
+    };
     tool.before(args, env).await;
     let result = tool.run(args, env).await;
     env.emit(ToolEvent::Result { ok: result.success }).await;
@@ -424,7 +503,18 @@ impl Tool for ViewImageTool {
             Ok(path) => path,
             Err(error) => return ToolResult::fail(format!("view_image error: {error}")),
         };
-        image::view_image(&path.to_string_lossy())
+        if image::needs_resize(&path).unwrap_or(false)
+            && !env
+                .confirm(&format!(
+                    "{}Resize large image for model input? The original file will not be changed: {}",
+                    image::RESIZE_CONFIRM_PREFIX,
+                    path.display()
+                ))
+                .await
+        {
+            return ToolResult::fail("view_image cancelled: image resize was not approved");
+        }
+        image::view_image_resized(&path.to_string_lossy())
     }
 }
 
@@ -434,7 +524,7 @@ mod approval_tests {
     use crate::env::{Approval, ToolEnv, ToolEvent};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     /// A tool that flips a flag when it actually runs, so we can assert whether
     /// the approval gate let it through.
@@ -523,6 +613,7 @@ mod approval_tests {
         root: PathBuf,
         mode: Approval,
         confirm_ok: bool,
+        bypass: bool,
     }
     #[async_trait::async_trait]
     impl ToolEnv for PolicyEnv {
@@ -535,12 +626,69 @@ mod approval_tests {
         async fn approval_mode(&self, _tool: &str) -> Approval {
             self.mode
         }
+        fn approval_bypass(&self) -> bool {
+            self.bypass
+        }
         async fn emit(&self, _event: ToolEvent) {}
     }
 
     struct EventEnv {
         root: PathBuf,
         events: Mutex<Vec<ToolEvent>>,
+    }
+
+    struct LeaseEnv {
+        root: PathBuf,
+        held: Arc<AtomicBool>,
+        released: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl ToolEnv for LeaseEnv {
+        fn project_root(&self) -> &Path {
+            &self.root
+        }
+        async fn confirm(&self, _message: &str) -> bool {
+            true
+        }
+        async fn acquire_tool_resources(
+            &self,
+            _tool: &str,
+            _args: &Value,
+        ) -> Result<Option<ToolResourceLease>, String> {
+            self.held.store(true, Ordering::SeqCst);
+            let held = self.held.clone();
+            let released = self.released.clone();
+            Ok(Some(ToolResourceLease::new(move || {
+                held.store(false, Ordering::SeqCst);
+                released.store(true, Ordering::SeqCst);
+            })))
+        }
+        async fn emit(&self, _event: ToolEvent) {}
+    }
+
+    struct LeaseAwareTool {
+        held: Arc<AtomicBool>,
+        before_ran: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for LeaseAwareTool {
+        fn name(&self) -> &str {
+            "lease_aware"
+        }
+        fn schema(&self) -> ToolSchema {
+            ToolSchema::new(self.name(), "test", serde_json::json!({}))
+        }
+        async fn before(&self, _args: &Value, _env: &dyn ToolEnv) {
+            assert!(self.held.load(Ordering::SeqCst));
+            self.before_ran.store(true, Ordering::SeqCst);
+        }
+        async fn run(&self, _args: &Value, _env: &dyn ToolEnv) -> ToolResult {
+            assert!(self.before_ran.load(Ordering::SeqCst));
+            assert!(self.held.load(Ordering::SeqCst));
+            ToolResult::ok("ran while leased")
+        }
     }
 
     #[async_trait::async_trait]
@@ -565,6 +713,7 @@ mod approval_tests {
             root: PathBuf::from("."),
             mode,
             confirm_ok,
+            bypass: false,
         };
         let res = reg.run("spy", &serde_json::json!({}), &env).await;
         (RAN.load(Ordering::SeqCst), res)
@@ -580,11 +729,46 @@ mod approval_tests {
             root: PathBuf::from("."),
             mode: Approval::Allow,
             confirm_ok: false,
+            bypass: false,
         };
         let result = registry
             .run("third_party", &serde_json::json!({}), &env)
             .await;
         assert!(!result.success);
+        assert_eq!(result.control, ToolControl::StopBatch);
+        assert!(!RAN.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn approval_bypass_skips_minimum_prompt_but_not_explicit_deny() {
+        static RAN: AtomicBool = AtomicBool::new(false);
+        let mut registry = Registry { tools: vec![] };
+        registry.add(Box::new(AskSpy(&RAN)));
+
+        RAN.store(false, Ordering::SeqCst);
+        let bypass = PolicyEnv {
+            root: PathBuf::from("."),
+            mode: Approval::Allow,
+            confirm_ok: false,
+            bypass: true,
+        };
+        let allowed = registry
+            .run("third_party", &serde_json::json!({}), &bypass)
+            .await;
+        assert!(allowed.success);
+        assert!(RAN.load(Ordering::SeqCst));
+
+        RAN.store(false, Ordering::SeqCst);
+        let denied = PolicyEnv {
+            root: PathBuf::from("."),
+            mode: Approval::Deny,
+            confirm_ok: true,
+            bypass: true,
+        };
+        let blocked = registry
+            .run("third_party", &serde_json::json!({}), &denied)
+            .await;
+        assert!(!blocked.success);
         assert!(!RAN.load(Ordering::SeqCst));
     }
 
@@ -593,15 +777,42 @@ mod approval_tests {
         // Deny: never runs, fails.
         let (ran, res) = run_with(Approval::Deny, true).await;
         assert!(!ran && !res.success, "deny must block the tool");
+        assert_eq!(res.control, ToolControl::Continue);
         // Ask + confirm no: never runs, fails.
         let (ran, res) = run_with(Approval::Ask, false).await;
         assert!(!ran && !res.success, "ask+deny must block the tool");
+        assert_eq!(res.control, ToolControl::StopBatch);
         // Ask + confirm yes: runs.
         let (ran, res) = run_with(Approval::Ask, true).await;
         assert!(ran && res.success, "ask+approve must run the tool");
         // Allow: runs without asking.
         let (ran, res) = run_with(Approval::Allow, false).await;
         assert!(ran && res.success, "allow must run the tool");
+    }
+
+    #[tokio::test]
+    async fn resource_lease_covers_before_and_run_then_releases() {
+        let held = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let before_ran = Arc::new(AtomicBool::new(false));
+        let mut registry = Registry { tools: vec![] };
+        registry.add(Box::new(LeaseAwareTool {
+            held: held.clone(),
+            before_ran,
+        }));
+        let env = LeaseEnv {
+            root: PathBuf::from("."),
+            held: held.clone(),
+            released: released.clone(),
+        };
+
+        let result = registry
+            .run("lease_aware", &serde_json::json!({}), &env)
+            .await;
+
+        assert!(result.success, "{}", result.content);
+        assert!(!held.load(Ordering::SeqCst));
+        assert!(released.load(Ordering::SeqCst));
     }
 
     struct PlanEnv {
@@ -723,14 +934,39 @@ mod approval_tests {
         reg.add(Box::new(SpyTool(&SPY_FOR_SCHEMA_TEST)));
         reg.add(Box::new(DeferredTool));
 
-        let names: Vec<_> = reg
-            .schemas()
+        let (schemas, origins) = reg.schemas_with_origins();
+        let names: Vec<_> = schemas
             .into_iter()
             .map(|schema| schema.function.name)
             .collect();
 
         assert_eq!(names, ["spy", SEARCH_MCP_TOOLS, USE_MCP_TOOL]);
+        assert_eq!(origins, vec![ToolSchemaOrigin::Dynamic; 3]);
         assert!(!names.contains(&"pubmed_search_articles".to_string()));
+    }
+
+    #[test]
+    fn built_in_schemas_are_marked_for_context_accounting() {
+        let (_, origins) = Registry::builtins().schemas_with_origins();
+        assert!(!origins.is_empty());
+        assert!(origins
+            .iter()
+            .all(|origin| *origin == ToolSchemaOrigin::BuiltIn));
+    }
+
+    #[test]
+    fn deferred_gateway_and_target_names_share_one_approval_set() {
+        let mut registry = Registry { tools: vec![] };
+        registry.add(Box::new(DeferredTool));
+
+        assert_eq!(
+            registry.approval_names(),
+            HashSet::from([
+                "pubmed_search_articles".to_string(),
+                SEARCH_MCP_TOOLS.to_string(),
+                USE_MCP_TOOL.to_string(),
+            ])
+        );
     }
 
     static SPY_FOR_SCHEMA_TEST: AtomicBool = AtomicBool::new(false);

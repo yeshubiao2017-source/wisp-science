@@ -55,6 +55,7 @@ pub(crate) struct NormalizedPluginManifest {
 
 #[derive(Debug)]
 pub(crate) struct PluginMcpLaunch {
+    pub plugin_id: String,
     pub connector_id: String,
     pub display_name: String,
     pub command: PathBuf,
@@ -62,6 +63,12 @@ pub(crate) struct PluginMcpLaunch {
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
     pub install_root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PluginRuntimeError {
+    pub plugin_id: String,
+    pub message: String,
 }
 
 impl NormalizedPluginManifest {
@@ -134,6 +141,14 @@ struct PreparedPlugin {
     source_uri: String,
     trust_state: String,
     staging_root: PathBuf,
+}
+
+#[derive(Debug)]
+struct PluginFileCommit {
+    plugin_root: PathBuf,
+    previous_root: Option<PathBuf>,
+    staging_root: PathBuf,
+    installation: wisp_store::PluginInstallation,
 }
 
 fn validate_plugin_id(value: &str) -> Result<(), String> {
@@ -462,64 +477,76 @@ fn validate_plugin_url(value: &str) -> Result<url::Url, String> {
     Ok(parsed)
 }
 
-fn extract_zip(archive_path: &Path, destination: &Path) -> Result<(), String> {
-    let file = File::open(archive_path).map_err(|error| format!("open plugin ZIP: {error}"))?;
+pub(crate) fn extract_zip(archive_path: &Path, destination: &Path) -> Result<(), String> {
+    let metadata =
+        std::fs::metadata(archive_path).map_err(|error| format!("stat ZIP archive: {error}"))?;
+    if metadata.len() > MAX_ARCHIVE_BYTES {
+        return Err(format!(
+            "ZIP archive exceeds {} MiB",
+            MAX_ARCHIVE_BYTES / 1024 / 1024
+        ));
+    }
+    let file = File::open(archive_path).map_err(|error| format!("open ZIP archive: {error}"))?;
     let mut archive =
-        zip::ZipArchive::new(file).map_err(|error| format!("read plugin ZIP: {error}"))?;
+        zip::ZipArchive::new(file).map_err(|error| format!("read ZIP archive: {error}"))?;
     if archive.len() > MAX_FILES {
-        return Err(format!("plugin ZIP contains more than {MAX_FILES} entries"));
+        return Err(format!(
+            "ZIP archive contains more than {MAX_FILES} entries"
+        ));
     }
     let mut seen = HashSet::new();
     let mut expanded = 0u64;
     for index in 0..archive.len() {
         let mut entry = archive
             .by_index(index)
-            .map_err(|error| format!("read plugin ZIP entry: {error}"))?;
+            .map_err(|error| format!("read ZIP archive entry: {error}"))?;
         let Some(enclosed) = entry.enclosed_name() else {
             return Err(format!(
-                "plugin ZIP entry '{}' escapes the package",
+                "ZIP archive entry '{}' escapes the package",
                 entry.name()
             ));
         };
         let normalized = enclosed.to_string_lossy().replace('\\', "/");
         if normalized.is_empty() || normalized.len() > MAX_PATH_BYTES {
-            return Err("plugin ZIP contains an empty or overly long path".into());
+            return Err("ZIP archive contains an empty or overly long path".into());
         }
         if !seen.insert(normalized.clone()) {
-            return Err(format!("plugin ZIP contains duplicate path '{normalized}'"));
+            return Err(format!(
+                "ZIP archive contains duplicate path '{normalized}'"
+            ));
         }
         if entry
             .unix_mode()
             .is_some_and(|mode| mode & 0o170000 == 0o120000)
         {
-            return Err(format!("plugin ZIP contains symbolic link '{normalized}'"));
+            return Err(format!("ZIP archive contains symbolic link '{normalized}'"));
         }
         let size = entry.size();
         if size > MAX_FILE_BYTES {
-            return Err(format!("plugin ZIP entry '{normalized}' is too large"));
+            return Err(format!("ZIP archive entry '{normalized}' is too large"));
         }
         expanded = expanded.saturating_add(size);
         if expanded > MAX_EXPANDED_BYTES {
-            return Err("plugin ZIP expanded size exceeds safety limit".into());
+            return Err("ZIP archive expanded size exceeds safety limit".into());
         }
         let output = destination.join(&enclosed);
         if entry.is_dir() {
             std::fs::create_dir_all(&output)
-                .map_err(|error| format!("create plugin directory: {error}"))?;
+                .map_err(|error| format!("create ZIP archive directory: {error}"))?;
             continue;
         }
         let parent = output
             .parent()
-            .ok_or_else(|| "plugin ZIP entry has no parent".to_string())?;
+            .ok_or_else(|| "ZIP archive entry has no parent".to_string())?;
         std::fs::create_dir_all(parent)
-            .map_err(|error| format!("create plugin directory: {error}"))?;
+            .map_err(|error| format!("create ZIP archive directory: {error}"))?;
         let mut target = File::create(&output)
-            .map_err(|error| format!("create plugin file '{}': {error}", output.display()))?;
+            .map_err(|error| format!("create extracted file '{}': {error}", output.display()))?;
         std::io::copy(&mut entry, &mut target)
-            .map_err(|error| format!("extract plugin file '{}': {error}", output.display()))?;
+            .map_err(|error| format!("extract ZIP file '{}': {error}", output.display()))?;
         target
             .flush()
-            .map_err(|error| format!("flush plugin file '{}': {error}", output.display()))?;
+            .map_err(|error| format!("flush extracted file '{}': {error}", output.display()))?;
     }
     Ok(())
 }
@@ -628,24 +655,9 @@ fn prepare_plugin(
 fn install_prepared(
     prepared: &PreparedPlugin,
     app_data: &Path,
-) -> Result<(PathBuf, wisp_store::PluginInstallation), String> {
-    let install_root = app_data
-        .join("plugins")
-        .join(&prepared.manifest.id)
-        .join(&prepared.manifest.version);
-    if install_root.exists() {
-        return Err(format!(
-            "plugin '{} {}' is already installed",
-            prepared.manifest.id, prepared.manifest.version
-        ));
-    }
-    let parent = install_root
-        .parent()
-        .ok_or_else(|| "plugin install directory has no parent".to_string())?;
-    std::fs::create_dir_all(parent)
-        .map_err(|error| format!("create plugin install directory: {error}"))?;
-    std::fs::rename(&prepared.package_root, &install_root)
-        .map_err(|error| format!("commit plugin installation: {error}"))?;
+) -> Result<PluginFileCommit, String> {
+    let plugin_root = app_data.join("plugins").join(&prepared.manifest.id);
+    let install_root = plugin_root.join(&prepared.manifest.version);
     let now = chrono::Utc::now().timestamp();
     let installation = wisp_store::PluginInstallation {
         plugin_id: prepared.manifest.id.clone(),
@@ -663,7 +675,53 @@ fn install_prepared(
         installed_at: now,
         updated_at: now,
     };
-    Ok((install_root, installation))
+    let previous_root = if plugin_root.exists() {
+        let previous_root = prepared.staging_root.join("previous");
+        if let Err(error) = std::fs::rename(&plugin_root, &previous_root) {
+            let _ = std::fs::remove_dir_all(&prepared.staging_root);
+            return Err(format!("prepare plugin replacement: {error}"));
+        }
+        Some(previous_root)
+    } else {
+        None
+    };
+    let commit = (|| {
+        std::fs::create_dir_all(&plugin_root)
+            .map_err(|error| format!("create plugin install directory: {error}"))?;
+        std::fs::rename(&prepared.package_root, &install_root)
+            .map_err(|error| format!("commit plugin installation: {error}"))
+    })();
+    if let Err(error) = commit {
+        let rollback = restore_plugin_files(&plugin_root, previous_root.as_deref());
+        return Err(match rollback {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&prepared.staging_root);
+                error
+            }
+            Err(rollback_error) => format!(
+                "{error}; restore previous plugin: {rollback_error}. Recovery files remain at '{}'",
+                prepared.staging_root.display()
+            ),
+        });
+    }
+    Ok(PluginFileCommit {
+        plugin_root,
+        previous_root,
+        staging_root: prepared.staging_root.clone(),
+        installation,
+    })
+}
+
+fn restore_plugin_files(plugin_root: &Path, previous_root: Option<&Path>) -> Result<(), String> {
+    if plugin_root.exists() {
+        std::fs::remove_dir_all(plugin_root)
+            .map_err(|error| format!("remove replacement files: {error}"))?;
+    }
+    if let Some(previous_root) = previous_root.filter(|path| path.exists()) {
+        std::fs::rename(previous_root, plugin_root)
+            .map_err(|error| format!("restore previous files: {error}"))?;
+    }
+    Ok(())
 }
 
 fn plugin_view(
@@ -723,6 +781,17 @@ fn plugin_view(
         runtime_status,
         runtime_errors,
     })
+}
+
+fn apply_observed_runtime_errors(view: &mut PluginView, errors: &[String]) {
+    for error in errors {
+        if !view.runtime_errors.contains(error) {
+            view.runtime_errors.push(error.clone());
+        }
+    }
+    if !view.runtime_errors.is_empty() {
+        view.runtime_status = "unavailable".into();
+    }
 }
 
 pub(crate) async fn enabled_plugin_manifests(
@@ -810,6 +879,7 @@ fn plugin_mcp_launch(
         install_root.clone()
     };
     Ok(PluginMcpLaunch {
+        plugin_id: manifest.id.clone(),
         connector_id: format!("plugin:{}:{}", manifest.id, server.id),
         display_name: format!("{} / {}", manifest.display_name, server.id),
         command,
@@ -823,17 +893,20 @@ fn plugin_mcp_launch(
 pub(crate) async fn enabled_plugin_mcp_launches(
     store: &wisp_store::Store,
     project_id: &str,
-) -> (Vec<PluginMcpLaunch>, Vec<String>) {
+) -> (Vec<PluginMcpLaunch>, Vec<PluginRuntimeError>) {
     let mut launches = Vec::new();
     let mut errors = Vec::new();
     for (installation, manifest) in enabled_plugin_manifests(store, project_id).await {
         for server in &manifest.mcp_servers {
             match plugin_mcp_launch(&installation, &manifest, server) {
                 Ok(launch) => launches.push(launch),
-                Err(error) => errors.push(format!(
-                    "Plugin '{}' MCP '{}': {error}",
-                    manifest.display_name, server.id
-                )),
+                Err(error) => errors.push(PluginRuntimeError {
+                    plugin_id: manifest.id.clone(),
+                    message: format!(
+                        "Plugin '{}' MCP '{}': {error}",
+                        manifest.display_name, server.id
+                    ),
+                }),
             }
         }
     }
@@ -856,6 +929,13 @@ pub(super) async fn list_plugins(
         .filter(|binding| binding.enabled)
         .map(|binding| (binding.plugin_id, binding.version))
         .collect();
+    let observed_errors = state
+        .plugin_runtime_errors
+        .lock()
+        .unwrap()
+        .get(&project.id)
+        .cloned()
+        .unwrap_or_default();
     state
         .store
         .list_plugin_installations()
@@ -865,7 +945,19 @@ pub(super) async fn list_plugins(
         .map(|installation| {
             let is_enabled =
                 enabled.contains(&(installation.plugin_id.clone(), installation.version.clone()));
-            plugin_view(installation, is_enabled)
+            let plugin_id = installation.plugin_id.clone();
+            plugin_view(installation, is_enabled).map(|mut view| {
+                if is_enabled {
+                    apply_observed_runtime_errors(
+                        &mut view,
+                        observed_errors
+                            .get(&plugin_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                    );
+                }
+                view
+            })
         })
         .collect()
 }
@@ -914,21 +1006,38 @@ async fn install_plugin_path(
     })
     .await
     .map_err(|error| format!("plugin installer task failed: {error}"))??;
+    clear_idle_agents(state).await;
     let app_data = state.app_data.clone();
     let prepared_for_commit = prepared;
-    let (install_root, installation, staging_root) = tokio::task::spawn_blocking(move || {
-        let (install_root, installation) = install_prepared(&prepared_for_commit, &app_data)?;
-        Ok::<_, String>((install_root, installation, prepared_for_commit.staging_root))
-    })
-    .await
-    .map_err(|error| format!("plugin commit task failed: {error}"))??;
-    if let Err(error) = state.store.upsert_plugin_installation(&installation).await {
-        let _ = tokio::fs::remove_dir_all(&install_root).await;
-        let _ = tokio::fs::remove_dir_all(&staging_root).await;
-        return Err(format!("save plugin installation: {error}"));
+    let commit =
+        tokio::task::spawn_blocking(move || install_prepared(&prepared_for_commit, &app_data))
+            .await
+            .map_err(|error| format!("plugin commit task failed: {error}"))??;
+    if let Err(error) = state
+        .store
+        .replace_plugin_installation(&commit.installation)
+        .await
+    {
+        let recovery_root = commit.staging_root.clone();
+        let rollback = tokio::task::spawn_blocking(move || {
+            let result = restore_plugin_files(&commit.plugin_root, commit.previous_root.as_deref());
+            if result.is_ok() {
+                let _ = std::fs::remove_dir_all(&commit.staging_root);
+            }
+            result
+        })
+        .await
+        .map_err(|join_error| format!("plugin rollback task failed: {join_error}"))?;
+        return Err(match rollback {
+            Ok(()) => format!("save plugin installation: {error}"),
+            Err(rollback_error) => format!(
+                "save plugin installation: {error}; {rollback_error}. Recovery files remain at '{}'",
+                recovery_root.display()
+            ),
+        });
     }
-    let _ = tokio::fs::remove_dir_all(&staging_root).await;
-    plugin_view(installation, false)
+    let _ = tokio::fs::remove_dir_all(&commit.staging_root).await;
+    plugin_view(commit.installation, false)
 }
 
 #[tauri::command]
@@ -1062,6 +1171,13 @@ pub(super) async fn set_plugin_enabled(
             .await
             .map_err(|error| error.to_string())?;
     }
+    state
+        .plugin_runtime_errors
+        .lock()
+        .unwrap()
+        .entry(project.id.clone())
+        .or_default()
+        .remove(&plugin_id);
     clear_idle_agents(&state).await;
     Ok(())
 }
@@ -1122,6 +1238,9 @@ pub(super) async fn remove_plugin(
     }
     if let Some(parent) = installed_root.parent() {
         let _ = tokio::fs::remove_dir(parent).await;
+    }
+    for errors in state.plugin_runtime_errors.lock().unwrap().values_mut() {
+        errors.remove(&plugin_id);
     }
     Ok(())
 }
@@ -1258,6 +1377,41 @@ mod tests {
     }
 
     #[test]
+    fn plugin_view_includes_errors_observed_during_new_session_startup() {
+        let root =
+            std::env::temp_dir().join(format!("wisp-plugin-observed-{}", uuid::Uuid::new_v4()));
+        fixture(&root);
+        let manifest = parse_manifest(&root).unwrap();
+        let installation = wisp_store::PluginInstallation {
+            plugin_id: manifest.id.clone(),
+            version: manifest.version.clone(),
+            display_name: manifest.display_name.clone(),
+            description: manifest.description.clone(),
+            author: manifest.author.clone(),
+            license: manifest.license.clone(),
+            source_uri: root.to_string_lossy().to_string(),
+            install_root: root.to_string_lossy().to_string(),
+            archive_sha256: "a".repeat(64),
+            manifest_json: serde_json::to_string(&manifest).unwrap(),
+            trust_state: "checksum_verified".into(),
+            installed_at: 0,
+            updated_at: 0,
+        };
+        let mut view = plugin_view(installation, true).unwrap();
+        assert_eq!(view.runtime_status, "ready");
+
+        apply_observed_runtime_errors(
+            &mut view,
+            &["Plugin 'Motif' MCP 'motif': process exited during tools/list".into()],
+        );
+
+        assert_eq!(view.runtime_status, "unavailable");
+        assert_eq!(view.runtime_errors.len(), 1);
+        assert!(view.runtime_errors[0].contains("tools/list"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn plugin_launch_expands_a_spawnable_canonical_root() {
         let root =
             std::env::temp_dir().join(format!("wisp-plugin-launch-{}", uuid::Uuid::new_v4()));
@@ -1283,11 +1437,71 @@ mod tests {
 
         let launch = plugin_mcp_launch(&installation, &manifest, &manifest.mcp_servers[0]).unwrap();
         let expected_root = dunce::canonicalize(&root).unwrap();
+        assert_eq!(launch.plugin_id, "motif");
         assert_eq!(launch.install_root, expected_root);
         assert_eq!(
             PathBuf::from(&launch.args[0]),
             expected_root.join("server/server.mjs")
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn same_id_install_replaces_files_and_can_roll_back() {
+        let root =
+            std::env::temp_dir().join(format!("wisp-plugin-replace-{}", uuid::Uuid::new_v4()));
+        let app_data = root.join("app-data");
+        let first_source = root.join("first");
+        fixture(&first_source);
+        std::fs::write(first_source.join("server/server.mjs"), "// first").unwrap();
+        let first = prepare_plugin(
+            &first_source,
+            None,
+            &app_data,
+            first_source.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let first_commit = install_prepared(&first, &app_data).unwrap();
+        let first_root = PathBuf::from(&first_commit.installation.install_root);
+        assert_eq!(
+            std::fs::read_to_string(first_root.join("server/server.mjs")).unwrap(),
+            "// first"
+        );
+        std::fs::remove_dir_all(&first_commit.staging_root).unwrap();
+
+        let second_source = root.join("second");
+        fixture(&second_source);
+        std::fs::write(
+            second_source.join(".claude-plugin/plugin.json"),
+            r#"{"name":"motif","displayName":"Motif","version":"0.3.0","description":"Workbench","author":{"name":"Test"},"license":"MIT"}"#,
+        )
+        .unwrap();
+        std::fs::write(second_source.join("server/server.mjs"), "// second").unwrap();
+        let second = prepare_plugin(
+            &second_source,
+            None,
+            &app_data,
+            second_source.to_string_lossy().to_string(),
+        )
+        .unwrap();
+        let second_commit = install_prepared(&second, &app_data).unwrap();
+        let second_root = PathBuf::from(&second_commit.installation.install_root);
+        assert!(!first_root.exists());
+        assert_eq!(
+            std::fs::read_to_string(second_root.join("server/server.mjs")).unwrap(),
+            "// second"
+        );
+
+        restore_plugin_files(
+            &second_commit.plugin_root,
+            second_commit.previous_root.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(first_root.join("server/server.mjs")).unwrap(),
+            "// first"
+        );
+        assert!(!second_root.exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1316,7 +1530,7 @@ mod tests {
         .unwrap();
         assert_eq!(prepared.manifest.id, "motif-for-claude-science");
         assert_eq!(prepared.trust_state, "checksum_verified");
-        let (_, installation) = install_prepared(&prepared, &app_data).unwrap();
+        let installation = install_prepared(&prepared, &app_data).unwrap().installation;
 
         let store = wisp_store::Store::open(&app_data.join("wisp.sqlite"))
             .await
@@ -1326,7 +1540,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .upsert_plugin_installation(&installation)
+            .replace_plugin_installation(&installation)
             .await
             .unwrap();
         store

@@ -9,6 +9,7 @@ fn show_clickable_notification(
     title: String,
     body: String,
     target: Option<serde_json::Value>,
+    focus_fallback_armed: bool,
 ) -> Result<(), String> {
     use tauri_winrt_notification::Toast;
 
@@ -27,7 +28,7 @@ fn show_clickable_notification(
         .on_activated(move |_| {
             // The native callback identifies the notification exactly, so it
             // takes precedence over the latest-session focus fallback.
-            if claim_notify_activation(&callback_label, target.is_some()) {
+            if !focus_fallback_armed || claim_notify_activation(&callback_label, target.is_some()) {
                 desktop_lifecycle::activate_workspace_window(
                     &callback_app,
                     &callback_label,
@@ -47,6 +48,7 @@ fn show_clickable_notification(
     title: String,
     body: String,
     target: Option<serde_json::Value>,
+    focus_fallback_armed: bool,
 ) -> Result<(), String> {
     let application = if tauri::is_dev() {
         "com.apple.Terminal".to_string()
@@ -65,7 +67,8 @@ fn show_clickable_notification(
             .wait_for_click(true);
         match notification.send() {
             Ok(mac_notification_sys::NotificationResponse::Click) => {
-                if claim_notify_activation(&window_label, target.is_some()) {
+                if !focus_fallback_armed || claim_notify_activation(&window_label, target.is_some())
+                {
                     desktop_lifecycle::activate_workspace_window(&app, &window_label, target);
                 }
             }
@@ -85,6 +88,7 @@ fn show_clickable_notification(
     title: String,
     body: String,
     _target: Option<serde_json::Value>,
+    _focus_fallback_armed: bool,
 ) -> Result<(), String> {
     use tauri_plugin_notification::NotificationExt;
     app.notification()
@@ -111,28 +115,31 @@ pub(super) async fn notify_user(
         return Ok(());
     }
     // The done/attention agent events are broadcast to every window, so every
-    // window calls this command for every session. Only the window whose active
-    // project owns the session may notify and arm click-to-open — otherwise
-    // each unrelated window queues this session and navigates to it on its next
-    // focus, hijacking windows that were viewing other sessions, and N windows
-    // show N duplicate notifications.
+    // window calls this command for every session. Select one exact owner,
+    // rather than only checking the project: two windows may legitimately show
+    // different conversations from the same project.
     let project_id = state
         .store
         .frame_project_id(&session_id)
         .await
         .ok()
         .flatten();
-    if let Some(project_id) = &project_id {
-        if state.active(window.label()).id != *project_id {
-            return Ok(());
-        }
+    let Some(selection) = state.preferred_notification_window(&session_id, project_id.as_deref())
+    else {
+        return Ok(());
+    };
+    if selection.label != window.label() {
+        return Ok(());
     }
-    // Arm click-to-open before showing: on this window's next focus it jumps to
-    // the session. Skipped if the session's project can't be resolved (the
-    // notification still shows, just without navigation).
+    // Keep the taskbar/Dock focus fallback only when this window still belongs
+    // to the session's project. A foreign-project fallback may show the native
+    // notification, but ordinary focus must not replace its current project;
+    // an explicit notification click can still navigate there.
     let target = project_id
         .map(|project_id| serde_json::json!({ "projectId": project_id, "sessionId": session_id }));
-    if let Some(target) = &target {
+    let focus_fallback_armed = selection.arm_focus_navigation && target.is_some();
+    if focus_fallback_armed {
+        let target = target.as_ref().expect("target checked above");
         pending_notify_targets()
             .lock()
             .unwrap()
@@ -144,6 +151,7 @@ pub(super) async fn notify_user(
         title,
         body,
         target,
+        focus_fallback_armed,
     )
 }
 
@@ -152,6 +160,19 @@ pub(super) async fn pick_directory(app: AppHandle) -> Result<Option<String>, Str
     use tauri_plugin_dialog::DialogExt;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    let picked = rx.await.map_err(|e| format!("{e}"))?;
+    Ok(picked.map(|fp| fp.to_string()))
+}
+
+/// Pick a local interpreter executable (python / Rscript) via the native open
+/// dialog. Returns the picked path, or `None` if the user cancelled.
+#[tauri::command]
+pub(super) async fn pick_executable_file(app: AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_file(move |p| {
         let _ = tx.send(p);
     });
     let picked = rx.await.map_err(|e| format!("{e}"))?;
@@ -294,16 +315,50 @@ pub(super) async fn get_capabilities(
     window: tauri::WebviewWindow,
 ) -> Result<Capabilities, String> {
     let ap = state.active(window.label());
-    let project = build_project_info(&state, window.label()).await;
     let tags = load_skill_tags(&state.store).await;
-    let enabled = effective_enabled_skill_names(&state.store, &ap).await;
-    let skills = skill_infos(&ap.skills, &tags, enabled.as_ref());
+    let (catalog, enabled) = project_skill_catalog(&state.store, &ap).await;
+    let skills = skill_infos(&catalog, &tags, enabled.as_ref());
+    let skill_counts = capability_skill_counts(&skills);
+    let mcp_counts = capability_mcp_counts(&state.store, &ap).await;
+    let mut project = build_project_info(&state, window.label()).await;
+    project.skill_count = skill_counts.total();
+    project.mcp_server_count = mcp_counts.total();
     Ok(Capabilities {
         skills,
         mcp_servers: list_mcp_servers(&ap.root),
         memory_files: list_memory_files(&ap.memory),
         project,
+        skill_counts,
+        mcp_counts,
     })
+}
+
+pub(super) fn capability_skill_counts(skills: &[SkillInfo]) -> CapabilitySourceCounts {
+    let mut counts = CapabilitySourceCounts::default();
+    for skill in skills.iter().filter(|skill| skill.enabled) {
+        if skill.scope == SkillSource::Bundled.as_str() {
+            counts.bundled += 1;
+        } else {
+            counts.project += 1;
+        }
+    }
+    counts
+}
+
+async fn capability_mcp_counts(store: &Store, project: &ActiveProject) -> CapabilitySourceCounts {
+    let custom = load_mcp_connections(store)
+        .await
+        .into_iter()
+        .filter(|connection| connection.enabled)
+        .count();
+    let (plugin_launches, plugin_errors) =
+        plugins::enabled_plugin_mcp_launches(store, &project.id).await;
+    CapabilitySourceCounts {
+        bundled: list_mcp_servers(&project.root).len(),
+        // Invalid plugin launch configurations are still configured project
+        // MCP services and remain visible as unavailable in Settings.
+        project: custom + plugin_launches.len() + plugin_errors.len(),
+    }
 }
 
 #[tauri::command]
@@ -336,7 +391,11 @@ pub(super) fn initial_bootstrap(workspace: &std::path::Path, skills: usize) -> B
         sci_ok: wisp_runtime::PythonEnv::find_sci().is_some(),
         pixi_ok: wisp_runtime::PythonEnv::find_pixi().is_some(),
         app_version: env!("CARGO_PKG_VERSION").into(),
+        os: std::env::consts::OS.into(),
+        arch: std::env::consts::ARCH.into(),
         workspace: workspace.to_string_lossy().into_owned(),
+        // Filled in on read: the launch is not over yet at this point.
+        startup: String::new(),
         errors: vec![],
     };
     if status.skills_loaded == 0 {
@@ -405,13 +464,21 @@ pub(super) fn start_python_bootstrap(app: &tauri::AppHandle) {
             finish_python_bootstrap(&mut status, result);
             status.clone()
         };
-        let _ = handle.emit("bootstrap-status", status);
+        let _ = handle.emit("bootstrap-status", with_startup_report(status));
     });
+}
+
+/// Stamp the current launch timings onto a status snapshot. They are collected
+/// while the app boots, so they are attached when the status is read rather
+/// than when it is built.
+fn with_startup_report(mut status: BootstrapStatus) -> BootstrapStatus {
+    status.startup = crate::startup_report_summary();
+    status
 }
 
 #[tauri::command]
 pub(super) fn get_bootstrap_status(state: State<'_, AppState>) -> BootstrapStatus {
-    state.bootstrap.lock().unwrap().clone()
+    with_startup_report(state.bootstrap.lock().unwrap().clone())
 }
 
 #[tauri::command]
@@ -438,29 +505,6 @@ pub(super) fn reveal_in_file_manager(
     app.opener()
         .reveal_item_in_dir(&real)
         .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub(super) async fn check_for_updates() -> Result<UpdateCheck, String> {
-    const LATEST_RELEASE_API: &str =
-        "https://api.github.com/repos/xuzhougeng/wisp-science/releases/latest";
-
-    let release = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(8))
-        .build()
-        .map_err(|error| format!("Failed to create update client: {error}"))?
-        .get(LATEST_RELEASE_API)
-        .header(reqwest::header::USER_AGENT, "wisp-science-update-check")
-        .send()
-        .await
-        .map_err(|error| format!("Failed to check GitHub Releases: {error}"))?
-        .error_for_status()
-        .map_err(|error| format!("GitHub Releases returned an error: {error}"))?
-        .json::<GithubRelease>()
-        .await
-        .map_err(|error| format!("Invalid response from GitHub Releases: {error}"))?;
-
-    update_check_from_release(env!("CARGO_PKG_VERSION"), release)
 }
 
 #[tauri::command]

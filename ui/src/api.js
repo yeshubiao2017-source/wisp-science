@@ -66,6 +66,16 @@ export async function invoke_timeout(cmd, args, timeoutMs) {
   }
 }
 
+export async function download_app_update(callback) {
+  const core = tauriCore();
+  if (!core?.Channel) {
+    throw missingBridgeError("download_update");
+  }
+  const onEvent = new core.Channel();
+  onEvent.onmessage = callback;
+  return core.invoke("download_update", { onEvent });
+}
+
 function fileToBase64(file) {
   // Keep in sync with MAX_UPLOAD_BYTES in src-tauri/src/artifact_commands.rs.
   const maxBytes = 100 * 1024 * 1024;
@@ -244,6 +254,19 @@ export async function listen(event, cb) {
     return () => {};
   }
   return bus.listen(event, (e) => cb(e.payload));
+}
+
+// Register navigation events against this exact native window. The top-level
+// event.listen API uses an application-wide target, so every open project
+// window would otherwise receive an emit_to("proj-*", "open-session", ...)
+// event and jump to the same completed conversation.
+export async function listen_current_window(event, cb) {
+  const current = window.__TAURI__?.window?.getCurrentWindow?.();
+  if (!current?.listen) {
+    console.error(new Error(`Tauri window event bridge is not available while listening for ${event}.`));
+    return () => {};
+  }
+  return current.listen(event, (e) => cb(e.payload));
 }
 
 function normalizeNativeDropPayload(event) {

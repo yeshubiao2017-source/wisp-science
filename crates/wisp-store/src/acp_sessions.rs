@@ -74,6 +74,14 @@ impl Store {
         .await?;
         row.map(from_row).transpose()
     }
+
+    pub async fn delete_acp_session(&self, frame_id: &str) -> Result<()> {
+        sqlx::query("DELETE FROM acp_sessions WHERE frame_id=?")
+            .bind(frame_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -159,6 +167,25 @@ mod tests {
 
         store.delete_session("f1", "p").await.unwrap();
         assert!(store.get_acp_session("f1").await.unwrap().is_none());
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn acp_session_binding_can_be_removed_without_deleting_its_frame() {
+        let (store, path) = store_with_frames().await;
+        store
+            .save_acp_session(&binding("f1", "session-1"))
+            .await
+            .unwrap();
+
+        store.delete_acp_session("f1").await.unwrap();
+
+        assert!(store.get_acp_session("f1").await.unwrap().is_none());
+        assert_eq!(
+            store.frame_project_id("f1").await.unwrap().as_deref(),
+            Some("p")
+        );
         drop(store);
         let _ = std::fs::remove_file(path);
     }

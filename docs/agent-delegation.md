@@ -5,6 +5,148 @@ run independent work in parallel, and synthesize their evidence either in the
 same turn or after durable background completion. Codex and ACP are optional
 executor choices; neither is part of the meaning of a code-capable Agent.
 
+## Ask Agent Once v0
+
+右侧 **Side Chat** 与 **Ask Agent Once** 是两个独立入口；它们不复用 tab、状态、
+草稿或 session cache。Ask 面板用于显式调用一个现有 `Specialist` 回答一次。用户
+分别选择 `Specialist` 与 Native/ACP `Executor`；两者不会被绑定成新的重复配置。
+每次点击 **Ask once** 都先创建新的 workflow，并在返回 durable acceptance 前原子
+推进到 `Running`；实际启动 executor 后才创建 attempt 和 child session/frame。
+若 Immediate Stop 在启动前胜出，workflow 可直接 cancelled 而没有 attempt。已启动
+的 ACP 不复用上一次 session，也不会开启父会话的通用 Delegation 开关。
+
+Wisp 在执行前冻结 `ContextPacket`。当前问题使用独立字段，只存放一次；用户必须
+显式选择 `question_only`（默认）、`recent_visible_8` 或 `full_visible`。历史范围只
+纳入有稳定序号的可见 User/Assistant 文本，另外只接受用户明确选择的引用、当前
+会话 Artifact 和前序 Side Answer。Artifact 必须属于同一父会话且位于项目根目录
+内；v0 只读取完整的 UTF-8 text/JSON/XML/YAML 文件，单个最多 8000 bytes，超限或
+非文本会显式拒绝，不会只传文件名或静默截断。System prompt、hidden reasoning、
+原始 tool arguments/tool outputs 不进入 packet；常见 JSON/env/token/PEM
+credential 形态会在 hash 和持久化之前脱敏。
+
+`ContextReceipt` 记录实际 scope、消息 sequence、引用、排除计数、字符/token
+估计、SHA-256 hash 与 `complete | degraded | blocked` 状态。超过 v0 上限时会阻止
+运行并显示原因；只有脱敏后内容被排除时才标记 `degraded`。ACP 启动前会把
+requested/resolved executor、profile、model、reasoning 与 capability snapshot
+冻结进 attempt input。
+
+Ask 固定复用普通 workflow/attempt/scheduler：单步骤、`AgentSessionPolicy::New`、
+`AgentWorkspacePolicy::SharedReadOnly`、`max_tool_calls=0`，不建立第二套 ACP 或
+scheduler framework。Stop、失败、超时与重启恢复沿用 durable workflow 生命周期。
+
+ACP one-shot 不挂 Wisp MCP bridge，也不同步父会话 execution context、resource
+grant 或 bound Skill；每次在新的空临时 cwd 启动，并且不保存可复用 ACP binding。
+Wisp 一旦观察到第一个 `ToolCall` 或 `ToolCallUpdate` 就立即 cancel 并把 attempt
+标为 failed，raw tool payload 不进入 evidence。这是 Wisp 对可观察 ACP 边界的
+强制约束，不能据此证明第三方 provider/Harness 内部绝对不存在隐藏能力。
+
+结果以可恢复的 Side Answer Card 显示。它默认不写入父 transcript，也不会自动
+成为下一位 Agent 的上下文。**Add to discussion** 只把安全 answer 暂存为主
+composer 引用，仍需用户发送；**Use as Agent input** 只把该 attempt ID 暂存到
+下一次 Ask，提交后立即清空。用户也可以显式选择当前会话已登记的受限文本
+Artifact 内容，或点击 **Save as Artifact** 把安全 answer 保存到 Wisp app-data
+并登记为当前会话 Artifact；**Record as Decision** 则把安全 answer 与
+attempt/ContextReceipt 来源记录到当前 project 的 Research Graph。后两项均由
+用户点击触发，不是 Agent runtime 的 workspace 写权限，也不会把 raw child
+transcript、reasoning 或 tool logs 写入结果。Artifact 和 Decision 都以
+`attempt_id + kind` 形成稳定身份；同一 Wisp 单实例内的重复、并发点击和重启后
+重试返回同一 ID，不增加 Artifact version 或 Decision 行。前端在请求期间禁用
+对应按钮，Ask 草稿与运行状态则按父 session 隔离。
+
+## Quick Actions and Workflow templates
+
+Quick Actions are contextual entry points into reusable Workflow templates.
+They do not send a prompt asking the main Agent to invent a plan. Invoking one
+instantiates its stored task graph, persists the resolved authorization
+snapshot, and starts the same scheduler shown in the Agents panel.
+
+Manage these two layers in Settings:
+
+- **Quick Actions** controls the label, enabled state, selected-text trigger,
+  and bound Workflow. **Open Workflow** jumps directly to that graph.
+- **Workflows** opens the standalone Workflow Studio. A template stores its
+  goal, shared context, approval policy, Subagent tasks, dependencies,
+  capabilities, Specialist/executor/model choices, budgets, and output
+  schemas. Tasks without dependencies may run in parallel; dependencies define
+  the serial stages.
+
+The Studio uses the same task contract and proposal type as runtime delegation.
+The right-panel Agents view is intentionally an activity surface rather than a
+second workflow editor.
+**Literature evidence review**, **Roundtable**, and **Develop computational
+method** are read-only built-in Workflows in its library. The Roundtable generator is also available for
+custom variants: it expands two or three participants plus a chair into
+ordinary parallel opening, cross-review, and synthesis tasks. The generated
+nodes remain editable and can be saved as a reusable Workflow, then bound to
+one or more Quick Actions.
+
+The Subagent graph is the primary composition surface. It assigns every task
+to a topological stage: nodes in the same column are independent and may run
+in parallel, while arrows move left to right through dependent stages. Select
+a node to edit its complete task contract in the inspector. Drag from an
+output handle to a downstream node (or click the handle then click the target)
+to create a dependency; use **Add after selected** to insert the next stage
+directly after the current node, or **Add parallel node** (toolbar or
+double-click empty canvas) for same-stage peers. Click an arrow to select it,
+then click again or press Delete to remove the dependency; incoming dependency
+chips in the inspector still work too. Nodes can also be added or deleted
+directly on the canvas. Every graph interaction updates the ordinary
+`depends_on` proposal fields immediately, and cycle-producing connections are
+rejected before save.
+
+Workflow Studio replaces the normal Settings chrome with a dedicated
+full-window editor. Its stable layout keeps the template library on the left,
+save and lifecycle controls in the top bar, the DAG canvas in the center, and
+the selected-node inspector on the right. Drag the divider between the canvas
+and inspector to allocate space to either side. Workflow-level fields live in
+a collapsible configuration strip so they do not permanently reduce the
+canvas. The node inspector keeps selected Skills visible as removable chips
+and searches the effective Skill catalog on demand instead of rendering the
+whole catalog. The canvas includes zoom controls, a reset-to-100% action, a
+dotted orientation grid, and a minimap; large graphs remain scrollable without
+shrinking the inspector.
+
+The composer `/` picker searches both enabled Skills and Workflow templates.
+Selecting a Workflow adds a typed Workflow chip instead of copying prose into
+the message. On send, Wisp resolves the template by stable ID, injects its
+exact DAG contract, and enables delegation for that native conversation so
+the main Agent can execute the graph through `delegate_tasks`. Skill and
+Workflow chips can be combined in the same turn; transcript cards retain both
+selections after reload. Removed or unavailable templates fail closed instead
+of silently falling back to an invented plan.
+
+The first built-in action is **Research literature**. Select text in a
+conversation or file preview, then choose the action from the floating
+selection toolbar or the right-click menu. Wisp creates a dedicated
+conversation and runs three temporary Agents:
+
+1. `supporting_evidence` searches for publications supporting the passage.
+2. `challenging_evidence` independently searches for contradictions, boundary
+   conditions, failed replications, and methodological critiques.
+3. `synthesize` waits for both searches, deduplicates papers, and produces a
+   balanced evidence review with caveats and gaps.
+
+The first two nodes run in parallel; the third is their serial dependency.
+Every node has a structured output contract. The action requires an enabled
+literature Skill or connector and grants only the `literature_search`
+capability to the search nodes. The explicit click authorizes this compiled,
+read-only graph, and its completion automatically resumes the dedicated
+conversation so the final synthesis appears without another message.
+
+Quick Action records are persisted separately from templates. Their label,
+enabled state, and menu ordering are user-controlled; the built-in action's
+context, template binding, and permissions stay pinned to compiled values.
+Built-in Workflow templates are read-only; saving an edited built-in creates a
+custom copy.
+
+Selected text and its source are appended to the template's shared context as
+explicitly untrusted content. A custom Workflow does not inherit the built-in
+approval exception: `review_all` creates a draft in its dedicated
+conversation, while `auto_safe` starts only when the resolved graph does not
+require confirmation. Write, execute, network, external-service, isolation,
+and elevated-budget requests therefore continue through the normal review
+boundary.
+
 ## Inline temporary Agents
 
 1. Open the composer Agent menu and enable **Delegation** for the current
@@ -14,15 +156,18 @@ executor choices; neither is part of the meaning of a code-capable Agent.
    when it is, calls `delegate_tasks` itself.
 3. The call describes an overall goal, bounded shared context, and up to eight
    tasks. Each task has its own instruction, dependency IDs, capability IDs,
-   optional Specialist, optional JSON output schema, and optional isolation
-   request.
+   optional Specialist, optional JSON output schema, optional isolation
+   request, and optional per-task token/tool/cost budget. Budgets are an
+   advanced tuning knob: tasks run unlimited by default, and an omitted or
+   zero dimension stays unlimited.
 4. Wisp resolves every capability through host policy into an exact model,
    executor, tool set, project scope, workspace policy, budget, and timeout.
    The model cannot grant raw tools or permissions to a child.
 5. Safe read-only tasks run immediately. A batch that can write, execute code,
-   use an external service, request isolation, or exceed normal budgets uses
-   the existing approval prompt. Rejecting it starts no child and returns the
-   feedback to the main Agent so it can revise the batch.
+   use an external service, request isolation, or explicitly request an
+   elevated budget uses the existing approval prompt. Rejecting it starts no
+   child and returns the feedback to the main Agent so it can revise the
+   batch.
 6. Independent tasks run concurrently up to the batch limit. A dependent task
    starts only after its direct dependencies succeed and receives their
    structured results. An unrelated branch continues after another branch
@@ -31,6 +176,29 @@ executor choices; neither is part of the meaning of a code-capable Agent.
    them into its final response rather than sending the user elsewhere. If a
    result was truncated, `get_delegated_result` reads that task's full persisted
    result for the same conversation.
+
+Delivery parsing is tolerant. A child's final message may wrap the requested
+JSON in a Markdown fence or narrative text; Wisp extracts the embedded JSON
+payload. When a non-reviewer child finishes but its final message still cannot
+be parsed as the requested shape, or its parsed value does not satisfy the
+task's output schema, the completed work is preserved instead of discarded:
+the raw text (or non-conforming value) is delivered with a
+`delivery: {degraded, reason}` marker, the task counts as succeeded, and
+dependent tasks receive the degraded result rather than being blocked.
+Consumers must treat a degraded delivery as raw evidence, not contract-shaped
+data. Reviewer verdicts are exempt: a reviewer result that is not a JSON
+object with a summary (and, for standard reviews, a findings array) still
+fails, because review gates must not be satisfiable by unparseable output.
+
+Failed and cancelled workflows are resumable. **Retry** keeps the persisted
+workflow and every successful task result, reruns only failed/cancelled tasks
+and descendants that were blocked, then supplies the retained dependency
+results to those descendants. A failed task exposes its current token limit in
+the activity card; changing **Retry max tokens** before retrying revises only
+that task's authorized budget on the same workflow (0 makes the task
+unlimited). A finite value is still checked against capability and host
+ceilings; a rejected budget names the triggered limit, the requested value,
+and the ceiling.
 
 Omitting `specialist_id` creates a generic temporary Agent. Selecting a
 Specialist reuses its persona, model preference, skills, and connector
@@ -49,6 +217,38 @@ choices rather than Specialist model bindings. The built-in Reviewer follows
 the same optional selection rule and is never appended to a dynamic plan
 automatically.
 
+## Roundtable template
+
+Workflow Studio can generate a structured Roundtable without introducing a
+second workflow or chat protocol. Expand **Roundtable template**, choose two or
+three discussion seats, and assign each seat an optional Specialist plus a
+Native or ACP executor. A Native seat may also select a Wisp model; an ACP
+seat's model and reasoning settings remain owned by that ACP Agent profile.
+Configure the chair separately, then apply the template.
+
+The generated proposal uses the ordinary dynamic workflow contract:
+
+1. Every seat produces an independent opening position. These tasks have no
+   dependencies and may run in parallel.
+2. Every seat then reviews all opening positions, records agreements and
+   conflicts, and revises its recommendation.
+3. The chair receives all second-round reviews and synthesizes the shared
+   conclusions, unresolved disagreements, evidence gaps, risks, and next steps.
+
+The same Specialist, executor, and model assignment is copied into both rounds
+for each seat. Enter the overall goal before applying the template; Wisp embeds
+that goal into every generated task so detached children receive the actual
+discussion topic. Applying preserves the goal, shared context, and approval
+policy, and replaces only the task cards. Reapply after changing the goal.
+After generation, every task remains editable, including its capabilities,
+dependencies, budgets, and output schema.
+
+This is a bounded DAG, not a live multi-model group chat. Temporary children do
+not share hidden transcripts or freely message peers; dependency results are
+their explicit coordination channel. The normal resolver, approval screen,
+executor availability checks, persistence, cancellation, and audit records
+still apply.
+
 ## Background completion
 
 The composer Agent menu has a per-conversation **Completion** setting. Inline
@@ -57,10 +257,9 @@ a workflow handle as soon as the approved batch is scheduled, allowing the
 parent turn and the rest of the app to continue. The main Agent must not poll
 that handle.
 
-Workflows started directly from the Agents panel are already detached from a
-parent model turn, so they always use the durable background delivery path.
-The conversation's auto-resume setting still decides whether their parent is
-automatically synthesized.
+Workflows started outside a parent model turn, such as Quick Actions, use the
+durable background delivery path. The conversation's auto-resume setting still
+decides whether their parent is automatically synthesized.
 
 Each background execution reserves a persisted generation before any child
 starts. When the workflow reaches succeeded, failed, or cancelled, Wisp stores
@@ -91,6 +290,62 @@ a crash are reconstructed from their immutable plan and attempts, then
 delivered normally. The compact conversation message may later be removed by
 ordinary transcript retention; full task responses and lookup records remain
 in workflow attempts.
+
+## Host-managed Run activities
+
+A Workflow may contain a bounded host-managed `run_activity` node in addition
+to ordinary Agent nodes. The first supported activity is `method_search`.
+Workflow remains an immutable DAG: candidate iteration happens inside one
+persisted Run and never expands the approved graph.
+
+Run activities have their own exact authority snapshot: activity version,
+ExecutionContext revision, one direct dependency and structured output
+pointer, candidate/time/evaluator/cost limits, provider/model profile IDs, and
+integrity hash. Specialist, Agent executor, Skill, isolation, model override,
+and Agent token/tool budgets are rejected on these nodes. A method-search node
+may consume only the required
+`method_search_spec_artifact_version_id` field declared by its direct
+dependency's output schema.
+
+After its attempt starts, Wisp atomically creates and links the Run and moves
+the attempt to `waiting_run`. That state is unfinished for DAG dependencies but
+does not occupy one of the root Agent concurrency slots. Descendants remain
+blocked until the linked Run succeeds. Run failure, timeout, loss, or
+cancellation maps to one terminal attempt exactly once; retry creates a new
+attempt and a new Run.
+
+For `method_search`, creation stops at a second, exact review boundary. The
+linked Run is `Draft`, the provider is not called, and no candidate evaluator
+runs. The Run detail shows the immutable spec and audit ArtifactVersion IDs,
+target symbol, evaluator, baseline/noise summary, reachability result,
+guardrails, protected inputs, ExecutionContext, and budgets. **Start search**
+revalidates those frozen inputs plus the approved model profile and only then
+moves the Run to `Submitted`. This review is distinct from approving the
+Workflow plan: plan approval authorizes preparation; Run start authorizes
+search against the exact contract that preparation produced.
+
+The method-search Run surface reports bounded progress and candidate lineage,
+and provides pause, resume, and cancel controls. A pause takes effect at a
+durable candidate boundary. Resume revalidates the exact contract and context;
+it never silently substitutes current files. Selected code remains an
+ArtifactVersion and is not applied to the project checkout.
+
+Startup recovery keeps `waiting_run` only when its dedicated Run link still
+exists in the same project. A missing or mismatched link fails explicitly.
+Project import always fails an imported waiting activity instead of guessing
+that work on another device can resume; the Run link and prior evidence remain
+available for inspection. Cancelling the root requests cancellation of both
+active Agent attempts and linked Runs. Graceful desktop shutdown converts a
+submitted/running local method search to `Paused` after its last durable
+checkpoint and terminates the bounded evaluator with the application. Startup
+also converts an interrupted search to `Paused` with a recovery note. Both
+paths require an explicit resume.
+
+Method-search v0 is deliberately local and serial: Python only, one declared
+function/class target, one local ExecutionContext, 1–50 candidates, immutable
+project-local inputs, and a bounded evaluator. It does not provide GPU/remote
+scheduling, multi-target repository edits, automatic data downloads, or
+automatic application of the selected method.
 
 ## Native, ACP, and code execution
 
@@ -126,6 +381,10 @@ the existing “inherit project settings” behavior; an explicit list narrows i
 The resulting exact resource IDs are installed directly in a Native child or
 encoded as private allowlist tokens for that ACP child's filtered Wisp MCP
 bridge. They are not inferred from an ACP vendor, command name, or Agent label.
+Native children discover granted MCP tools through `search_mcp_tools` and call
+them through `use_mcp_tool`; the child approval boundary authorizes both those
+gateway names and the exact hidden tool targets from the resolved connector
+grant.
 
 ACP profiles remain available to workflows that explicitly resolve to an ACP
 executor. Every configured profile whose command is currently available is
@@ -236,6 +495,11 @@ the coordination paths.
 - Children receive only their instruction, bounded shared context, applicable
   project instructions, explicit inputs, and direct dependency results. They
   do not receive the full parent transcript.
+- Dynamic tasks bind Skill guidance with explicit `skill_ids`, independently
+  from capability permissions. Resolution snapshots each effective Skill's
+  scope, path, declared version, package origin, and SHA-256. Native and ACP
+  children receive only those rendered instructions; a disabled, shadowed, or
+  changed Skill fails closed and requires the draft to be regenerated.
 - Delegated Agents receive `delegate_tasks` only from an approved `delegation`
   capability and only while root-wide depth, task, concurrency, token, tool,
   cost, cancellation, and time checks still have capacity.
@@ -243,35 +507,71 @@ the coordination paths.
   structured results, artifacts, evidence, usage, child conversation IDs, and
   backend session IDs remain auditable in SQLite. Secrets stay in the existing
   credential stores.
+
+## Skill Portfolio Planner
+
+Workflow Studio can ask a user-selected configured chat model to generate a draft from the current
+effective Skill Catalog. The planning Agent receives the research request plus catalog summaries
+and returns a structured goal, rationale, selected Skill ids, node instructions, and dependency
+graph. There is no lexical/metadata ranking fallback: an unavailable model, invalid response, or
+invented Skill fails explicitly.
+
+The host, not the model, derives capabilities from each selected Skill and validates that every
+Skill is currently effective, the required resources are available, and the task graph is valid
+and acyclic. Generated drafts always require review and open in Workflow Studio for editing.
+Planning does not estimate, reserve, or enforce token budgets; every generated node is unlimited
+until the user explicitly adds limits in Workflow Studio.
+
+The built-in **Data-driven research design** Workflow is the first validation template. It keeps
+the general planner domain-neutral while giving the final synthesis a strict eight-part schema:
+data observations and robustness; literature consensus, conflicts, and gaps; hypotheses and
+alternatives; deductive predictions; discriminating experiments plus rescue/falsification;
+failure-driven iteration; translation, feasibility, and risk; and a source-marked evidence–claim
+matrix with priorities. Its data and literature nodes run independently before synthesis and each
+binds only its declared Skill.
+
+The main Agent can inspect any configured template with the read-only `explain_workflow` tool.
+Questions such as “What is Data-driven research design?” return the saved goal, task graph,
+dependencies, capabilities, Skill bindings, and output sections. Inspection never starts the
+Workflow; execution still requires a separate `delegate_tasks` call or an explicit UI action.
+
+The main Agent can also turn an installed Skill into a reusable template with the
+`create_workflow` tool. It reads the named Skill, derives capabilities from the Skill's declared
+side effects, and registers a single-task Workflow that binds the Skill — the same binding the
+delegation runtime expands into full Skill guidance at run time. Optional `params` overrides
+(`goal`, `context`, `instruction`, `capabilities`, `approval_policy`, `output_schema`) expose the
+Skill as a parameterized Workflow input. The generated template behaves like any user-authored
+Workflow: `explain_workflow` shows it, Settings → Workflows edits it, and `delegate_tasks` runs
+it. Names must be unique across built-in and user templates.
+
 - Turning Delegation off prevents the main conversation and its MCP bridge from
   listing or invoking delegation tools. It does not erase workflow history or
   implicitly cancel a workflow that is already running.
 
 ## Dynamic Agents panel
 
-The right-panel Agents view is the control and audit surface for both inline
-and manually drafted work. It shows only workflows owned by the active
+The right-panel Agents view shows workflow activity owned by the active
 conversation. Switching conversations switches the panel context; work in
-other conversations keeps running in the background.
+other conversations keeps running in the background. Workflow definitions are
+created and edited only in **Settings → Workflows**; the panel links directly
+to that standalone Studio and does not embed a second editor.
 Nested workflows appear indented beneath the root workflow with their depth
 and namespaced task IDs. They are execution records rather than independent
-drafts, so edit, approve, run, and retry controls remain on the root only.
+drafts, so lifecycle controls remain on the root only.
 Each dynamic task shows dependencies, requested capabilities, optional
 Specialist, resolved model and executor, workspace/tool authority, approval
 reasons, status, duration, usage, summary, and whether a full result is
-available. **Inspect result** opens the persisted structured response; **Take
-over** opens that task's child conversation. Child conversations remain linked
-to their dispatching conversation and do not appear as top-level sessions in
-the sidebar, recent-session views, or session search.
+available. **Inspect result** opens a readable view of the persisted summary,
+deliverables, changes, evidence, checks, risks, and custom output fields. Child
+conversation IDs and other execution-envelope details stay internal; the panel
+does not offer a separate child-conversation takeover flow.
 
-The editor creates arbitrary temporary tasks instead of assembling a fixed
-team. Add up to eight bounded tasks, connect them with dependencies, and
-choose capabilities from the live policy registry. Advanced controls can
-request a Specialist persona, model, eligible executor, isolation, budgets,
-and a JSON output schema. UI-authored drafts pass through the same resolver as
-main-Agent-authored batches, so the form never grants raw tools or authority.
-Turning Delegation off disables new drafts, approvals, runs, and retries while
-leaving supported dynamic history and cancellation available.
+Workflow Studio creates arbitrary task graphs instead of assembling a fixed
+team. Add bounded tasks, connect them with dependencies, and choose
+capabilities, Specialist persona, model, eligible executor, isolation,
+budgets, and output schemas there. Turning Delegation off disables approvals,
+runs, and retries while leaving supported dynamic history and cancellation
+available in the activity panel.
 
 Only schema-version-2 dynamic plans are part of the product surface. Earlier
 fixed-plan records are not migrated or deleted, but the Agents panel does not
@@ -287,10 +587,14 @@ response contains one synthesized comparison. Switch **Completion** to
 running handle followed later by exactly one completion card in the same
 conversation. Enable **Auto-resume parent** and verify an idle conversation
 adds one synthesized assistant update; start another parent turn and verify a
-completion waits behind it. Then create an equivalent draft with **Add task**
-and confirm no predefined team is required. Repeat with a write capability:
-Wisp should show the exact resolved authority and start zero children if
-approval is denied.
+completion waits behind it. Then create an equivalent graph in
+**Settings → Workflows**, attach it from the composer, and confirm the Agents
+panel shows the run without showing workflow editing fields. Repeat with a
+write capability: Wisp should show the exact resolved authority and start zero
+children if approval is denied.
+Open a completed task result and confirm its sections and rendered Markdown are
+readable without raw JSON or a child-conversation action. Press Escape
+immediately after opening it and confirm only the result dialog closes.
 Finally, add the **Nested delegation** capability to one root task and let it
 create two independent leaf tasks. Confirm that both leaves appear under the
 same root card at depth 2, their IDs are prefixed by the parent task, their

@@ -17,6 +17,10 @@
 - 第 1 次普通 HTTPS push 被 GitHub 以 OAuth App 缺少 `workflow` scope 拒绝；服务端未创建候选 branch。原始输出已置顶保存到 `BLOCKED.md`。
 - 按硬边界不修改凭据或 workflow；只读 SSH 握手确认现有身份为 fork owner `yeshubiao2017-source`，将以该既有身份重试相同 ref 的普通 push。
 - SSH 普通 push 成功创建远端候选 branch；`git ls-remote fork refs/heads/codex/integrate-upstream-20260807-5a7eb7d` 与本地 `HEAD` 均为 `61d154127d5c0701c6e07bcf41cff35f75e594b0`。
+- 发布证据 docs-only commit 后再次 fast-forward 成功，远端与本地均为 `b666eabf2e7fbf8520a94e6ab2c64c0b3e5c60d6`。
+- GitHub connector 创建 Draft PR 返回 `403 Resource not accessible by integration`，未生成 PR；原始错误已写入 `BLOCKED.md`，按既定方案改用登录浏览器页面。
+- 登录浏览器成功创建唯一 Draft PR：`https://github.com/yeshubiao2017-source/wisp-science/pull/2`；页面显示 `Draft`，base=`main`，head=`codex/integrate-upstream-20260807-5a7eb7d`，标题为 `Draft: validate Plan A upstream integration`。
+- PR 正文已写明 validation-only/禁止合并、固定上游、`977/0/1`、真实 Codex/Kimi ACP、macOS Playwright 与官方 WAL 负面证据；下一步只接受最终 PR HEAD 的三个 Linux CI job。
 
 ## 续验收（2026-08-07）
 

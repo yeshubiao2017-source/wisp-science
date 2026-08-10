@@ -1,5 +1,11 @@
 # 阻塞事项
 
+## 已恢复：Plan A Draft PR 的 GitHub connector 无写权限
+
+- 专用 GitHub connector 能读取个人 fork 并确认当前安装权限，但调用 `create_pull_request` 返回 `403`；没有创建 PR 或其他外部对象。
+- 原始错误：`GitHub API error 403: {"message":"Resource not accessible by integration","documentation_url":"https://docs.github.com/rest/pulls/pulls#create-a-pull-request","status":"403"}`。
+- 不修改 GitHub App 权限或凭据；依任务书回到已登录浏览器，成功创建唯一 Draft PR `https://github.com/yeshubiao2017-source/wisp-science/pull/2`。页面明确显示 `Draft`、base=`main`、head=`codex/integrate-upstream-20260807-5a7eb7d`；本项已恢复，403 失败证据仍保留。
+
 ## 已恢复：Plan A 发布时 HTTPS OAuth 缺少 workflow scope
 
 - 目标仅为个人 fork 的 `codex/integrate-upstream-20260807-5a7eb7d`；本地候选 `HEAD=32bf2973c12c20b433182826915e6037147de395`。

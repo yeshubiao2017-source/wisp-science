@@ -424,3 +424,4 @@ exit 0
 - 因完整 Playwright 与规定真实 ACP E2E 未通过，最终状态为“保留候选与负面证据，不得晋升”，不是完成验收。
 - 2026-08-10 续验收复核：`codex/personal-acp-roundtable` 与 `fork/codex/personal-acp-roundtable` 仍精确为 `a2c1a5e92d200188e79b389176683e842c37980b`，专用个人 worktree status 只有 branch 行；`my-build` 仍为 `243f4f7d9efd7e7b4d2a50012bfd0b54356de711`，其既有 `.DS_Store` 与 `docs/plans/` 等 untracked 条目原样保留。
 - 规定真实 ACP E2E 已于 2026-08-10 恢复；当前不得晋升的剩余产品门禁是完整 Playwright 原生 renderer crash，另有一次 debug identifier 失配造成的官方 WAL 负面边界事件。push/PR/晋升/分支或 worktree 删除/updater 安装仍均为 0。
+- checkpoint `fa70066`（`fix: make ACP authentication and resolution auditable`）已在 integration branch 提交：包含登录 terminal 去重、所有 ACP workflow 的 resolution evidence、相应回归与本轮真实验收证据。提交前 `cargo fmt --all -- --check`、`git diff --check`、workspace `977/0/1`、WASM check 与认证 UI 定向回归均通过；提交后工作树干净。未 push、PR 或晋升。

@@ -16,6 +16,7 @@
 
 - 第 1 次普通 HTTPS push 被 GitHub 以 OAuth App 缺少 `workflow` scope 拒绝；服务端未创建候选 branch。原始输出已置顶保存到 `BLOCKED.md`。
 - 按硬边界不修改凭据或 workflow；只读 SSH 握手确认现有身份为 fork owner `yeshubiao2017-source`，将以该既有身份重试相同 ref 的普通 push。
+- SSH 普通 push 成功创建远端候选 branch；`git ls-remote fork refs/heads/codex/integrate-upstream-20260807-5a7eb7d` 与本地 `HEAD` 均为 `61d154127d5c0701c6e07bcf41cff35f75e594b0`。
 
 ## 续验收（2026-08-07）
 

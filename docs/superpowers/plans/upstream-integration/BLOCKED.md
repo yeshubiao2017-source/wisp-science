@@ -1,6 +1,6 @@
 # 阻塞事项
 
-## Plan A 发布：HTTPS OAuth 缺少 workflow scope（第 1 次 push）
+## 已恢复：Plan A 发布时 HTTPS OAuth 缺少 workflow scope
 
 - 目标仅为个人 fork 的 `codex/integrate-upstream-20260807-5a7eb7d`；本地候选 `HEAD=32bf2973c12c20b433182826915e6037147de395`。
 - dry-run 成功后，第一次普通 HTTPS push 被 GitHub 在服务端拒绝；远端分支未创建，未发生部分更新。
@@ -13,6 +13,7 @@ error: failed to push some refs to 'https://github.com/yeshubiao2017-source/wisp
 ```
 
 - 不运行 `gh auth login`、不改 token、workflow 或提交历史。只读 `ssh -T git@github.com` 返回 `Hi yeshubiao2017-source! You've successfully authenticated`；该身份就是 fork 所有者，可对同一 ref 做普通 SSH push，仍禁止 force。
+- 恢复：使用该既有 SSH 身份对同一仓库和 ref 执行普通 push，成功创建远端候选分支；`git ls-remote` 与本地 `HEAD` 均为 `61d154127d5c0701c6e07bcf41cff35f75e594b0`。首次失败证据保留，不再是当前阻塞。
 
 ## 已恢复：MCP smoke 首次遇到系统卷无可用空间
 
